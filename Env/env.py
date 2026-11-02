@@ -200,6 +200,8 @@ class USVEnv(gym.Env):
       map_size / start / goal：地图尺寸、起点与终点；普通任务中未给终点时取右上角内侧 5 米。
       closed_loop：为 True 时终点取起点；显式传入不同终点会报错。
         直接指定 goal=start 也会识别为闭环。全部途径点完成前返回基地不会成功。
+      target_selection：nearest_each_step 沿用每控制步重选最近点；
+        nearest_on_reach 锁定当前点，到达后再选最近未访问点。经过其他点仍计访问。
       background_current：世界系恒定背景流；各涡流速度在其基础上叠加。
       obstacle_radius：随机障碍物半径；两个 vortex_*_range 控制随机涡核半径和核边流速。
       clearance：随机采样的额外净空；固定布局只进行边界及真实几何碰撞校验。
@@ -213,6 +215,7 @@ class USVEnv(gym.Env):
     观测字典（物理量为 float32，掩码为 int8；N 为途径点数，K 为障碍槽位数）：
       ego (9)：世界系 x、y、sin(艏向)、cos(艏向)、艇体系对地速度两分量、
                偏航角速度、左推进器推力、右推进器推力。
+      target (2)：下一控制动作参考目标在艇体系中的相对位置。
       goal (2)、waypoints (N,2)：终点及全部途径点在艇体系中的相对位置。
       visited (N)：访问状态，已访问为 1，未访问为 0。
       current (2)：船体当前位置的海流在艇体系中的速度。
@@ -231,6 +234,7 @@ class USVEnv(gym.Env):
         self, *, num_waypoints=None, num_obstacles=None, num_vortices=None,
         waypoints=None, obstacles=None, vortices=None, map_size=(200.0, 200.0),
         start=(5.0, 5.0), goal=None, closed_loop=False, background_current=(0.2, 0.1),
+        target_selection="nearest_each_step",
         obstacle_radius=4.0, vortex_core_radius_range=(5.0, 8.0),
         vortex_edge_speed_range=(1.0, 1.5), clearance=10.0,
         max_sampling_attempts=5000, visit_radius=2.0, max_steps=2000,
@@ -242,6 +246,9 @@ class USVEnv(gym.Env):
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
             raise ValueError(f"Unknown render_mode: {render_mode}")
         self.render_mode = render_mode
+        if target_selection not in ("nearest_each_step", "nearest_on_reach"):
+            raise ValueError("target_selection must be nearest_each_step or nearest_on_reach")
+        self.target_selection = target_selection
         self.robot = Robot()
         self.map_size = _point(map_size, "map_size")
         if np.any(self.map_size <= 2 * self.robot.r):
@@ -288,7 +295,7 @@ class USVEnv(gym.Env):
         self.action_space = spaces.Box(-1.0, 1.0, shape=(2,), dtype=np.float32)
         box = lambda shape: spaces.Box(-np.inf, np.inf, shape=shape, dtype=np.float32)
         self.observation_space = spaces.Dict({
-            "ego": box((9,)), "goal": box((2,)),
+            "ego": box((9,)), "target": box((2,)), "goal": box((2,)),
             "waypoints": box((self.num_waypoints, 2)),
             "visited": spaces.Box(0, 1, shape=(self.num_waypoints,), dtype=np.int8),
             "current": box((2,)), "obstacles": box((self.max_objects, 5)),
@@ -440,12 +447,13 @@ class USVEnv(gym.Env):
     def get_scene(self):
         """返回可作为构造参数复用的场景快照，各容器均为独立副本。
 
-        快照包含地图、位置、闭环标识和海流配置，不包含奖励、感知等其他环境参数。
+        快照包含地图、位置、任务模式和海流配置，不包含回合进度、奖励及感知参数。
         可通过 USVEnv(**env.get_scene()) 将当前随机布局转为固定布局。
         """
         self._require_reset()
         return {"map_size": self.map_size.tolist(), "start": self.start.tolist(),
                 "goal": self.goal.tolist(), "closed_loop": self.closed_loop,
+                "target_selection": self.target_selection,
                 "background_current": self.background_current.tolist(),
                 "waypoints": self.waypoints.tolist(),
                 "obstacles": [asdict(o) for o in self.obstacles],
@@ -467,6 +475,7 @@ class USVEnv(gym.Env):
         theta = 0.0 if self.closed_loop else np.arctan2(*(self.goal - self.start)[::-1])
         self.robot.reset(self.start, theta, self.get_current_velocity(*self.start))
         self.visited = np.zeros(self.num_waypoints, dtype=np.int8)
+        self._target_index = self._nearest_target_index()
         self.visit_order = []
         self.trajectory = [np.array([self.robot.x, self.robot.y, self.robot.theta])]
         self.step_count = 0
@@ -502,6 +511,24 @@ class USVEnv(gym.Env):
         if not self._ready:
             raise gym.error.ResetNeeded("Call reset() before using the environment")
 
+    def _nearest_target_index(self):
+        """返回最近未访问点的原始索引；距离相同取原索引较小者，-1 表示终点。"""
+        remaining = np.flatnonzero(self.visited == 0)
+        if not len(remaining):
+            return -1
+        distances = np.linalg.norm(self.waypoints[remaining] - self.robot.position, axis=1)
+        return int(remaining[np.argmin(distances)])
+
+    def _update_target(self):
+        """按模式重选目标；锁定模式仅在当前途径点已访问后切换。"""
+        if (self.target_selection == "nearest_each_step"
+                or self._target_index >= 0 and self.visited[self._target_index]):
+            self._target_index = self._nearest_target_index()
+
+    def _target_position(self):
+        """读取活动目标世界坐标；调用方需要冻结奖励参考时应自行复制。"""
+        return self.goal if self._target_index < 0 else self.waypoints[self._target_index]
+
     def _get_observation(self):
         """组装艇体系观测，仅障碍物感知含噪声，不影响真实任务状态。"""
         robot = self.robot
@@ -533,6 +560,7 @@ class USVEnv(gym.Env):
             "ego": np.array([robot.x, robot.y, np.sin(robot.theta), np.cos(robot.theta),
                              *ground_body, robot.velocity[2], robot.left_thrust, robot.right_thrust],
                             dtype=np.float32),
+            "target": ((self._target_position() - position) @ rotation).astype(np.float32),
             "goal": ((self.goal - position) @ rotation).astype(np.float32),
             "waypoints": ((self.waypoints - position) @ rotation).astype(np.float32),
             "visited": self.visited.copy(),
@@ -544,6 +572,7 @@ class USVEnv(gym.Env):
         """返回访问记录、终止原因和累计指标；复制可变状态以免后续步进覆盖。"""
         return {"success": self._reason == "success", "collision": self._reason == "collision",
                 "closed_loop": self.closed_loop,
+                "target_index": self._target_index,
                 "out_of_bounds": self._reason == "out_of_bounds", "termination_reason": self._reason,
                 "visited": self.visited.copy(), "visit_order": list(self.visit_order),
                 "new_waypoints": list(newly_visited), "num_visited": int(self.visited.sum()),
@@ -561,11 +590,9 @@ class USVEnv(gym.Env):
             raise ValueError("action must contain two finite thrust-rate commands")
         action = np.clip(action, -1.0, 1.0)
         position = self.robot.position
-        remaining = self.waypoints[self.visited == 0]
-        # 最近未访问点只用于进展奖励，不限制策略选择其他途径点。
-        # 本控制步内冻结参考目标，防止访问掩码变化造成虚假的距离进展奖励。
-        target = (remaining[np.argmin(np.linalg.norm(remaining - position, axis=1))].copy()
-                  if len(remaining) else self.goal.copy())
+        self._update_target()
+        # 两种模式均冻结步初奖励参考；子步中切换目标不改变本步进展的计算基准。
+        target = self._target_position().copy()
         distance_before = np.linalg.norm(target - position)
         newly_visited = []
 
@@ -605,6 +632,9 @@ class USVEnv(gym.Env):
                 self.visited[index] = 1
                 self.visit_order.append(int(index))
                 newly_visited.append(int(index))
+            # 先标记全部到达点，再从该子步位置选择下一目标；本步推进器动作保持不变。
+            if self.target_selection == "nearest_on_reach":
+                self._update_target()
             # 访问全部途径点后才可在终点成功，闭环任务也必须满足此条件再返回基地。
             # 零途径点沿用该判定：首次 step 在终点范围内即可成功，无须先离开基地。
             if np.all(self.visited) and np.linalg.norm(self.goal - position) <= self.visit_radius:
@@ -614,6 +644,8 @@ class USVEnv(gym.Env):
         # 同步最终位置处的对地速度，修正原观测滞后一个子步的问题。
         # 此处不修改积分次序，也不改变后续动力学轨迹。
         self.robot.update_velocity(self.get_current_velocity(*self.robot.position))
+        # 返回的新观测与下一动作目标同步，包括超时前最后一步发生的目标切换。
+        self._update_target()
         self.step_count += 1
         # 只有尚未成功或失败的回合才会超时截断，时间上限不覆盖真实终止结果。
         if not self._terminated and self.step_count >= self.max_steps:

@@ -1,1 +1,6 @@
 Env/__pycache__/env.cpython-312.pyc
+__pycache__/
+*.py[cod]
+
+# 模型、事件日志和轨迹属于运行产物。
+Results/
