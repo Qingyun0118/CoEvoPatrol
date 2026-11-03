@@ -207,6 +207,8 @@ class USVEnv(gym.Env):
       clearance：随机采样的额外净空；固定布局只进行边界及真实几何碰撞校验。
       waypoint_boundary_clearance：随机途径点在船体半径和访问半径之外的边界机动净空。
         不改变固定途径点、起点和终点的位置要求。
+      endpoint_sampling：零途径点开环训练的 random_leg 起终点分布；默认保持固定端点。
+      random_initial_heading / initial_heading：随机初始艏向或显式固定艏向；显式值优先。
       max_sampling_attempts：每个随机对象的最大放置尝试次数，失败时不会减少数量。
       visit_radius / max_steps：到达判定距离及每回合最大控制步数。
       sensor_range / max_objects / perception_noise：感知距离、障碍观测槽位数及噪声开关。
@@ -245,6 +247,7 @@ class USVEnv(gym.Env):
         obstacle_radius=4.0, vortex_core_radius_range=(5.0, 8.0),
         vortex_edge_speed_range=(1.0, 1.5), clearance=10.0,
         waypoint_boundary_clearance=5.0,
+        endpoint_sampling=None, random_initial_heading=False, initial_heading=None,
         max_sampling_attempts=5000, visit_radius=2.0, max_steps=2000,
         sensor_range=20.0, max_objects=5, perception_noise=True,
         timestep_penalty=-0.1, progress_weight=1.0, waypoint_reward=10.0,
@@ -295,6 +298,25 @@ class USVEnv(gym.Env):
             raise ValueError("max_steps and max_sampling_attempts must be positive")
         self.max_objects = _count(max_objects, None, 5, "max_objects")
         self.perception_noise = bool(perception_noise)
+        self.random_initial_heading = bool(random_initial_heading)
+        self.initial_heading = None if initial_heading is None else float(initial_heading)
+        if self.initial_heading is not None and not np.isfinite(self.initial_heading):
+            raise ValueError("initial_heading must be finite")
+        self.endpoint_sampling = None
+        if endpoint_sampling is not None:
+            if not isinstance(endpoint_sampling, dict) or endpoint_sampling.get("mode") != "random_leg":
+                raise ValueError("endpoint_sampling must use mode='random_leg'")
+            if self.num_waypoints or self.closed_loop:
+                raise ValueError("random_leg endpoint sampling requires zero waypoints and an open task")
+            probabilities = np.asarray(endpoint_sampling.get("probabilities", [.5, .25, .25]), dtype=float)
+            if (probabilities.shape != (3,) or not np.all(np.isfinite(probabilities))
+                    or np.any(probabilities < 0) or not np.isclose(probabilities.sum(), 1.0)):
+                raise ValueError("endpoint_sampling probabilities must contain three values summing to one")
+            base = _point(endpoint_sampling.get("base", [5., 5.]), "endpoint_sampling base")
+            if not self._inside(base, self.robot.r):
+                raise ValueError("endpoint_sampling base must leave vessel clearance to the boundary")
+            self.endpoint_sampling = {"mode": "random_leg", "base": base.tolist(),
+                                      "probabilities": (probabilities / probabilities.sum()).tolist()}
         for name, value in (("timestep_penalty", timestep_penalty), ("progress_weight", progress_weight),
                             ("waypoint_reward", waypoint_reward), ("goal_reward", goal_reward),
                             ("collision_penalty", collision_penalty), ("boundary_penalty", boundary_penalty)):
@@ -361,7 +383,8 @@ class USVEnv(gym.Env):
 
     def _validate_fixed(self):
         """检查固定场景的边界和目标净空；固定位置发生冲突时直接报错。"""
-        points = [self.start, self.goal]
+        # 随机端点尚未产生，构造时的占位端点不参与固定障碍校验。
+        points = [self.start, self.goal] if self.endpoint_sampling is None else []
         if self._fixed_waypoints is not None:
             points.extend(self._fixed_waypoints)
         for point in points:
@@ -456,6 +479,32 @@ class USVEnv(gym.Env):
                 self.obstacles.append(self._sample("obstacle", i, self.num_obstacles,
                                                    candidate_obstacle, valid_obstacle))
 
+    def _sample_endpoints(self):
+        """按内点对、基地出发或返回基地采样单航段，保留现有拒绝采样净空。"""
+        if self.endpoint_sampling is None:
+            return
+        settings = self.endpoint_sampling
+        kind = int(self._layout_rng.choice(3, p=settings["probabilities"]))
+        base = np.asarray(settings["base"], dtype=float)
+        margin = self.robot.r + self.visit_radius + self.waypoint_boundary_clearance
+
+        def candidate():
+            start = base.copy() if kind == 1 else self._sample_position(margin)
+            goal = base.copy() if kind == 2 else self._sample_position(margin)
+            return start, goal
+
+        def valid(pair):
+            start, goal = pair
+            return (np.linalg.norm(goal - start) >= max(self.clearance, 2 * self.visit_radius)
+                    and all(self._inside(p, self.robot.r) for p in pair)
+                    and all(np.linalg.norm(p - self._center(o)) >
+                            o.radius + self.robot.r + self.clearance
+                            for p in pair for o in self._fixed_obstacles or ())
+                    and all(np.linalg.norm(p - self._center(v)) > v.core_radius + self.clearance
+                            for p in pair for v in self._fixed_vortices or ()))
+
+        self.start, self.goal = self._sample("endpoints", 0, 1, candidate, valid)
+
     def get_scene(self):
         """返回可作为构造参数复用的场景快照，各容器均为独立副本。
 
@@ -466,6 +515,8 @@ class USVEnv(gym.Env):
         return {"map_size": self.map_size.tolist(), "start": self.start.tolist(),
                 "goal": self.goal.tolist(), "closed_loop": self.closed_loop,
                 "target_selection": self.target_selection,
+                "initial_heading": self._initial_heading_actual,
+                "endpoint_sampling": None, "random_initial_heading": False,
                 "background_current": self.background_current.tolist(),
                 "waypoints": self.waypoints.tolist(),
                 "obstacles": [asdict(o) for o in self.obstacles],
@@ -482,10 +533,16 @@ class USVEnv(gym.Env):
         self._layout_rng = np.random.default_rng(int(layout_seed))
         self._sensor_rng = np.random.default_rng(int(sensor_seed))
         self._ready = False
+        self._sample_endpoints()
         self._generate_scene()
         # 普通任务初始艏向指向终点；闭环起终点重合时保持默认艏向 0 rad。
         theta = 0.0 if self.closed_loop else np.arctan2(*(self.goal - self.start)[::-1])
+        if self.initial_heading is not None:
+            theta = self.initial_heading
+        elif self.random_initial_heading:
+            theta = float(self._layout_rng.uniform(0., 2 * np.pi))
         self.robot.reset(self.start, theta, self.get_current_velocity(*self.start))
+        self._initial_heading_actual = float(self.robot.theta)
         self.visited = np.zeros(self.num_waypoints, dtype=np.int8)
         self._target_index = self._nearest_target_index()
         self.visit_order = []

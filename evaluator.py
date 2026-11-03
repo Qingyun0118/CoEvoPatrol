@@ -31,63 +31,68 @@ def _plain(value):
 
 def _check_encoder(encoder, env):
     """在采样前检查模型的途径点数及障碍槽位数，避免不兼容的草图评估。"""
+    if hasattr(encoder, "validate_env"):
+        encoder.validate_env(env)
+        return
     for key, actual in (("num_waypoints", env.num_waypoints), ("max_objects", env.max_objects)):
         expected = int(getattr(encoder, key))
         if expected != actual:
             raise ValueError(f"评估环境 {key}={actual} 与模型编码配置 {expected} 不一致")
 
 
-def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajectories=False):
-    """在指定种子列表上评估现有策略，返回 (汇总字典, 逐回合记录)。
-
-    eval_env 必须独立于训练环境；所有动作均调用 deterministic=True。
-    航程、用时、能耗代理和平滑度的汇总只统计成功回合；失败原始值仍保留。
-    碰撞率按发生过障碍碰撞的回合比例统计，成功回合也可能发生过碰撞。
-    save_trajectories=True 时需提供 output_dir，轨迹来自环境真实物理子步。
-    """
-    seeds = list(seeds)
-    if not seeds:
-        raise ValueError("评估种子列表不能为空")
+def _output_path(output_dir, save_trajectories):
+    """统一校验轨迹输出要求。"""
     if save_trajectories and output_dir is None:
         raise ValueError("保存评估轨迹时必须指定 output_dir")
-    _check_encoder(encoder, eval_env)
     output_dir = None if output_dir is None else Path(output_dir)
     if output_dir is not None:
-        from runtime import write_json
         output_dir.mkdir(parents=True, exist_ok=True)
+    return output_dir
 
-    records = []
-    for episode, seed in enumerate(seeds):
-        observation, _ = eval_env.reset(seed=int(seed))
-        scene = _plain(eval_env.get_scene())
-        episode_return, actions, rewards = 0.0, [], []
-        terminated = truncated = False
-        while not (terminated or truncated):
-            state = encoder(observation)
-            action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
-            observation, reward, terminated, truncated, info = eval_env.step(action)
-            episode_return += float(reward)
-            if save_trajectories:
-                actions.append(action.copy())
-                rewards.append(float(reward))
 
-        # 成功必须取完整任务的 success，不能用“途径点已访问完”代替。
-        record = _plain(info)
-        record.update(seed=int(seed), episode_return=episode_return, scene=scene,
-                      terminated=bool(terminated), truncated=bool(truncated))
+def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectories, case_id=None):
+    """训练验证、固定套件及独立比较共用的唯一回合执行循环。"""
+    from runtime import write_json
+
+    observation, _ = env.reset(seed=int(seed))
+    scene = _plain(env.get_scene())
+    if hasattr(env, "robot"):
+        scene["initial_heading"] = float(env.robot.theta)
+    episode_return, actions, rewards = 0.0, [], []
+    terminated = truncated = False
+    while not (terminated or truncated):
+        state = encoder(observation)
+        action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
+        observation, reward, terminated, truncated, info = env.step(action)
+        episode_return += float(reward)
         if save_trajectories:
-            episode_name = f"episode_{episode:03d}_seed_{int(seed)}"
-            episode_dir = output_dir / episode_name
-            episode_dir.mkdir(parents=True, exist_ok=True)
-            record["trajectory_file"] = str(Path(episode_name) / "trajectory.npz")
-            write_json(episode_dir / "scene.json", scene)
-            write_json(episode_dir / "record.json", record)
-            np.savez_compressed(episode_dir / "trajectory.npz",
-                                trajectory=np.asarray(eval_env.trajectory, dtype=np.float64),
-                                actions=np.asarray(actions, dtype=np.float32),
-                                rewards=np.asarray(rewards, dtype=np.float64))
-        records.append(record)
+            actions.append(action.copy())
+            rewards.append(float(reward))
 
+    # 成功必须取完整任务 success，碰撞则读取累计回合标志。
+    record = _plain(info)
+    record.update(seed=int(seed), episode_return=episode_return, scene=scene,
+                  terminated=bool(terminated), truncated=bool(truncated))
+    if case_id is not None:
+        record["case_id"] = case_id
+    if save_trajectories:
+        episode_name = f"episode_{episode:03d}_seed_{int(seed)}"
+        episode_dir = output_dir / episode_name
+        episode_dir.mkdir(parents=True, exist_ok=True)
+        record["trajectory_file"] = str(Path(episode_name) / "trajectory.npz")
+        write_json(episode_dir / "scene.json", scene)
+        write_json(episode_dir / "record.json", record)
+        np.savez_compressed(episode_dir / "trajectory.npz",
+                            trajectory=np.asarray(env.trajectory, dtype=np.float64),
+                            actions=np.asarray(actions, dtype=np.float32),
+                            rewards=np.asarray(rewards, dtype=np.float64))
+    return record
+
+
+def summarize_records(records):
+    """对原始完整回合统一汇总；无成功时效率均值保持 null。"""
+    if not records:
+        raise ValueError("评估回合不能为空")
     successes = [record for record in records if record["success"]]
     # collision 是环境累计的回合标志，不能使用末控制步的 step_collision 代替。
     collision_episodes = sum(bool(record["collision"]) for record in records)
@@ -96,6 +101,10 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
         "success_rate": len(successes) / len(records),
         "collision_episodes": collision_episodes,
         "collision_rate": collision_episodes / len(records),
+        "collision_free_success_rate": sum(r["success"] and not r["collision"] for r in records) / len(records),
+        "collision_steps_mean": (float(np.mean([r["collision_steps"] for r in records]))
+                                 if all("collision_steps" in r for r in records) else None),
+        "timeout_count": sum(r["termination_reason"] == "time_limit" for r in records),
         "num_visited_mean": float(np.mean([r["num_visited"] for r in records])),
         "episode_return_mean": float(np.mean([r["episode_return"] for r in records])),
         "failure_counts": dict(Counter(str(r["termination_reason"]) for r in records if not r["success"])),
@@ -103,10 +112,51 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
     for metric in ("path_length", "elapsed_time", "energy_proxy", "path_smoothness"):
         summary[f"success_{metric}_mean"] = (
             float(np.mean([record[metric] for record in successes])) if successes else None)
+    return summary
+
+
+def _finish_evaluation(records, output_dir):
+    """保存两种评估入口完全一致的数值产物。"""
+    summary = summarize_records(records)
     if output_dir is not None:
+        from runtime import write_json
         write_json(output_dir / "summary.json", summary)
         write_json(output_dir / "episodes.json", records)
     return summary, records
+
+
+def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajectories=False):
+    """确定性评估已有策略；不更新模型、不写经验池、不改探索随机数。"""
+    seeds = list(seeds)
+    if not seeds:
+        raise ValueError("评估种子列表不能为空")
+    output_dir = _output_path(output_dir, save_trajectories)
+    _check_encoder(encoder, eval_env)
+    records = [_run_episode(agent, eval_env, encoder, seed, episode, output_dir, save_trajectories)
+               for episode, seed in enumerate(seeds)]
+    return _finish_evaluation(records, output_dir)
+
+
+def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False):
+    """重放共享布局与初始艏向，保证不同策略接受相同的完整任务。"""
+    from runtime import build_env, write_json
+
+    if not suite.get("cases"):
+        raise ValueError("评估套件不能为空")
+    output_dir = _output_path(output_dir, save_trajectories)
+    task_config = {"task": suite["task"], "env": suite["env"]}
+    records = []
+    for episode, case in enumerate(suite["cases"]):
+        env = build_env(task_config, suite["task"], scene=case["scene"])
+        try:
+            _check_encoder(encoder, env)
+            records.append(_run_episode(agent, env, encoder, case["seed"], episode,
+                                        output_dir, save_trajectories, case["case_id"]))
+        finally:
+            env.close()
+    if output_dir is not None:
+        write_json(output_dir / "evaluation_scenes.json", suite)
+    return _finish_evaluation(records, output_dir)
 
 
 def main(argv=None):
@@ -131,6 +181,33 @@ def main(argv=None):
     output_dir = args.output_dir or checkpoint.parent.parent / "evaluations" / f"standalone_{stamp}"
     if not output_dir.is_absolute():
         output_dir = PROJECT_ROOT / output_dir
+    if "final_task" in metadata:
+        from experiments.scenes import load_or_create_suite
+
+        final_task = metadata["final_task"]
+        evaluation = metadata.get("evaluation", final_task.get("evaluation", config["evaluation"]))
+        seeds = evaluation[f"{args.split}_seeds"]
+        suite_path = evaluation.get("suite_path")
+        if isinstance(suite_path, dict):
+            suite_path = suite_path[args.split]
+        if suite_path is None:
+            suite_path = Path(evaluation["suite_root"]) / f"{args.split}.json"
+        suite = load_or_create_suite(final_task, seeds, suite_path)
+        logging = config.get("logging", {})
+        writer = SummaryWriter(str(output_dir / "tensorboard"),
+                               flush_secs=logging.get("flush_secs", 30),
+                               max_queue=logging.get("max_queue", 100))
+        try:
+            summary, _ = evaluate_suite(agent, encoder, suite, output_dir=output_dir / "random",
+                                        save_trajectories=not args.no_trajectories)
+            write_scalars(writer, f"{args.split}/random", summary, int(metadata["global_step"]))
+            write_json(output_dir / "evaluation_scenes.json", suite)
+            write_json(output_dir / "summary.json", {"random": summary})
+            print(json.dumps({"output_dir": str(output_dir), "task": suite["task"],
+                              "results": {"random": summary}}, ensure_ascii=False, indent=2))
+        finally:
+            writer.close()
+        return output_dir
     seeds = config["evaluation"][f"{args.split}_seeds"]
     if not seeds:
         raise ValueError("评估种子列表不能为空")

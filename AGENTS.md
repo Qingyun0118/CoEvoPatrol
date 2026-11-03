@@ -15,6 +15,7 @@
 - 根目录 `evaluator.py`：评估回合、指标汇总、结果与轨迹保存、独立评估入口。
 - `Visualization/plot_trajectory.py`：读取评估产物离线绘图；`Plot/` 预留研究图表脚本。
 - `tests/`：使用 unittest 的快速验证；`Results/`：实验生成物。
+- `experiments/`：四个独立实验配置与入口、共享最终任务、场景缓存和统一比较；复用根训练循环。
 
 依赖方向为 trainer → evaluator/runtime → Env/具体算法；算法 → networks/common。
 evaluator 不导入 trainer。新增方法通过一个算法映射接入，不复制训练或评估主循环。
@@ -51,8 +52,17 @@ termination_reason 仅为 success、time_limit 或未结束时的 None。
 该额外净空仅用于随机点；固定途径点、起终点保持原来的船体净空校验，允许靠边设计。
 边距导致地图空间不足时明确报错，不缩小净空或减少点数。
 
-编码顺序：ego、target、goal、waypoints、visited、current、obstacles、obstacle_mask。
-维度为 15+3*N+6*K，默认 N=4、K=5 时 57 维；单个模型的 N/K 固定。
+`endpoint_sampling` 的 random_leg 仅用于N=0开环：50%内点到内点、25%基地到内点、25%内点到基地；
+端点使用布局随机数和现有几何净空，不读取测试轨迹。内点沿用随机途径点边距。
+`random_initial_heading` 在reset时随机艏向；显式 `initial_heading` 优先。初始相对水速和推力为零。
+get_scene 保存实际初始艏向并关闭端点/艏向随机化，固定快照不重新采样。
+
+旧编码顺序：ego、target、goal、waypoints、visited、current、obstacles、obstacle_mask。
+旧编码维度为 15+3*N+6*K，默认 N=4、K=5 时 57 维；单个旧模型的 N/K 固定。
+实验通过 create_encoder/encoder_from_metadata 构建和恢复编码。local_goal 在K=5时为45维，
+不依赖N，goal与target都指向当前目标，不含路线和visited；route_padded容量3时为57维，
+真实N不得超容量，坐标/visited空槽补零，末尾waypoint_mask标识真实槽。不得用伪造已访问点充数。
+新profile及版本、容量、掩码语义入检查点；与旧57维模型不因同维度而自动兼容。
 绝对位置除地图宽高；目标相对位置除地图对角线；障碍位置/半径除感知距离；
 平移速度和海流除 5 m/s，偏航速度除 1 rad/s，推力除 1000 N。
 正余弦和掩码保持原值，输出 float32，不裁剪归一化结果。
@@ -65,6 +75,9 @@ env 字段直接对应 USVEnv 构造参数；路径相对项目根目录，禁�
 device=auto 优先 CUDA，显式 cuda 不可用时报错。开环和闭环独立训练与汇总。
 产物目录：`Results/TD3/<run_id>/<open或closed>/seed_<n>/`。
 保存 config.json、evaluation_scenes.json、models/{best,latest}.pt、tensorboard/、evaluations/。
+新实验目录为 `Results/TD3/<experiment>/<run_id>/closed/seed_<n>/`，另存training_summary.json。
+四个实验以task_config引用共同最终任务；最终参数以experiments/final_task.json为唯一来源。
+共享场景缓存校验完整任务与种子，变更配置使用新suite_root；smoke使用输出根目录下smoke_scenes。
 
 训练时序统一写 TensorBoard，不生成训练 CSV，不在训练循环中绘制 Matplotlib 图片。
 train/*、loss/*、validation/*、test/* 的横轴统一为累计训练控制步，不计评估步。
@@ -88,6 +101,9 @@ out_of_bounds 表示当步是否发生越界裁剪。reset 将这些标志和计
 无成功时 JSON 为 null，TensorBoard 跳过这些均值并记录成功数 0。
 单位为 m、仿真 s、N·s、rad²；energy_proxy 不是焦耳。
 best 依次比较成功率、平均访问数、成功平均航程，完全相同则保留原模型。
+新实验best统一使用完整最终任务验证集。pi2课程用当前阶段验证完成率>=0.9（默认9/10）申请晋级，
+在训练回合边界执行；总预算耗尽不强制升级。success允许碰撞，不能将其解释为无碰撞成功率。
+统一比较同时报告各模型自身成功集及共同成功集的效率、共同集覆盖率与训练来源/累计成本。
 
 ## 运行与检查
 
@@ -102,6 +118,24 @@ python -m Visualization.plot_trajectory --episode-dir <评估回合目录>
 tensorboard --logdir Results/TD3
 python -m unittest discover -s tests -v
 ```
+
+四实验使用与缓存规则见 [experiments/README.md](experiments/README.md)：
+
+```bash
+python -m experiments.pi1_direct.train --device cuda
+python -m experiments.pi1_finetune.train --pretrained <pi1_direct的best.pt> --device cuda
+python -m experiments.pi1_finetune_actor_critic.train --pretrained <同一个pi1_direct的best.pt> --device cuda
+python -m experiments.pi2_curriculum.train --device cuda
+```
+
+默认pi1_direct训练100万步；两种微调各只新增100万步，来源100万时各累计200万，不额外预训练；
+pi2_curriculum总150万步，N=0开环随机→1/2/3闭环。pi1_finetune的transfer_mode=actor_only，
+只迁移新local_goal Actor，Critic重建；pi1_finetune_actor_critic为actor_critic，迁移Actor与双Critic。
+迁移后的target同步各自在线网络，不加载来源的滞后target；两组均重建优化器/replay/update计数，
+前25k步使用迁移策略加探索噪声收集而不更新，学习率不变。source_checkpoint记录transfer_mode与transferred_components。
+两微调使用同来源、同训练seed与同最终缓存作对照；统一比较可仅选两微调，也可同时选四组。
+旧固定零点45维模型不自动兼容。新增检查需覆盖端点/艏向复现、跨N编码/掩码、两种网络迁移及target同步、
+阶段边界与总预算、缓存一致性和比较口径。
 
 smoke 使用单独标记和缩小预算，正式配置默认每任务每种子 100 万步。
 验证需覆盖目标切换/奖励同步、TD3 更新与掩码、模型保存加载、独立评估、TensorBoard 事件读取。

@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from Env.env import USVEnv, sketch_scene
-from Env.observation import ObservationEncoder
+from Env.observation import create_encoder, encoder_from_metadata
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -70,6 +70,9 @@ def build_env(config, task, scene=None):
         scene = sketch_scene(closed_loop=task == "closed")
     if scene is not None:
         kwargs.update(copy.deepcopy(scene))
+        # 快照已经确定端点和初始艏向，不能重新应用训练时的随机初始化。
+        kwargs["endpoint_sampling"] = None
+        kwargs["random_initial_heading"] = False
         # 固定快照的数量由列表推导，避免与随机场景数量发生冲突。
         for list_name, count_name in (("waypoints", "num_waypoints"),
                                        ("obstacles", "num_obstacles"), ("vortices", "num_vortices")):
@@ -99,12 +102,64 @@ def load_checkpoint(path, device="auto"):
     metadata = checkpoint.get("metadata")
     if not metadata or "config" not in metadata or "encoder" not in metadata:
         raise ValueError("检查点缺少 config/encoder 元数据，无法重建评估环境")
-    encoder = ObservationEncoder.from_dict(metadata["encoder"])
+    encoder = encoder_from_metadata(metadata["encoder"])
     resolved = resolve_device(device)
     torch.set_num_threads(int(metadata["config"]["training"].get("torch_num_threads", 1)))
     agent = create_agent(metadata["config"], encoder.state_dim, resolved, int(metadata["seed"]))
     agent.load(path)
     return agent, encoder, metadata
+
+
+def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_only"):
+    """复制指定的在线网络并同步目标网络，不恢复优化器、经验池或更新计数。"""
+    if transfer_mode not in ("actor_only", "actor_critic"):
+        raise ValueError("transfer_mode 必须为 actor_only 或 actor_critic")
+    path = project_path(checkpoint_path).resolve()
+    checkpoint = torch.load(path, map_location=agent.device, weights_only=True)
+    metadata = checkpoint.get("metadata", {})
+    if metadata.get("experiment") != "pi1_direct":
+        raise ValueError("微调来源必须是 pi1_direct 检查点")
+    source_encoder = encoder_from_metadata(metadata.get("encoder", {}))
+    if (encoder.to_dict().get("profile") != "local_goal"
+            or source_encoder.to_dict() != encoder.to_dict()):
+        raise ValueError("微调要求来源和目标均使用相同的 local_goal 编码")
+    if (checkpoint["state_dim"], checkpoint["action_dim"]) != (agent.state_dim, agent.action_dim):
+        raise ValueError("预训练模型的状态/动作维度与微调模型不一致")
+    if checkpoint["config"]["hidden_sizes"] != agent.config["hidden_sizes"]:
+        raise ValueError("预训练 Actor 的网络结构与微调模型不一致")
+    agent.actor.load_state_dict(checkpoint["actor"])
+    agent.actor_target.load_state_dict(agent.actor.state_dict())
+    components = ["actor"]
+    if transfer_mode == "actor_critic":
+        agent.critic.load_state_dict(checkpoint["critic"])
+        agent.critic_target.load_state_dict(agent.critic.state_dict())
+        components.append("critic")
+    source_budget = metadata.get(
+        "training_budget_steps", metadata.get("config", {}).get("training", {}).get("total_timesteps"))
+    if source_budget is None:
+        raise ValueError("预训练模型缺少来源训练预算")
+    # best 可能保存在运行早期，完整运行的实际成本应从同一来源运行汇总读取。
+    source_steps = int(metadata.get("new_training_steps", metadata["global_step"]))
+    cost_basis = "checkpoint"
+    summary_path = path.parent.parent / "training_summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if (summary.get("training_completed") is True
+                and summary.get("experiment") == metadata.get("experiment")
+                and summary.get("seed") == metadata.get("seed")
+                and summary.get("config") == metadata.get("config")
+                and summary.get("global_step", -1) >= metadata["global_step"]):
+            source_steps = int(summary["new_training_steps"])
+            cost_basis = "run_summary"
+    return {"path": str(path), "global_step": int(metadata["global_step"]),
+            "training_budget_steps": int(source_budget), "training_steps": source_steps,
+            "cost_basis": cost_basis, "experiment": metadata.get("experiment"),
+            "transfer_mode": transfer_mode, "transferred_components": components}
+
+
+def initialize_actor(agent, checkpoint_path, encoder):
+    """保留原有仅迁移 Actor 的接口及 Critic 从头初始化行为。"""
+    return initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_only")
 
 
 def json_value(value):
@@ -159,4 +214,13 @@ def smoke_config(config):
     config["env"]["max_steps"] = 64
     config["evaluation"].update(frequency=128, validation_seeds=[10000, 10001],
                                 test_seeds=[20000, 20001])
+    if "final_task" in config:
+        config["final_task"]["env"]["max_steps"] = 64
+        config["final_task"]["evaluation"].update(
+            validation_seeds=[10000, 10001], test_seeds=[20000, 20001])
+        suite_root = str(project_path(config["output"]["root"]) / "smoke_scenes")
+        config["evaluation"]["suite_root"] = suite_root
+        config["final_task"]["evaluation"]["suite_root"] = suite_root
+        for stage in config["training_stages"]:
+            stage["env"]["max_steps"] = 64
     return config

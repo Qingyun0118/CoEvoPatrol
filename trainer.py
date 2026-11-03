@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import copy
+import time
 
 import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from Env.observation import ObservationEncoder
-from evaluator import evaluate
-from runtime import (build_env, create_agent, load_config, load_checkpoint, project_path,
+from evaluator import evaluate, evaluate_suite
+from experiments.configuration import FINETUNE_MODES
+from experiments.scenes import load_or_create_suite
+from runtime import (build_env, create_agent, create_encoder, initialize_pretrained,
+                     load_config, load_checkpoint, project_path,
                      resolve_device, seed_everything, smoke_config, timestamp,
                      write_json, write_scalars)
 
@@ -48,38 +51,86 @@ def validation_score(summary):
             -float(length) if length is not None else -float("inf"))
 
 
-def train(config, task, seed, *, run_id=None, device=None):
-    """执行单任务、单种子的独立训练，返回该次运行目录。"""
+class TrainingSchedule:
+    """只预约一级晋升；调用方仅在回合边界执行，预算末不启动新阶段。"""
+
+    def __init__(self, stages, threshold=None):
+        if not stages or (threshold is not None and not 0 <= threshold <= 1):
+            raise ValueError("训练阶段不得为空，课程阈值须位于 [0,1]")
+        self.stages = copy.deepcopy(stages)
+        self.threshold = threshold
+        self.current_stage = 0
+        self.pending_stage = None
+        self.stage_started_step = 0
+
+    def consider(self, success_rate, step, total_steps):
+        if (self.threshold is None or step <= 0 or step >= total_steps
+                or self.pending_stage is not None or self.current_stage == len(self.stages) - 1):
+            return False
+        if success_rate >= self.threshold:
+            self.pending_stage = self.current_stage + 1
+            return True
+        return False
+
+    def advance(self, step, total_steps):
+        if self.pending_stage is None or step >= total_steps:
+            return False
+        self.current_stage = self.pending_stage
+        self.pending_stage = None
+        self.stage_started_step = step
+        return True
+
+
+def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
+    """共用单次训练循环；实验差异由阶段、观测和验证套件表达。"""
     config = copy.deepcopy(config)
+    name = config.get("experiment", {}).get("name")
+    transfer_mode = FINETUNE_MODES.get(name)
+    if transfer_mode is not None:
+        if pretrained is None:
+            raise ValueError(f"{name} 必须指定 --pretrained，只执行完整任务微调")
+        if config["experiment"].get("transfer_mode", transfer_mode) != transfer_mode:
+            raise ValueError("微调迁移模式与实验入口不一致")
+        config["experiment"]["transfer_mode"] = transfer_mode
+    if pretrained is not None and transfer_mode is None:
+        raise ValueError("只有微调实验接受预训练模型")
     device = resolve_device(device or config.get("device", "auto"))
     seed_everything(seed)
+    started = time.perf_counter()
     settings = config["training"]
     torch.set_num_threads(int(settings.get("torch_num_threads", 1)))
     total_steps = int(settings["total_timesteps"])
     learning_starts = int(settings["learning_starts"])
-    train_freq = int(settings["train_freq"])
-    gradient_steps = int(settings["gradient_steps"])
-    interval = int(config["logging"]["scalar_interval"])
-    frequency = int(config["evaluation"]["frequency"])
+    train_freq, gradient_steps = int(settings["train_freq"]), int(settings["gradient_steps"])
+    interval, frequency = int(config["logging"]["scalar_interval"]), int(config["evaluation"]["frequency"])
     if min(total_steps, train_freq, gradient_steps, interval, frequency) <= 0 or learning_starts < 0:
         raise ValueError("训练步数、更新与记录频率须为正数，预热步数不得为负")
+    warmup_source = settings.get("warmup_action_source", "uniform")
+    if warmup_source not in ("uniform", "policy"):
+        raise ValueError("预热动作来源必须为 uniform 或 policy")
+    if transfer_mode is not None and warmup_source != "policy":
+        raise ValueError("微调收集期必须使用迁移策略，而非均匀随机动作")
+    stages = config.get("training_stages", [{"name": "training", "task": task, "env": config["env"]}])
+    schedule = TrainingSchedule(stages, config.get("curriculum", {}).get("threshold"))
     run_id = run_id or (("smoke_" if config.get("smoke") else "") + timestamp())
-    run_dir = (project_path(config["output"]["root"]) / config["algorithm"]["name"] /
-               run_id / task / f"seed_{seed}")
+    root = project_path(config["output"]["root"]) / config["algorithm"]["name"]
+    if name:
+        root = root / name
+    run_dir = root / run_id / task / f"seed_{seed}"
+
+    def stage_env():
+        stage = schedule.stages[schedule.current_stage]
+        return build_env({**config, "env": stage["env"]}, stage["task"])
+
+    env = stage_env()
+    encoder = create_encoder(env, config.get("observation"))
+    agent = create_agent(config, encoder.state_dim, device, seed)
+    source_checkpoint = (initialize_pretrained(agent, pretrained, encoder, transfer_mode)
+                         if pretrained is not None else None)
+    source_steps = 0 if source_checkpoint is None else source_checkpoint["training_steps"]
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "models").mkdir()
     write_json(run_dir / "config.json", config)
-
-    env = build_env(config, task)
-    eval_env = build_env(config, task)
-    encoder = ObservationEncoder(env)
-    # 草图预设的 N/K 需要在训练开始前与当前模型核对。
-    if config["evaluation"].get("include_sketch", True):
-        sketch_env = build_env(config, task, scene="sketch")
-        if (sketch_env.num_waypoints, sketch_env.max_objects) != (env.num_waypoints, env.max_objects):
-            raise ValueError("草图评估的途径点数/障碍槽位与模型不一致，请关闭 include_sketch 或调整配置")
-        sketch_env.close()
-    agent = create_agent(config, encoder.state_dim, device, seed)
     writer = SummaryWriter(str(run_dir / "tensorboard"),
                            flush_secs=int(config["logging"]["flush_secs"]),
                            max_queue=int(config["logging"]["max_queue"]))
@@ -88,52 +139,101 @@ def train(config, task, seed, *, run_id=None, device=None):
     validation_seeds = config["evaluation"]["validation_seeds"]
     if not validation_seeds:
         raise ValueError("validation_seeds 不得为空")
-    scene_records = {"task": task, "validation": [], "test": [], "sketch": []}
+    final_task = config.get("final_task")
+    final_suite, eval_env = None, None
+    stage_suites = {}
+    scene_records = {"task": task, "validation": [], "test": [], "sketch": [], "stages": {}}
+    stage_history = [{"stage": 0, "name": stages[0]["name"], "step": 0}]
     best_score = None
+    training_seconds = None
+    completed_episodes = collision_episodes = 0
 
     def metadata(step):
-        return {"config": config, "task": task, "seed": int(seed), "global_step": int(step),
-                "device": str(device), "encoder": encoder.to_dict()}
+        values = {"config": config, "task": task, "seed": int(seed), "global_step": int(step),
+                  "device": str(device), "encoder": encoder.to_dict()}
+        if name:
+            values.update(experiment=name, final_task=final_task,
+                          evaluation={key: config["evaluation"][key] for key in
+                                      ("suite_root", "validation_seeds", "test_seeds")},
+                          current_stage=schedule.current_stage, pending_stage=schedule.pending_stage,
+                          stage_name=stages[schedule.current_stage]["name"],
+                          stage_started_step=schedule.stage_started_step, stage_history=stage_history,
+                          curriculum_completed=(schedule.current_stage == len(stages) - 1)
+                                               if name == "pi2_curriculum" else None,
+                          training_budget_steps=total_steps, new_training_steps=int(step),
+                          source_training_steps=source_steps, cumulative_training_steps=source_steps + int(step),
+                          source_checkpoint=source_checkpoint,
+                          training_elapsed_seconds=(time.perf_counter() - started)
+                                                   if training_seconds is None else training_seconds)
+        return values
 
     def validate(step):
         nonlocal best_score
-        summary, records = evaluate(agent, eval_env, encoder, validation_seeds,
-            output_dir=run_dir / "evaluations" / f"validation_{step:09d}")
-        write_scalars(writer, "validation/random", summary, step)
+        output = run_dir / "evaluations" / f"validation_{step:09d}"
+        if name:
+            summary, records = evaluate_suite(agent, encoder, final_suite, output_dir=output)
+            write_scalars(writer, "validation/final", summary, step)
+        else:
+            summary, records = evaluate(agent, eval_env, encoder, validation_seeds, output_dir=output)
+            write_scalars(writer, "validation/random", summary, step)
         if not scene_records["validation"]:
             scene_records["validation"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
-            write_json(run_dir / "evaluation_scenes.json", scene_records)
+        if schedule.threshold is not None:
+            index = schedule.current_stage
+            stage = stages[index]
+            if stage["task"] == final_task["task"] and stage["env"] == final_task["env"]:
+                stage_summary = summary
+            else:
+                if index not in stage_suites:
+                    path = project_path(config["evaluation"]["suite_root"]) / "stages" / f"{index}.json"
+                    stage_suites[index] = load_or_create_suite(stage, validation_seeds, path)
+                    scene_records["stages"][str(index)] = stage_suites[index]
+                stage_summary, _ = evaluate_suite(agent, encoder, stage_suites[index],
+                    output_dir=run_dir / "evaluations" / f"stage_{index}_{step:09d}")
+            write_scalars(writer, f"validation/stage_{index}", stage_summary, step)
+            if schedule.consider(stage_summary["success_rate"], step, total_steps):
+                print(f"课程达标：stage={index}，将在当前回合结束后进入 {schedule.pending_stage}", flush=True)
         score = validation_score(summary)
         if best_score is None or score > best_score:
             best_score = score
             agent.save(run_dir / "models" / "best.pt", metadata(step))
         agent.save(run_dir / "models" / "latest.pt", metadata(step))
-        print(f"[{task} seed={seed}] step={step} success={summary['success_rate']:.3f} "
-              f"visited={summary['num_visited_mean']:.2f}", flush=True)
+        write_json(run_dir / "evaluation_scenes.json", scene_records)
+        print(f"[{name or task} seed={seed}] step={step} stage={schedule.current_stage} "
+              f"success={summary['success_rate']:.3f} visited={summary['num_visited_mean']:.2f}", flush=True)
 
     print(f"训练目录：{run_dir}\n实际设备：{device}，输入维度：{encoder.state_dim}", flush=True)
     step = 0
     try:
+        if name:
+            suite_root = project_path(config["evaluation"]["suite_root"])
+            final_suite = load_or_create_suite(final_task, validation_seeds, suite_root / "validation.json")
+        else:
+            eval_env = build_env(config, task)
+            if config["evaluation"].get("include_sketch", True):
+                sketch_env = build_env(config, task, scene="sketch")
+                try:
+                    encoder.validate_env(sketch_env)
+                finally:
+                    sketch_env.close()
         obs, _ = env.reset(seed=seed)
-        state = encoder(obs)
-        episode_return = 0.0
-        # 仅按本次训练已经结束的回合统计，验证和测试不进入累计分母。
-        completed_episodes = collision_episodes = 0
+        state, episode_return = encoder(obs), 0.0
         validate(0)
         for step in range(1, total_steps + 1):
             action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
-                      if step <= learning_starts else agent.act(state))
+                      if step <= learning_starts and warmup_source == "uniform" else agent.act(state))
             next_obs, reward, terminated, truncated, info = env.step(action)
             next_state = encoder(next_obs)
-            # 终止与截断分别保存，必须先入库，再用新回合观测替换 state。
+            # 必须先保存当前环境真实末观测，再执行任何 reset 或课程环境切换。
             agent.observe({"state": state, "action": action, "reward": reward,
                            "next_state": next_state, "terminated": terminated, "truncated": truncated})
             if step > learning_starts and (step - learning_starts) % train_freq == 0:
                 for _ in range(gradient_steps):
                     window.add(agent.update())
-            episode_return += reward
             state = next_state
-            if terminated or truncated:
+            episode_return += reward
+            done = terminated or truncated
+            if done:
                 completed_episodes += 1
                 collision_episodes += int(info["collision"])
                 values = {"episode_return": episode_return, "success": info["success"],
@@ -143,22 +243,50 @@ def train(config, task, seed, *, run_id=None, device=None):
                 values.update({key: info[key] for key in
                                ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
                 write_scalars(writer, "train", values, step)
-                obs, _ = env.reset()
-                state, episode_return = encoder(obs), 0.0
+                if schedule.threshold is not None:
+                    write_scalars(writer, f"train/stage_{schedule.current_stage}", values, step)
             if step % interval == 0:
+                if schedule.threshold is not None:
+                    write_scalars(writer, "curriculum", {"stage": schedule.current_stage}, step)
                 window.flush(writer, step)
             if step % frequency == 0:
                 validate(step)
+            if done and step < total_steps:
+                if schedule.advance(step, total_steps):
+                    env.close()
+                    env = stage_env()
+                    encoder.validate_env(env)
+                    stage_history.append({"stage": schedule.current_stage,
+                                          "name": stages[schedule.current_stage]["name"], "step": step})
+                    obs, _ = env.reset(seed=seed + schedule.current_stage * 1000)
+                    agent.save(run_dir / "models" / "latest.pt", metadata(step))
+                    print(f"课程切换：stage={schedule.current_stage}，step={step}", flush=True)
+                else:
+                    obs, _ = env.reset()
+                state, episode_return = encoder(obs), 0.0
         if total_steps % frequency:
             validate(total_steps)
-        # 最终测试只读取最佳模型，测试结果不反过来参与模型选择。
+        window.flush(writer, step)
+        training_seconds = time.perf_counter() - started
+        agent.save(run_dir / "models" / "latest.pt", metadata(step))
+        report = metadata(step)
+        report.update(training_completed=True, completed_episodes=completed_episodes,
+                      collision_episodes=collision_episodes)
+        write_json(run_dir / "training_summary.json", report)
+        # 最终测试只用最终验证集选出的模型，不参与晋级或选模。
         test_agent, test_encoder, _ = load_checkpoint(run_dir / "models" / "best.pt", device)
-        summary, records = evaluate(test_agent, eval_env, test_encoder,
-            config["evaluation"]["test_seeds"], output_dir=run_dir / "evaluations" / "test_random",
-            save_trajectories=True)
+        if name:
+            test_suite = load_or_create_suite(final_task, config["evaluation"]["test_seeds"],
+                                              suite_root / "test.json")
+            summary, records = evaluate_suite(test_agent, test_encoder, test_suite,
+                output_dir=run_dir / "evaluations" / "test_random", save_trajectories=True)
+        else:
+            summary, records = evaluate(test_agent, eval_env, test_encoder,
+                config["evaluation"]["test_seeds"], output_dir=run_dir / "evaluations" / "test_random",
+                save_trajectories=True)
         write_scalars(writer, "test/random", summary, total_steps)
         scene_records["test"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
-        if config["evaluation"].get("include_sketch", True):
+        if not name and config["evaluation"].get("include_sketch", True):
             sketch_env = build_env(config, task, scene="sketch")
             try:
                 summary, records = evaluate(test_agent, sketch_env, test_encoder, [30000],
@@ -172,7 +300,8 @@ def train(config, task, seed, *, run_id=None, device=None):
         window.flush(writer, step)
         writer.close()
         env.close()
-        eval_env.close()
+        if eval_env is not None:
+            eval_env.close()
     return run_dir
 
 

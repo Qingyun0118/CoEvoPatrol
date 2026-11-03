@@ -1,0 +1,87 @@
+# 四种导航训练实验
+
+在项目根目录、conda `rlenv` 中运行。四个入口共用 `trainer.py`，原有 `trainer.py`、`evaluator.py` 入口保留。
+
+| 实验 | 默认新增训练步数 | 训练与最终推理 |
+|---|---:|---|
+| `pi1_direct` | 1,000,000 | 随机单航段训练；完整任务中按活动目标直接复用，不微调 |
+| `pi1_finetune` | 1,000,000 | 载入已有 `pi1_direct` 的 Actor，在完整任务上微调；不额外训练一个预训练模型 |
+| `pi1_finetune_actor_critic` | 1,000,000 | 载入同一 `pi1_direct` 的 Actor和双Critic，在完整任务上微调；不额外预训练 |
+| `pi2_curriculum` | 1,500,000 | 从随机单航段开始，按验证完成率逐级增加途径点 |
+
+两种微调各自默认使用已完成100万步的来源训练，再新增100万步，累计训练成本各为200万步，共用同一次预训练结果。比较结果分别记录预算、来源成本、新训练步数与累计成本。来源路径应保留在原运行目录中，以便读取同目录的完整 `training_summary.json`；若只拷贝一个 `best.pt`，只能确认检查点之前的训练步数，配置预算不能充当已执行成本。
+
+## 训练
+
+```bash
+python -m experiments.pi1_direct.train --device cuda
+python -m experiments.pi1_finetune.train --pretrained Results/TD3/pi1_direct/<run_id>/closed/seed_0/models/best.pt --device cuda
+python -m experiments.pi1_finetune_actor_critic.train --pretrained Results/TD3/pi1_direct/<run_id>/closed/seed_0/models/best.pt --device cuda
+python -m experiments.pi2_curriculum.train --device cuda
+```
+
+四个入口均支持 `-C <实验配置.json>`、`--smoke-test`、`--output-root <结果根目录>` 和 `--device cpu`。默认实验配置分别在同名子目录的 `config.json`，两种微调均须显式提供 `--pretrained`。
+
+微调要求来源使用新 `local_goal` 编码，与目标模型的物理尺度和网络结构一致。旧固定零途径点模型即使也是45维，也不会自动视为兼容。
+
+| 微调组 | `experiment.transfer_mode` | 迁移的在线网络 | 初始target网络 |
+|---|---|---|---|
+| `pi1_finetune` | `actor_only` | Actor；双Critic重新初始化 | Actor target同步迁移后的在线Actor，Critic target同步新Critic |
+| `pi1_finetune_actor_critic` | `actor_critic` | Actor及双Critic | Actor target、Critic target分别同步迁移后的在线网络，不加载来源的滞后target参数 |
+
+两组的优化器、回放池和更新计数均重新建立，学习率保持原配置。默认前25,000步使用迁移策略加探索噪声收集经验、暂不学习，随后在完整闭环任务上更新；收集步计入新增100万步预算。元数据 `source_checkpoint` 保留 `transfer_mode` 与 `transferred_components`，区分来源路径和迁移内容。
+
+比较两种迁移方式时，使用同一个来源检查点、相同训练seed与任务配置，并复用同一套最终验证/测试缓存；默认配置使用seed=0。
+
+运行目录为：
+
+```text
+Results/TD3/<experiment>/<run_id>/closed/seed_0/
+  config.json
+  training_summary.json
+  evaluation_scenes.json
+  models/{best,latest}.pt
+  tensorboard/
+  evaluations/
+```
+
+路径中的 `closed` 表示共同最终任务；`pi1_direct` 和课程第0阶段实际训练的是开环单航段。`best.pt` 始终按共同最终验证集选取，依次比较成功率、平均访问数、成功平均航程；课程晋级使用当前阶段验证集。阶段验证和最终测试不参与经验回放。
+
+## 任务与观测
+
+各实验通过 `task_config` 引用 `experiments/final_task.json`，后者是最终任务参数与验证、测试种子的共同来源：200×200米地图、3个途径点、10个障碍、4个涡流，访问全部点后返回基地。目标规则为 `nearest_on_reach`：锁定当前最近未访问点，到达后再选；经过其他点仍计访问。切换目标不重置船体状态、场景或回合计时，全程共用2000步上限。
+
+`pi1_direct` 和两种微调共用45维 `local_goal` 观测：仅输入当前活动目标，编码中的 `goal` 同样指向该目标，不输入全部途径点或访问状态。预训练端点按50%内点→内点、25%基地→内点、25%内点→基地采样，使用原有几何净空；内点保留船体半径、访问半径及额外边界机动净空。预训练初始艏向均匀随机，相对水流初速与初始推力为零。
+
+`pi2_curriculum` 使用容量为3的57维 `route_padded` 观测。真实途径点及其 visited 放入前N槽，其余坐标、visited补零，向量末尾增加真实槽为1、空槽为0的 `waypoint_mask`。环境始终按实际N统计任务进度。此57维编码与旧N=4模型的57维编码含义不同，检查点通过 profile、版本及字段布局区分。
+
+课程顺序为 N=0开环随机单航段 → N=1闭环 → N=2闭环 → N=3闭环。每2万训练步验证，当前阶段10个验证回合至少9个成功时申请晋级，在当前训练回合结束后切换。总预算150万步；未达标便留在原阶段，不强制进入最终阶段，也不重置网络、回放池或累计训练步。
+
+碰撞不结束回合，按发生接触的控制步惩罚；越界逐子步裁剪位置，保留速度、艏向与推力。成功率表示完成任务的比例，允许碰撞后成功；课程0.9阈值采用此口径。碰撞率与无碰撞成功率另行报告。
+
+## 共享场景与统一比较
+
+最终验证、测试缓存位于 `final_task.json` 的 `evaluation.suite_root`，保存相同布局、实际初始艏向与评估种子。修改环境参数或种子后应指定新的 `suite_root`；已有缓存与请求不一致时会报错。训练分布只使用公开任务参数，不读取最终测试轨迹。
+
+```bash
+python -m experiments.compare \
+  --task-config experiments/final_task.json \
+  --checkpoint pi1_direct=Results/TD3/pi1_direct/<run_id>/closed/seed_0/models/best.pt \
+  --checkpoint actor_only=Results/TD3/pi1_finetune/<run_id>/closed/seed_0/models/best.pt \
+  --checkpoint actor_critic=Results/TD3/pi1_finetune_actor_critic/<run_id>/closed/seed_0/models/best.pt \
+  --checkpoint pi2_curriculum=Results/TD3/pi2_curriculum/<run_id>/closed/seed_0/models/best.pt \
+  --device cuda \
+  --output-dir Results/comparisons/four_experiments
+```
+
+`--checkpoint LABEL=PATH` 可重复，标签必须唯一；`--output-dir` 可省略。可按上例比较四组，也可只保留 `actor_only` 和 `actor_critic` 两个检查点比较两种微调。比较输出 `comparison.json`、`comparison.md`、共享场景及各模型逐回合记录和轨迹。报告完整任务成功率、无碰撞成功率、碰撞率、平均碰撞步数、超时数和访问数；效率同时按各模型自身成功集与参与比较的所有模型共同成功集计算，列出共同集覆盖率。无成功或共同集为空时保留缺失值。航程单位m、用时s、能耗代理N·s、平滑度rad²；能耗代理不是焦耳。
+
+## 快速检查
+
+```bash
+python -m experiments.pi1_direct.train --device cpu --smoke-test --output-root /tmp/flowpatrol_smoke
+python -m experiments.pi2_curriculum.train --device cpu --smoke-test --output-root /tmp/flowpatrol_smoke
+python -m unittest discover -s tests -v
+```
+
+微调 smoke 同样需要显式 `--pretrained`，可使用第一条 smoke 生成的新 `local_goal` 模型。Smoke 缩短训练预算、回合时限与评估种子，并将场景缓存放在输出根目录下的 `smoke_scenes`，不混入正式缓存。Smoke 用于检查运行流程，不证明策略已经学会任务。
