@@ -117,6 +117,8 @@ def train(config, task, seed, *, run_id=None, device=None):
         obs, _ = env.reset(seed=seed)
         state = encoder(obs)
         episode_return = 0.0
+        # 仅按本次训练已经结束的回合统计，验证和测试不进入累计分母。
+        completed_episodes = collision_episodes = 0
         validate(0)
         for step in range(1, total_steps + 1):
             action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
@@ -132,8 +134,12 @@ def train(config, task, seed, *, run_id=None, device=None):
             episode_return += reward
             state = next_state
             if terminated or truncated:
+                completed_episodes += 1
+                collision_episodes += int(info["collision"])
                 values = {"episode_return": episode_return, "success": info["success"],
-                          "episode_length": info["step_count"], "num_visited": info["num_visited"]}
+                          "episode_length": info["step_count"], "num_visited": info["num_visited"],
+                          "collision": info["collision"], "collision_steps": info["collision_steps"],
+                          "collision_rate": collision_episodes / completed_episodes}
                 values.update({key: info[key] for key in
                                ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
                 write_scalars(writer, "train", values, step)
@@ -172,7 +178,7 @@ def train(config, task, seed, *, run_id=None, device=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="FlowPatrol-RL 统一训练入口")
-    parser.add_argument("-C", "--config", default="Baseline/TD3/config.json")
+    parser.add_argument("-C", "--config", default="Baseline/TD3/config_0waypoints.json")
     parser.add_argument("--task", choices=("open", "closed", "both"))
     parser.add_argument("-D", "--device", default=None)
     parser.add_argument("--smoke-test", action="store_true")

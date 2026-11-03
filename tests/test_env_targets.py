@@ -130,12 +130,13 @@ class TargetSelectionTests(unittest.TestCase):
         self.assert_target(env, observation, info, -1)
         np.testing.assert_array_equal(observation["visited"], [1])
 
-    def test_failure_precedes_visit(self):
+    def test_collision_does_not_skip_waypoint_visit(self):
         env = make_env(waypoints=[(52., 20.)], obstacles=[(45., 20., 4.)])
-        observation, _, terminated, truncated, info = scripted_step(env, [(50., 20.)])
-        self.assertTrue(terminated and not truncated and info["collision"])
-        self.assertEqual(info["num_visited"], 0)
-        self.assert_target(env, observation, info, 0)
+        observation, _, terminated, truncated, info = scripted_step(env, [(50., 20.)] * 10)
+        self.assertFalse(terminated or truncated)
+        self.assertTrue(info["collision"])
+        self.assertEqual(info["num_visited"], 1)
+        self.assert_target(env, observation, info, -1)
 
     def test_snapshot_and_reset_restore_mode_and_initial_target(self):
         env = make_env()

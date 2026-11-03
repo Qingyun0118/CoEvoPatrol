@@ -42,6 +42,7 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
 
     eval_env 必须独立于训练环境；所有动作均调用 deterministic=True。
     航程、用时、能耗代理和平滑度的汇总只统计成功回合；失败原始值仍保留。
+    碰撞率按发生过障碍碰撞的回合比例统计，成功回合也可能发生过碰撞。
     save_trajectories=True 时需提供 output_dir，轨迹来自环境真实物理子步。
     """
     seeds = list(seeds)
@@ -88,9 +89,13 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
         records.append(record)
 
     successes = [record for record in records if record["success"]]
+    # collision 是环境累计的回合标志，不能使用末控制步的 step_collision 代替。
+    collision_episodes = sum(bool(record["collision"]) for record in records)
     summary = {
         "num_episodes": len(records), "success_count": len(successes),
         "success_rate": len(successes) / len(records),
+        "collision_episodes": collision_episodes,
+        "collision_rate": collision_episodes / len(records),
         "num_visited_mean": float(np.mean([r["num_visited"] for r in records])),
         "episode_return_mean": float(np.mean([r["episode_return"] for r in records])),
         "failure_counts": dict(Counter(str(r["termination_reason"]) for r in records if not r["success"])),

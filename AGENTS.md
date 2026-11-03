@@ -7,7 +7,8 @@
 
 - `Env/env.py`：动力学、场景、目标状态、奖励、终止和原始指标；不依赖算法。
 - `Env/observation.py`：所有方法共用的固定尺度观测编码。
-- `Baseline/<方法名>/agent.py`、`networks.py`、`config.json`：算法与方法配置。
+- `Baseline/<方法名>/agent.py`、`networks.py`、`config*.json`：算法与方法配置。
+  TD3 当前按场景提供 `config_0waypoints.json` 和 `config_3waypoints.json`。
 - `Baseline/common.py`：实际共用的 ReplayBuffer；算法也可使用自己的存储方式。
 - 根目录 `runtime.py`：配置、设备、环境和算法构建、检查点重建。
 - 根目录 `trainer.py`：统一训练循环、预热、更新调度、TensorBoard、模型保存。
@@ -39,6 +40,17 @@ trainer 管理唯一一套预热门槛与更新节拍。确定性评估不写经
 obs.target 是下一动作目标的艇体系相对位置；info.target_index=-1 表示最终终点。
 get_scene 保存目标选择模式，但不保存回合访问进度。
 
+回合仅在完成任务时 terminated，达到 max_steps 时 truncated；障碍碰撞和越界均不结束回合。
+碰撞逐物理子步按真实船体圆检测，每个发生接触的控制步只加一次 collision_penalty（默认 -50），
+持续接触跨步持续受罚，不反弹、不重置速度。越界逐子步将中心裁剪到 [船体半径, 地图尺寸-船体半径]，
+不改速度、艏向或推力；每个发生裁剪的控制步只加一次 boundary_penalty（默认 -1）。
+裁剪后的位置用于航程、轨迹、平滑度和到达判定；碰撞、越界、访问和成功奖惩独立相加。
+termination_reason 仅为 success、time_limit 或未结束时的 None。
+
+随机途径点距边界至少为船体半径+visit_radius+waypoint_boundary_clearance，后者默认 5 m、允许零。
+该额外净空仅用于随机点；固定途径点、起终点保持原来的船体净空校验，允许靠边设计。
+边距导致地图空间不足时明确报错，不缩小净空或减少点数。
+
 编码顺序：ego、target、goal、waypoints、visited、current、obstacles、obstacle_mask。
 维度为 15+3*N+6*K，默认 N=4、K=5 时 57 维；单个模型的 N/K 固定。
 绝对位置除地图宽高；目标相对位置除地图对角线；障碍位置/半径除感知距离；
@@ -66,6 +78,12 @@ evaluate 接收已有 agent 与独立环境，返回 summary/records，不创建
 默认随机训练；验证种子 10000–10009，最终测试种子 20000–20099，固定布局快照。
 草图预设单独报告；观测维度必须与模型一致。
 沿用 success、num_visited、termination_reason、path_length、elapsed_time、energy_proxy、path_smoothness。
+info.collision 是回合累计碰撞标志，step_collision 是当步标志，collision_steps 是碰撞控制步数；
+out_of_bounds 表示当步是否发生越界裁剪。reset 将这些标志和计数全部清零。
+碰撞率仅统计障碍碰撞，定义为发生过碰撞的回合数/全部回合数；成功和碰撞可以同时为真。
+评估 JSON 和 TensorBoard 汇总 collision_episodes、collision_rate；逐回合保留全部原始标志与计数。
+训练每回合记录 train/collision、train/collision_steps、train/collision_rate，后者按当前训练运行
+全部已结束回合累计；周期评估和未结束回合不进入分母。
 成功率与平均访问数统计全回合；航程、用时、能耗代理和平滑度单列成功回合均值。
 无成功时 JSON 为 null，TensorBoard 跳过这些均值并记录成功数 0。
 单位为 m、仿真 s、N·s、rad²；energy_proxy 不是焦耳。
@@ -76,10 +94,10 @@ best 依次比较成功率、平均访问数、成功平均航程，完全相同
 在项目根目录、conda rlenv 中运行：
 
 ```bash
-python trainer.py -C Baseline/TD3/config.json --task open --device cuda
-python trainer.py -C Baseline/TD3/config.json --task closed --device cuda
+python trainer.py -C Baseline/TD3/config_3waypoints.json --task open --device cuda
+python trainer.py -C Baseline/TD3/config_3waypoints.json --task closed --device cuda
 python evaluator.py --checkpoint <模型路径>
-python trainer.py -C Baseline/TD3/config.json --smoke-test
+python trainer.py -C Baseline/TD3/config_3waypoints.json --smoke-test
 python -m Visualization.plot_trajectory --episode-dir <评估回合目录>
 tensorboard --logdir Results/TD3
 python -m unittest discover -s tests -v
@@ -87,4 +105,6 @@ python -m unittest discover -s tests -v
 
 smoke 使用单独标记和缩小预算，正式配置默认每任务每种子 100 万步。
 验证需覆盖目标切换/奖励同步、TD3 更新与掩码、模型保存加载、独立评估、TensorBoard 事件读取。
+碰撞改动需验证跨步接触与脱离、碰撞后成功/超时、各奖惩叠加、四边及角点裁剪、靠边目标/基地
+可达、随机边距和固定坐标保持，以及训练/评估碰撞率的一致性。
 短程跑通仅证明实现闭环，不作为策略学会巡航或算法优越性的证据。

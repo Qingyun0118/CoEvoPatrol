@@ -205,11 +205,15 @@ class USVEnv(gym.Env):
       background_current：世界系恒定背景流；各涡流速度在其基础上叠加。
       obstacle_radius：随机障碍物半径；两个 vortex_*_range 控制随机涡核半径和核边流速。
       clearance：随机采样的额外净空；固定布局只进行边界及真实几何碰撞校验。
+      waypoint_boundary_clearance：随机途径点在船体半径和访问半径之外的边界机动净空。
+        不改变固定途径点、起点和终点的位置要求。
       max_sampling_attempts：每个随机对象的最大放置尝试次数，失败时不会减少数量。
       visit_radius / max_steps：到达判定距离及每回合最大控制步数。
       sensor_range / max_objects / perception_noise：感知距离、障碍观测槽位数及噪声开关。
-      timestep_penalty / progress_weight / waypoint_reward / goal_reward / collision_penalty：
-        每步惩罚、距离进展权重、首次访问奖励、完整任务奖励及碰撞或越界惩罚。
+      timestep_penalty / progress_weight / waypoint_reward / goal_reward：
+        每步惩罚、距离进展权重、首次访问奖励及完整任务奖励。
+      collision_penalty / boundary_penalty：每个发生障碍碰撞或越界裁剪的控制步分别扣一次。
+        碰撞和越界均不结束回合；越界仅裁剪位置，保留速度、艏向及推力。
       render_mode：human 弹出绘图窗口，rgb_array 返回 RGB 图像数组。
 
     观测字典（物理量为 float32，掩码为 int8；N 为途径点数，K 为障碍槽位数）：
@@ -226,6 +230,9 @@ class USVEnv(gym.Env):
     半径估计为 0.8*r + 0.2*r*vonmises(0,1)/pi。碰撞始终使用无噪声的真实几何。
     energy_proxy 为绝对推力时间积分（N·s），并非焦耳意义的能耗；
     path_smoothness 为航迹几何转角平方和（rad²），不等同于艇艏角变化量。
+    info.collision 为回合累计碰撞标志，step_collision 为当步标志，collision_steps
+    为碰撞控制步数；out_of_bounds 表示当步是否发生越界裁剪。重置时全部清零。
+    回合只因完整任务成功而终止，或因达到最大控制步数而超时截断。
     """
 
     metadata = {"render_modes": ["human", "rgb_array"], "render_fps": 2}
@@ -237,10 +244,11 @@ class USVEnv(gym.Env):
         target_selection="nearest_each_step",
         obstacle_radius=4.0, vortex_core_radius_range=(5.0, 8.0),
         vortex_edge_speed_range=(1.0, 1.5), clearance=10.0,
+        waypoint_boundary_clearance=5.0,
         max_sampling_attempts=5000, visit_radius=2.0, max_steps=2000,
         sensor_range=20.0, max_objects=5, perception_noise=True,
         timestep_penalty=-0.1, progress_weight=1.0, waypoint_reward=10.0,
-        goal_reward=50.0, collision_penalty=-50.0, render_mode=None,
+        goal_reward=50.0, collision_penalty=-50.0, boundary_penalty=-1.0, render_mode=None,
     ):
         super().__init__()
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
@@ -277,6 +285,8 @@ class USVEnv(gym.Env):
         self.vortex_core_radius_range = self._range(vortex_core_radius_range, "vortex_core_radius_range")
         self.vortex_edge_speed_range = self._range(vortex_edge_speed_range, "vortex_edge_speed_range", True)
         self.clearance = _positive(clearance, "clearance", True)
+        self.waypoint_boundary_clearance = _positive(
+            waypoint_boundary_clearance, "waypoint_boundary_clearance", True)
         self.visit_radius = _positive(visit_radius, "visit_radius")
         self.sensor_range = _positive(sensor_range, "sensor_range")
         self.max_steps = _count(max_steps, None, 2000, "max_steps")
@@ -287,7 +297,7 @@ class USVEnv(gym.Env):
         self.perception_noise = bool(perception_noise)
         for name, value in (("timestep_penalty", timestep_penalty), ("progress_weight", progress_weight),
                             ("waypoint_reward", waypoint_reward), ("goal_reward", goal_reward),
-                            ("collision_penalty", collision_penalty)):
+                            ("collision_penalty", collision_penalty), ("boundary_penalty", boundary_penalty)):
             if not np.isfinite(value):
                 raise ValueError(f"{name} must be finite")
             setattr(self, name, float(value))
@@ -400,8 +410,10 @@ class USVEnv(gym.Env):
                                     o.radius + self.robot.r + self.clearance for o in fixed_obstacles)
                             and all(np.linalg.norm(point - self._center(v)) >
                                     v.core_radius + self.clearance for v in fixed_vortices))
+                # 随机点为到达后转向预留机动空间；固定边缘任务仍使用原始坐标。
+                boundary_margin = self.robot.r + self.visit_radius + self.waypoint_boundary_clearance
                 sampled.append(self._sample("waypoint", i, self.num_waypoints,
-                    lambda: self._sample_position(max(self.robot.r, self.visit_radius)), valid))
+                    lambda: self._sample_position(boundary_margin), valid))
             self.waypoints = np.array(sampled, dtype=np.float64).reshape(-1, 2)
         points.extend(self.waypoints)
 
@@ -483,6 +495,9 @@ class USVEnv(gym.Env):
         self._last_path_direction = None
         self._terminated = self._truncated = False
         self._reason = None
+        # 碰撞保留回合累计标志；当步标志独立重置，以记录瞬时接触和脱离后的状态。
+        self.collision = self.step_collision = self.out_of_bounds = False
+        self.collision_steps = 0
         self._ready = True
         observation = self._get_observation()
         info = self._get_info()
@@ -569,11 +584,12 @@ class USVEnv(gym.Env):
         }
 
     def _get_info(self, newly_visited=()):
-        """返回访问记录、终止原因和累计指标；复制可变状态以免后续步进覆盖。"""
-        return {"success": self._reason == "success", "collision": self._reason == "collision",
+        """返回访问记录、终止原因和碰撞指标；累计标志在脱离障碍后仍保留。"""
+        return {"success": self._reason == "success", "collision": self.collision,
+                "step_collision": self.step_collision, "collision_steps": self.collision_steps,
                 "closed_loop": self.closed_loop,
                 "target_index": self._target_index,
-                "out_of_bounds": self._reason == "out_of_bounds", "termination_reason": self._reason,
+                "out_of_bounds": self.out_of_bounds, "termination_reason": self._reason,
                 "visited": self.visited.copy(), "visit_order": list(self.visit_order),
                 "new_waypoints": list(newly_visited), "num_visited": int(self.visited.sum()),
                 "step_count": self.step_count, "path_length": float(self.path_length),
@@ -595,12 +611,19 @@ class USVEnv(gym.Env):
         target = self._target_position().copy()
         distance_before = np.linalg.norm(target - position)
         newly_visited = []
+        self.step_collision = self.out_of_bounds = False
 
         for substep in range(self.robot.N):
             previous = self.robot.position
             current = self.get_current_velocity(*previous)
             self.robot.update_state(action, current, is_new_action=substep == 0)
             position = self.robot.position
+            # 先约束实际位置，再统计航程、轨迹和到达；不反弹，也不清零速度或推力。
+            constrained = np.clip(position, self.robot.r, self.map_size - self.robot.r)
+            if np.any(position != constrained):
+                self.out_of_bounds = True
+                self.robot.x, self.robot.y = map(float, constrained)
+                position = constrained
             displacement = position - previous
             distance = np.linalg.norm(displacement)
             # 指标按实际执行的物理子步累计，提前终止时不会计入剩余子步。
@@ -616,15 +639,10 @@ class USVEnv(gym.Env):
                 self._last_path_direction = direction
             self.trajectory.append(np.array([*position, self.robot.theta]))
 
-            # 每个子步先按真实几何检查碰撞和船体越界，失败优先于访问与成功判定。
+            # 按真实船体几何检测每个子步，接触只计入惩罚，不打断后续积分和访问。
             if any(np.linalg.norm(position - self._center(o)) <= self.robot.r + o.radius
                    for o in self.obstacles):
-                self._reason = "collision"
-            elif not self._inside(position, self.robot.r):
-                self._reason = "out_of_bounds"
-            if self._reason is not None:
-                self._terminated = True
-                break
+                self.step_collision = True
             # 途径点自由访问，首次进入到达半径时标记，重复经过不会再次奖励。
             reached = np.flatnonzero((self.visited == 0) &
                                      (np.linalg.norm(self.waypoints - position, axis=1) <= self.visit_radius))
@@ -647,17 +665,21 @@ class USVEnv(gym.Env):
         # 返回的新观测与下一动作目标同步，包括超时前最后一步发生的目标切换。
         self._update_target()
         self.step_count += 1
-        # 只有尚未成功或失败的回合才会超时截断，时间上限不覆盖真实终止结果。
+        self.collision = self.collision or self.step_collision
+        self.collision_steps += int(self.step_collision)
+        # 只有尚未成功的回合才会超时截断，时间上限不覆盖成功结果。
         if not self._terminated and self.step_count >= self.max_steps:
             self._reason, self._truncated = "time_limit", True
-        # 每控制步结算一次时间惩罚、距离进展和新增访问奖励，再叠加终止奖惩。
+        # 各类奖惩独立相加；持续接触跨控制步重复罚，同一步多个接触子步只罚一次。
         reward = (self.timestep_penalty + self.progress_weight *
                   (distance_before - np.linalg.norm(target - self.robot.position)) +
                   self.waypoint_reward * len(newly_visited))
         if self._reason == "success":
             reward += self.goal_reward
-        elif self._reason in ("collision", "out_of_bounds"):
+        if self.step_collision:
             reward += self.collision_penalty
+        if self.out_of_bounds:
+            reward += self.boundary_penalty
         observation, info = self._get_observation(), self._get_info(newly_visited)
         if self.render_mode == "human":
             self.render()
