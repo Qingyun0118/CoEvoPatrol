@@ -34,6 +34,7 @@
     "clearance": 10.0,
     "max_sampling_attempts": 5000,
     "visit_radius": 2.0,
+    "waypoint_boundary_clearance": 5.0,
     "max_steps": 2000,
     "sensor_range": 20.0,
     "max_objects": 5,
@@ -42,7 +43,8 @@
     "progress_weight": 1.0,
     "waypoint_reward": 10.0,
     "goal_reward": 50.0,
-    "collision_penalty": -50.0
+    "collision_penalty": -50.0,
+    "boundary_penalty": -1.0
   },
   "training": {
     "tasks": ["open", "closed"],

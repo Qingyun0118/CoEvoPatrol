@@ -43,19 +43,25 @@ class ScriptedEnv:
 
     def reset(self, *, seed):
         self.seed = seed
+        self.steps = 0
         return {}, {}
 
     def get_scene(self):
         return {"fixture_seed": self.seed}
 
     def step(self, action):
-        success = self.seed != 2
+        self.steps += 1
+        finished = self.steps == 2
+        success = finished and self.seed != 2
+        collision = self.seed in (1, 2)
         path = {1: 10.0, 2: 1.0, 3: 20.0}[self.seed]
         info = {"success": success, "num_visited": 2 if success else 1,
-                "termination_reason": "success" if success else "collision",
+                "termination_reason": ("success" if success else "time_limit") if finished else None,
+                "collision": collision, "step_collision": collision and self.steps == 1,
+                "collision_steps": int(collision), "out_of_bounds": False,
                 "path_length": path, "elapsed_time": path / 2,
                 "energy_proxy": path * 3, "path_smoothness": path / 10}
-        return {}, float(self.seed), True, False, info
+        return {}, float(self.seed) / 2, success, finished and not success, info
 
 
 class FixtureEncoder:
@@ -77,7 +83,9 @@ class EvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(summary["success_rate"], 2 / 3)
         self.assertAlmostEqual(summary["num_visited_mean"], 5 / 3)
         self.assertEqual(summary["episode_return_mean"], 2.0)
-        self.assertEqual(summary["failure_counts"], {"collision": 1})
+        self.assertEqual(summary["failure_counts"], {"time_limit": 1})
+        self.assertEqual(summary["collision_episodes"], 2)
+        self.assertAlmostEqual(summary["collision_rate"], 2 / 3)
         self.assertEqual(summary["success_path_length_mean"], 15.0)
         self.assertEqual(summary["success_elapsed_time_mean"], 7.5)
         self.assertEqual(summary["success_energy_proxy_mean"], 45.0)
@@ -85,10 +93,28 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(records[1]["path_length"], 1.0)
         json.dumps((summary, records), allow_nan=False)
 
+    def test_collision_survives_separation_and_success_in_saved_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary, records = evaluate(ZeroAgent(), ScriptedEnv(), FixtureEncoder(), [1, 2, 3],
+                                        output_dir=directory)
+            # 第一步发生碰撞，末步已脱离；成功与累计碰撞必须同时保留。
+            self.assertTrue(records[0]["success"] and records[0]["collision"])
+            self.assertFalse(records[0]["step_collision"])
+            self.assertEqual(records[0]["collision_steps"], 1)
+            self.assertTrue(records[0]["terminated"])
+            self.assertTrue(records[1]["truncated"])
+            self.assertFalse(records[2]["collision"])
+            saved_summary = json.loads((Path(directory) / "summary.json").read_text())
+            saved_records = json.loads((Path(directory) / "episodes.json").read_text())
+            self.assertEqual(saved_summary, summary)
+            self.assertEqual(saved_records, records)
+
     def test_no_success_uses_null_and_retains_final_info(self):
         env = self.environment(max_steps=2)
         summary, records = evaluate(ZeroAgent(), env, ObservationEncoder(env), [10, 11])
         self.assertEqual(summary["success_count"], 0)
+        self.assertEqual(summary["collision_episodes"], 0)
+        self.assertEqual(summary["collision_rate"], 0.0)
         self.assertEqual(summary["failure_counts"], {"time_limit": 2})
         for metric in ("path_length", "elapsed_time", "energy_proxy", "path_smoothness"):
             self.assertIsNone(summary[f"success_{metric}_mean"])
@@ -173,7 +199,7 @@ class EvaluatorTests(unittest.TestCase):
         from evaluator import main
         from runtime import build_env, create_agent, load_config
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
-        config = load_config("Baseline/TD3/config.json")
+        config = load_config("Baseline/TD3/config_0waypoints.json")
         config["algorithm"].update(hidden_sizes=[16, 16], buffer_size=16, batch_size=2)
         config["env"].update(num_waypoints=0, num_obstacles=0, num_vortices=0,
                               waypoints=[], obstacles=[], vortices=[], background_current=[0, 0])
@@ -191,10 +217,16 @@ class EvaluatorTests(unittest.TestCase):
                 main(["--checkpoint", str(checkpoint), "--device", "cpu", "--output-dir", str(output)])
             summary = json.loads((output / "summary.json").read_text())
             self.assertEqual(summary["random"]["success_count"], 2)
+            self.assertEqual(summary["random"]["collision_episodes"], 0)
+            self.assertEqual(summary["random"]["collision_rate"], 0.0)
             events = EventAccumulator(str(output / "tensorboard")).Reload()
             event = events.Scalars("test/random/success_rate")[-1]
             self.assertEqual(event.step, 7)
             self.assertEqual(event.value, 1.0)
+            for tag in ("test/random/collision_rate", "test/random/collision_episodes"):
+                event = events.Scalars(tag)[-1]
+                self.assertEqual(event.step, 7)
+                self.assertEqual(event.value, 0.0)
             self.assertTrue((output / "evaluation_scenes.json").exists())
 
 
