@@ -23,10 +23,14 @@ def resolve_config(config=None):
     resolved = copy.deepcopy(DEFAULT_SETTINGS)
     resolved.update(copy.deepcopy(config or {}))
     strategy = resolved["strategy"]
-    if strategy not in ("nearest", "cost_greedy", "cost_tour"):
+    if strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour"):
         raise ValueError("未知目标决策策略")
     if strategy == "nearest":
         return resolved
+    if strategy == "distance_tour":
+        from .distance import resolve_distance_config
+
+        return resolve_distance_config(resolved)
     if resolved.get("version") != 1:
         raise ValueError("不支持的启发式决策版本")
     weights = np.asarray(resolved["weights"], dtype=float)
@@ -144,7 +148,7 @@ def _estimate_resolved(context, target, config, planner):
 def estimate_leg(context, target, config):
     """纯函数式航段估计；只使用context中的当地海流，不取得环境对象。"""
     config = resolve_config(config)
-    if config["strategy"] == "nearest":
+    if config["strategy"] not in ("cost_greedy", "cost_tour"):
         raise ValueError("估计航段需要cost_greedy或cost_tour配置及标定数据")
     planner = ReferencePlanner(context, config["grid_resolution"], config["safety_margin"])
     return _estimate_resolved(context, target, config, planner)
@@ -285,4 +289,10 @@ class HeuristicSelector:
 def make_selector(config=None):
     """最近邻继续由环境原实现执行，不建立无用的决策记录。"""
     resolved = resolve_config(config)
-    return None if resolved["strategy"] == "nearest" else HeuristicSelector(resolved)
+    if resolved["strategy"] == "nearest":
+        return None
+    if resolved["strategy"] == "distance_tour":
+        from .distance import DistanceTourSelector
+
+        return DistanceTourSelector(resolved)
+    return HeuristicSelector(resolved)

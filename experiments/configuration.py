@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 from pathlib import Path
 
 from runtime import project_path, resolve_decision_config, smoke_config, timestamp
+from experiments.scoring import resolve_cost_reference
 
 
 FINETUNE_MODES = {"pi1_finetune": "actor_only",
                  "pi1_finetune_actor_critic": "actor_critic",
-                 "pi1_heuristic_greedy": "actor_only", "pi1_heuristic_tour": "actor_only"}
+                 "pi1_heuristic_greedy": "actor_only", "pi1_heuristic_tour": "actor_only",
+                 "pi1_distance_tour": "actor_only"}
 HEURISTIC_EXPERIMENTS = {"pi1_heuristic_greedy": "cost_greedy",
                          "pi1_heuristic_tour": "cost_tour"}
 EXPERIMENTS = ("pi1_direct", *FINETUNE_MODES, "pi2_curriculum")
@@ -32,6 +35,8 @@ def load_experiment_config(path, expected_name=None):
     if name in HEURISTIC_EXPERIMENTS:
         if config.get("decision", {}).get("strategy") != HEURISTIC_EXPERIMENTS[name]:
             raise ValueError("启发式实验名称与决策策略不一致")
+    if name == "pi1_distance_tour" and config.get("decision", {}).get("strategy") != "distance_tour":
+        raise ValueError("距离巡回实验必须使用distance_tour")
     with project_path(config["task_config"]).open(encoding="utf-8") as handle:
         final_task = json.load(handle)
     config["final_task"] = copy.deepcopy(final_task)
@@ -68,6 +73,34 @@ def load_experiment_config(path, expected_name=None):
     return config
 
 
+def resolve_selection_reference(evaluation, calibration_path=None, pretrained=None):
+    """为新实验显式选择评分方式，最近邻/距离巡回也能共用标定尺度。"""
+    evaluation = copy.deepcopy(evaluation)
+    profile = evaluation.get("selection_profile")
+    if profile not in (None, "single_leg", "task_cost"):
+        raise ValueError("未知evaluation.selection_profile")
+    if profile != "task_cost":
+        return evaluation
+    reference = evaluation.get("cost_reference")
+    if calibration_path is not None:
+        path = project_path(calibration_path).resolve()
+        calibration = json.loads(path.read_text(encoding="utf-8"))
+        if calibration.get("version") != 1:
+            raise ValueError("真实J尺度需要version=1的来源标定")
+        reference = {"weights": [.25] * 4, "scales": calibration.get("scales"),
+                     "source_checkpoint": calibration.get("source_checkpoint", {}),
+                     "calibration_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    reference = resolve_cost_reference(reference)
+    if not isinstance(reference.get("calibration_sha256"), str) or len(reference["calibration_sha256"]) != 64:
+        raise ValueError("task_cost缺少标定文件SHA256")
+    if pretrained is not None:
+        source_hash = hashlib.sha256(project_path(pretrained).read_bytes()).hexdigest()
+        if reference.get("source_checkpoint", {}).get("sha256") != source_hash:
+            raise ValueError("真实J尺度的来源与预训练检查点SHA256不一致")
+    evaluation["cost_reference"] = reference
+    return evaluation
+
+
 def experiment_main(name, argv=None):
     """为每个实验提供独立配置、来源模型参数及相同的训练主循环。"""
     from trainer import train
@@ -83,11 +116,16 @@ def experiment_main(name, argv=None):
     if name in HEURISTIC_EXPERIMENTS:
         parser.add_argument("--calibration", required=True, type=Path,
                             help="同一pi_a的独立标定JSON，训练及评估期间冻结")
+    elif name in FINETUNE_MODES:
+        parser.add_argument("--calibration", type=Path,
+                            help="新task_cost选模配置共用的标定尺度，决策器本身不必使用")
     args = parser.parse_args(argv)
     config = load_experiment_config(args.config, expected_name=name)
     if name in HEURISTIC_EXPERIMENTS:
         config["decision"] = resolve_decision_config(
             config["decision"], calibration_path=args.calibration, pretrained=args.pretrained)
+    config["evaluation"] = resolve_selection_reference(
+        config["evaluation"], getattr(args, "calibration", None), getattr(args, "pretrained", None))
     if args.output_root:
         config["output"]["root"] = args.output_root
     if args.smoke_test:

@@ -1,0 +1,293 @@
+{
+  "version": 1,
+  "num_cases": 30,
+  "counts": [
+    8,
+    20,
+    8
+  ],
+  "families": {
+    "order": 10,
+    "turn": 10,
+    "detour": 10
+  },
+  "seeds": [
+    40000,
+    40001,
+    40002,
+    40003,
+    40004,
+    40005,
+    40006,
+    40007,
+    40008,
+    40009,
+    40010,
+    40011,
+    40012,
+    40013,
+    40014,
+    40015,
+    40016,
+    40017,
+    40018,
+    40019,
+    40020,
+    40021,
+    40022,
+    40023,
+    40024,
+    40025,
+    40026,
+    40027,
+    40028,
+    40029
+  ],
+  "suite_sha256": "20bf51f5c4121e8b85fed5ade9b2668414e5605886c6d0984f0c55c6e7844be2",
+  "suite_path": "experiments/decision_pipeline/scenarios/test.json",
+  "figures_dir": "Results/scenario_design/patrol8_20_8",
+  "design_only": true,
+  "model_evaluation_performed": false,
+  "cases": [
+    {
+      "case_id": "order_01",
+      "seed": 40000,
+      "mechanism": "order",
+      "design_parameter": 1.2837536437920611,
+      "case_file": "cases/order_01.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_01.png"
+    },
+    {
+      "case_id": "order_02",
+      "seed": 40001,
+      "mechanism": "order",
+      "design_parameter": 1.2467979373020013,
+      "case_file": "cases/order_02.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_02.png"
+    },
+    {
+      "case_id": "order_03",
+      "seed": 40002,
+      "mechanism": "order",
+      "design_parameter": 1.2628264009712113,
+      "case_file": "cases/order_03.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_03.png"
+    },
+    {
+      "case_id": "order_04",
+      "seed": 40003,
+      "mechanism": "order",
+      "design_parameter": 1.25787577660698,
+      "case_file": "cases/order_04.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_04.png"
+    },
+    {
+      "case_id": "order_05",
+      "seed": 40004,
+      "mechanism": "order",
+      "design_parameter": 1.2054584246534443,
+      "case_file": "cases/order_05.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_05.png"
+    },
+    {
+      "case_id": "order_06",
+      "seed": 40005,
+      "mechanism": "order",
+      "design_parameter": 1.3284579147292062,
+      "case_file": "cases/order_06.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_06.png"
+    },
+    {
+      "case_id": "order_07",
+      "seed": 40006,
+      "mechanism": "order",
+      "design_parameter": 1.3271152063633456,
+      "case_file": "cases/order_07.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_07.png"
+    },
+    {
+      "case_id": "order_08",
+      "seed": 40007,
+      "mechanism": "order",
+      "design_parameter": 1.2155865821216894,
+      "case_file": "cases/order_08.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_08.png"
+    },
+    {
+      "case_id": "order_09",
+      "seed": 40008,
+      "mechanism": "order",
+      "design_parameter": 1.2018716152024382,
+      "case_file": "cases/order_09.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_09.png"
+    },
+    {
+      "case_id": "order_10",
+      "seed": 40009,
+      "mechanism": "order",
+      "design_parameter": 1.2400910395244957,
+      "case_file": "cases/order_10.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/order_10.png"
+    },
+    {
+      "case_id": "turn_01",
+      "seed": 40010,
+      "mechanism": "turn",
+      "design_parameter": 97.1386258915162,
+      "case_file": "cases/turn_01.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_01.png"
+    },
+    {
+      "case_id": "turn_02",
+      "seed": 40011,
+      "mechanism": "turn",
+      "design_parameter": 104.6033752625213,
+      "case_file": "cases/turn_02.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_02.png"
+    },
+    {
+      "case_id": "turn_03",
+      "seed": 40012,
+      "mechanism": "turn",
+      "design_parameter": 116.95823508604272,
+      "case_file": "cases/turn_03.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_03.png"
+    },
+    {
+      "case_id": "turn_04",
+      "seed": 40013,
+      "mechanism": "turn",
+      "design_parameter": 110.97398302559077,
+      "case_file": "cases/turn_04.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_04.png"
+    },
+    {
+      "case_id": "turn_05",
+      "seed": 40014,
+      "mechanism": "turn",
+      "design_parameter": 137.03061625558496,
+      "case_file": "cases/turn_05.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_05.png"
+    },
+    {
+      "case_id": "turn_06",
+      "seed": 40015,
+      "mechanism": "turn",
+      "design_parameter": 149.27968613783946,
+      "case_file": "cases/turn_06.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_06.png"
+    },
+    {
+      "case_id": "turn_07",
+      "seed": 40016,
+      "mechanism": "turn",
+      "design_parameter": 150.0087664202875,
+      "case_file": "cases/turn_07.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_07.png"
+    },
+    {
+      "case_id": "turn_08",
+      "seed": 40017,
+      "mechanism": "turn",
+      "design_parameter": 164.70227467668863,
+      "case_file": "cases/turn_08.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_08.png"
+    },
+    {
+      "case_id": "turn_09",
+      "seed": 40018,
+      "mechanism": "turn",
+      "design_parameter": 169.48335784283486,
+      "case_file": "cases/turn_09.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_09.png"
+    },
+    {
+      "case_id": "turn_10",
+      "seed": 40019,
+      "mechanism": "turn",
+      "design_parameter": 168.27408080023505,
+      "case_file": "cases/turn_10.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/turn_10.png"
+    },
+    {
+      "case_id": "detour_01",
+      "seed": 40020,
+      "mechanism": "detour",
+      "design_parameter": 1.2249909141349775,
+      "case_file": "cases/detour_01.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_01.png"
+    },
+    {
+      "case_id": "detour_02",
+      "seed": 40021,
+      "mechanism": "detour",
+      "design_parameter": 1.2248091787597921,
+      "case_file": "cases/detour_02.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_02.png"
+    },
+    {
+      "case_id": "detour_03",
+      "seed": 40022,
+      "mechanism": "detour",
+      "design_parameter": 1.3754581725462063,
+      "case_file": "cases/detour_03.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_03.png"
+    },
+    {
+      "case_id": "detour_04",
+      "seed": 40023,
+      "mechanism": "detour",
+      "design_parameter": 1.3752096999225092,
+      "case_file": "cases/detour_04.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_04.png"
+    },
+    {
+      "case_id": "detour_05",
+      "seed": 40024,
+      "mechanism": "detour",
+      "design_parameter": 1.5250191099126817,
+      "case_file": "cases/detour_05.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_05.png"
+    },
+    {
+      "case_id": "detour_06",
+      "seed": 40025,
+      "mechanism": "detour",
+      "design_parameter": 1.5249809794307825,
+      "case_file": "cases/detour_06.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_06.png"
+    },
+    {
+      "case_id": "detour_07",
+      "seed": 40026,
+      "mechanism": "detour",
+      "design_parameter": 1.7008134023965573,
+      "case_file": "cases/detour_07.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_07.png"
+    },
+    {
+      "case_id": "detour_08",
+      "seed": 40027,
+      "mechanism": "detour",
+      "design_parameter": 1.6994226563795731,
+      "case_file": "cases/detour_08.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_08.png"
+    },
+    {
+      "case_id": "detour_09",
+      "seed": 40028,
+      "mechanism": "detour",
+      "design_parameter": 1.9017345761930697,
+      "case_file": "cases/detour_09.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_09.png"
+    },
+    {
+      "case_id": "detour_10",
+      "seed": 40029,
+      "mechanism": "detour",
+      "design_parameter": 1.9009608656563173,
+      "case_file": "cases/detour_10.json",
+      "figure_png": "Results/scenario_design/patrol8_20_8/detour_10.png"
+    }
+  ]
+}

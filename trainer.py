@@ -11,7 +11,8 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from evaluator import evaluate, evaluate_suite
-from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS
+from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS, resolve_selection_reference
+from experiments.scoring import resolve_cost_reference, success_cost
 from experiments.scenes import load_or_create_suite
 from runtime import (build_env, create_agent, create_encoder, initialize_pretrained,
                      load_config, load_checkpoint, project_path,
@@ -44,8 +45,20 @@ class LossWindow:
         self.counts.clear()
 
 
-def validation_score(summary, decision_config=None, num_waypoints=None):
+def validation_score(summary, decision_config=None, num_waypoints=None, *,
+                     selection_profile=None, cost_reference=None):
     """模型选择只依赖已约定的环境指标，不混入失败短航程。"""
+    if selection_profile == "single_leg":
+        length = summary["success_path_length_mean"]
+        return (summary["success_rate"], summary["collision_free_success_rate"],
+                -float(length) if length is not None else -float("inf"))
+    if selection_profile == "task_cost":
+        cost = success_cost(summary, resolve_cost_reference(cost_reference))
+        return (summary["success_rate"], summary["collision_free_success_rate"],
+                summary["num_visited_mean"] / max(1, int(num_waypoints or 0)),
+                -cost if cost is not None else -float("inf"))
+    if selection_profile is not None:
+        raise ValueError("未知选模profile")
     if decision_config and decision_config.get("strategy") in ("cost_greedy", "cost_tour"):
         metrics = ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")
         means = [summary[f"success_{key}_mean"] for key in metrics]
@@ -93,6 +106,7 @@ class TrainingSchedule:
 def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     """共用单次训练循环；实验差异由阶段、观测和验证套件表达。"""
     config = copy.deepcopy(config)
+    config["evaluation"] = resolve_selection_reference(config["evaluation"], pretrained=pretrained)
     name = config.get("experiment", {}).get("name")
     transfer_mode = FINETUNE_MODES.get(name)
     if transfer_mode is not None:
@@ -109,6 +123,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             raise ValueError("实验与决策策略不一致")
     decision = config.get("decision")
     decision_kwargs = {"decision_config": decision} if decision else {}
+    if config["evaluation"].get("selection_profile") == "task_cost":
+        decision_kwargs["cost_reference"] = config["evaluation"]["cost_reference"]
     device = resolve_device(device or config.get("device", "auto"))
     seed_everything(seed)
     started = time.perf_counter()
@@ -168,6 +184,9 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                   "device": str(device), "encoder": encoder.to_dict()}
         if decision:
             values["decision"] = copy.deepcopy(decision)
+        if config["evaluation"].get("selection_profile") is not None:
+            values["evaluation_selection"] = {key: copy.deepcopy(config["evaluation"][key])
+                for key in ("selection_profile", "cost_reference") if key in config["evaluation"]}
         if name:
             values.update(experiment=name, final_task=final_task,
                           evaluation={key: config["evaluation"][key] for key in
@@ -212,7 +231,9 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             if schedule.consider(stage_summary["success_rate"], step, total_steps):
                 print(f"课程达标：stage={index}，将在当前回合结束后进入 {schedule.pending_stage}", flush=True)
         score = validation_score(summary, decision, final_task["env"]["num_waypoints"]
-                                 if final_task is not None else env.num_waypoints)
+                                 if final_task is not None else env.num_waypoints,
+                                 selection_profile=config["evaluation"].get("selection_profile"),
+                                 cost_reference=config["evaluation"].get("cost_reference"))
         if best_score is None or score > best_score:
             best_score = score
             agent.save(run_dir / "models" / "best.pt", metadata(step))

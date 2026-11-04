@@ -1,0 +1,96 @@
+{
+  "task": "closed",
+  "env": {
+    "num_waypoints": 8,
+    "num_obstacles": 20,
+    "num_vortices": 8,
+    "waypoints": null,
+    "obstacles": null,
+    "vortices": null,
+    "map_size": [
+      200.0,
+      200.0
+    ],
+    "start": [
+      5.0,
+      5.0
+    ],
+    "goal": null,
+    "closed_loop": true,
+    "target_selection": "nearest_on_reach",
+    "background_current": [
+      0.2,
+      0.1
+    ],
+    "obstacle_radius": 4.0,
+    "vortex_core_radius_range": [
+      5.0,
+      8.0
+    ],
+    "vortex_edge_speed_range": [
+      1.0,
+      1.5
+    ],
+    "clearance": 10.0,
+    "max_sampling_attempts": 5000,
+    "visit_radius": 2.0,
+    "waypoint_boundary_clearance": 5.0,
+    "max_steps": 2000,
+    "sensor_range": 20.0,
+    "max_objects": 5,
+    "perception_noise": true,
+    "timestep_penalty": -0.1,
+    "progress_weight": 1.0,
+    "waypoint_reward": 10.0,
+    "goal_reward": 50.0,
+    "collision_penalty": -50.0,
+    "boundary_penalty": -1.0
+  },
+  "evaluation": {
+    "validation_seeds": [
+      10000,
+      10001,
+      10002,
+      10003,
+      10004,
+      10005,
+      10006,
+      10007,
+      10008,
+      10009
+    ],
+    "test_seeds": [
+      40000,
+      40001,
+      40002,
+      40003,
+      40004,
+      40005,
+      40006,
+      40007,
+      40008,
+      40009,
+      40010,
+      40011,
+      40012,
+      40013,
+      40014,
+      40015,
+      40016,
+      40017,
+      40018,
+      40019,
+      40020,
+      40021,
+      40022,
+      40023,
+      40024,
+      40025,
+      40026,
+      40027,
+      40028,
+      40029
+    ],
+    "suite_root": "experiments/decision_pipeline/scenarios"
+  }
+}

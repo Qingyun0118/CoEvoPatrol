@@ -91,3 +91,9 @@ python -m unittest discover -s tests -v
 新增 `pi1_heuristic_greedy` 与 `pi1_heuristic_tour` 两个独立Actor-only迁移实验，各新增100万步，两入口均要求`--pretrained`和`--calibration`。控制奖励、45维编码和任务参数不变，分别采用四目标航段代价贪心与最多8点完整次序枚举。详见[方法、标定与运行说明](HEURISTIC_DECISIONS.md)。
 
 `python -m Decision.calibrate`生成独立标定；`python -m experiments.compare_decisions`比较原任务及五组泛化场景。旧命令和默认最近邻规则保持兼容。
+
+## 单航段预训练与四决策器独立微调
+
+[独立运行指南](decision_pipeline/README.md)保留0途径点/20障碍/8涡旋预训练和8途径点/20障碍/8涡旋的四组微调配置。预训练、标定和各组微调分别通过已有入口启动，手动指定来源检查点及标定文件；预算、种子和运行顺序可分别调整。该目录仅保存独立配置及场景，没有自动串联训练入口。
+
+第四个`distance_tour`仅优化完整欧氏巡回，与`nearest`、`cost_greedy`、`cost_tour`共用控制接口。三十个固定机制场景及几何验收见[场景索引](decision_pipeline/scenarios/README.md)，后续使用原比较入口即可重放同一套件。

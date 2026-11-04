@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from experiments.scoring import actual_cost, resolve_cost_reference
+
 
 def _plain(value):
     """把环境数组和 NumPy 标量转为可独立保存的 JSON 原生值。"""
@@ -50,7 +52,8 @@ def _output_path(output_dir, save_trajectories):
     return output_dir
 
 
-def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectories, case_id=None):
+def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectories, case_id=None,
+                 cost_reference=None):
     """训练验证、固定套件及独立比较共用的唯一回合执行循环。"""
     from runtime import write_json
 
@@ -83,6 +86,8 @@ def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectori
         })
     if case_id is not None:
         record["case_id"] = case_id
+    if cost_reference is not None:
+        record["actual_cost"] = actual_cost(record, cost_reference)
     if save_trajectories:
         episode_name = f"episode_{episode:03d}_seed_{int(seed)}"
         episode_dir = output_dir / episode_name
@@ -120,6 +125,9 @@ def summarize_records(records):
     for metric in ("path_length", "elapsed_time", "energy_proxy", "path_smoothness"):
         summary[f"success_{metric}_mean"] = (
             float(np.mean([record[metric] for record in successes])) if successes else None)
+    if all("actual_cost" in record for record in records):
+        summary["success_actual_cost_mean"] = (float(np.mean([r["actual_cost"] for r in successes]))
+                                                if successes else None)
     decisions = [record["decision"] for record in records if "decision" in record]
     if decisions:
         totals = {}
@@ -145,12 +153,14 @@ def _finish_evaluation(records, output_dir):
 
 
 def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajectories=False,
-             decision_config=None):
+             decision_config=None, cost_reference=None):
     """确定性评估已有策略；不更新模型、不写经验池、不改探索随机数。"""
     seeds = list(seeds)
     if not seeds:
         raise ValueError("评估种子列表不能为空")
     output_dir = _output_path(output_dir, save_trajectories)
+    cost_kwargs = ({} if cost_reference is None else
+                   {"cost_reference": resolve_cost_reference(cost_reference)})
     if decision_config is not None:
         from Decision.heuristic import make_selector
         from runtime import resolve_decision_config
@@ -160,19 +170,22 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
             raise ValueError("启发式评估必须采用nearest_on_reach切换时机")
         eval_env.target_selector = selector
     _check_encoder(encoder, eval_env)
-    records = [_run_episode(agent, eval_env, encoder, seed, episode, output_dir, save_trajectories)
+    records = [_run_episode(agent, eval_env, encoder, seed, episode, output_dir, save_trajectories,
+                            **cost_kwargs)
                for episode, seed in enumerate(seeds)]
     return _finish_evaluation(records, output_dir)
 
 
 def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False,
-                   decision_config=None):
+                   decision_config=None, cost_reference=None):
     """重放共享布局与初始艏向，保证不同策略接受相同的完整任务。"""
     from runtime import build_env, write_json
 
     if not suite.get("cases"):
         raise ValueError("评估套件不能为空")
     output_dir = _output_path(output_dir, save_trajectories)
+    cost_kwargs = ({} if cost_reference is None else
+                   {"cost_reference": resolve_cost_reference(cost_reference)})
     task_config = {"task": suite["task"], "env": suite["env"]}
     if decision_config is not None:
         task_config["decision"] = decision_config
@@ -182,7 +195,7 @@ def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=
         try:
             _check_encoder(encoder, env)
             records.append(_run_episode(agent, env, encoder, case["seed"], episode,
-                                        output_dir, save_trajectories, case["case_id"]))
+                                        output_dir, save_trajectories, case["case_id"], **cost_kwargs))
         finally:
             env.close()
     if output_dir is not None:
@@ -210,6 +223,9 @@ def main(argv=None):
     config, task = metadata["config"], metadata["task"]
     decision_config = metadata.get("decision", config.get("decision"))
     decision_kwargs = {} if decision_config is None else {"decision_config": decision_config}
+    cost_reference = config.get("evaluation", {}).get("cost_reference")
+    if cost_reference is not None:
+        decision_kwargs["cost_reference"] = resolve_cost_reference(cost_reference)
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S_%f")
     output_dir = args.output_dir or checkpoint.parent.parent / "evaluations" / f"standalone_{stamp}"
     if not output_dir.is_absolute():
@@ -264,7 +280,8 @@ def main(argv=None):
             cases.append(("sketch", sketch_env, [seeds[0]]))
         for name, current_env, current_seeds in cases:
             summary, records = evaluate(agent, current_env, encoder, current_seeds,
-                output_dir=output_dir / name, save_trajectories=not args.no_trajectories)
+                output_dir=output_dir / name, save_trajectories=not args.no_trajectories,
+                **({"cost_reference": cost_reference} if cost_reference is not None else {}))
             results[name] = summary
             scenes[name] = [{"seed": record["seed"], "scene": record["scene"]} for record in records]
             write_scalars(writer, f"{args.split}/{name}", summary, int(metadata["global_step"]))

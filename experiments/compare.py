@@ -116,6 +116,13 @@ def comparison_markdown(comparison):
                   "|---|---:|---:|---:|---:|"])
     for label, metrics in common["metrics"].items():
         lines.append("| " + " | ".join([_cell(label)] + [_cell(metrics[f"{metric}_mean"]) for metric in METRICS]) + " |")
+    if "cost_reference" in comparison:
+        lines.extend(["", "共享固定尺度下的真实综合代价J（越低越好）：", "",
+                      "| 模型 | 自身成功集J | 共同成功集J |", "|---|---:|---:|"])
+        for label, model in comparison["models"].items():
+            lines.append("| " + " | ".join([_cell(label),
+                _cell(model["summary"].get("success_actual_cost_mean")),
+                _cell(common["metrics"][label].get("actual_cost_mean"))]) + " |")
     lines.extend(["", "效率均值仅统计成功回合；共同成功子集为空时保持缺失。能耗代理不是焦耳。",
                   "训练来源、耗时、阶段和逐回合结果见 comparison.json 与各模型目录。", ""])
     if any("decision" in model for model in comparison["models"].values()):
@@ -176,16 +183,29 @@ def compare_checkpoints(checkpoints, task_config, *, device="auto", output_dir=N
         model_dir = output_dir / f"model_{index:03d}"
         started = perf_counter()
         decision_kwargs = {} if decision_config is None else {"decision_config": decision_config}
+        cost_reference = metadata.get("config", {}).get("evaluation", {}).get("cost_reference")
+        if cost_reference is not None:
+            decision_kwargs["cost_reference"] = copy.deepcopy(cost_reference)
         summary, records = evaluate_suite(agent, encoder, suite, output_dir=model_dir,
                                           save_trajectories=True, **decision_kwargs)
         comparison["models"][label] = {"checkpoint": str(checkpoint), "output_dir": str(model_dir),
                                         "summary": summary, "training": training_provenance(metadata, checkpoint),
                                         "evaluation_elapsed_seconds": perf_counter() - started}
+        if cost_reference is not None:
+            comparison["models"][label]["cost_reference"] = copy.deepcopy(cost_reference)
         if decision_config is not None:
             comparison["models"][label]["decision"] = decision_config
             comparison["models"][label]["decision_source"] = "override" if label in decisions else "checkpoint"
         records_by_label[label] = records
     comparison["common_success"] = common_success_metrics(records_by_label)
+    references = [model.get("cost_reference") for model in comparison["models"].values()]
+    if references[0] is not None and all(value == references[0] for value in references):
+        comparison["cost_reference"] = references[0]
+        case_ids = set(comparison["common_success"]["case_ids"])
+        for label, records in records_by_label.items():
+            values = [r["actual_cost"] for r in records if r["case_id"] in case_ids]
+            comparison["common_success"]["metrics"][label]["actual_cost_mean"] = (
+                float(np.mean(values)) if values else None)
     write_json(output_dir / "evaluation_scenes.json", suite)
     write_json(output_dir / "comparison.json", comparison)
     markdown = comparison_markdown(comparison)
@@ -200,14 +220,14 @@ def parse_decisions(parser, entries, labels):
     for entry in entries or []:
         label, separator, strategy = entry.partition("=")
         if (not separator or label not in labels or label in decisions
-                or strategy not in ("nearest", "cost_greedy", "cost_tour")):
-            parser.error("--decision 必须为已有且唯一的 LABEL=nearest|cost_greedy|cost_tour")
+                or strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour")):
+            parser.error("--decision 必须为已有且唯一的 LABEL=nearest|distance_tour|cost_greedy|cost_tour")
         decisions[label] = strategy
     return decisions
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="三策略共享场景统一评估")
+    parser = argparse.ArgumentParser(description="决策器与控制策略的共享场景统一评估")
     parser.add_argument("--task-config", default="experiments/final_task.json", type=Path)
     parser.add_argument("--checkpoint", action="append", required=True, metavar="LABEL=PATH")
     parser.add_argument("--device", default="auto")

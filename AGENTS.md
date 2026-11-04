@@ -77,7 +77,8 @@ device=auto 优先 CUDA，显式 cuda 不可用时报错。开环和闭环独立
 产物目录：`Results/TD3/<run_id>/<open或closed>/seed_<n>/`。
 保存 config.json、evaluation_scenes.json、models/{best,latest}.pt、tensorboard/、evaluations/。
 新实验目录为 `Results/TD3/<experiment>/<run_id>/closed/seed_<n>/`，另存training_summary.json。
-四个实验以task_config引用共同最终任务；最终参数以experiments/final_task.json为唯一来源。
+既有四个实验以task_config引用共同最终任务；这些实验的最终参数以experiments/final_task.json为唯一来源。
+decision_pipeline目录保留独立配置，通过自己的tasks定义0/20/8预训练及8/20/8微调，不改写既有最终任务；各阶段分别使用对应实验入口手动启动。
 共享场景缓存校验完整任务与种子，变更配置使用新suite_root；smoke使用输出根目录下smoke_scenes。
 
 训练时序统一写 TensorBoard，不生成训练 CSV，不在训练循环中绘制 Matplotlib 图片。
@@ -151,3 +152,13 @@ smoke 使用单独标记和缩小预算，正式配置默认每任务每种子 1
 环境仅接收可选目标选择回调；reset清零后首次选择，按原子步到点切换，不额外生成带噪观测。上下文只给全障碍地图和当地流速，不暴露涡旋或远处流场。真实动力学、自由计访问、碰撞非终止、边界裁剪及末条经验标志保持原行为。物理场景缓存不包含决策策略。
 
 新两组选模按成功率、无碰撞成功率、访问比例、成功回合真实归一化综合代价排序；旧组选模规则不变。报告分别保存启发式估计与真实PL/PT/EC/S。完整次序版枚举最多8个剩余点，未来使用虚拟到达状态累计衔接转向与唯一返航边；不将估计最优称为真实全局最优。
+
+## 独立预训练与四决策器微调
+
+`experiments/decision_pipeline/`仅保留独立训练配置、任务和固定场景，不提供自动阶段调度。预训练通过pi1_direct入口指定pretrain.json，标定单独使用Decision.calibrate，四组微调分别使用各自入口及finetune_*.json。预算和种子由各配置独立控制；微调显式传入--pretrained及共享评分所需的--calibration，不自动预训练或标定。公平比较时使用相同来源与标定，来源成本和各次新增成本由独立运行记录。
+
+`distance_tour`是纯欧氏距离巡回，最多8个剩余点，精确枚举、包含唯一返航边、同分按原索引，到点再规划。它不用障碍、海流、转向或标定，不能把它改成A*测地距离，也不伪造四分量估计。旧nearest继续由环境原实现执行。
+
+新配置显式使用evaluation.selection_profile：single_leg按单航段成功率、无碰撞成功率、成功PL选来源；task_cost对四组统一按成功率、无碰撞成功率、访问比例、真实J选模。evaluation.cost_reference保存共享权重/尺度及来源、标定SHA，与动作决策配置分离。未指定profile的旧实验行为保持不变。
+
+三十个固定诊断场景位于decision_pipeline/scenarios，order/turn/detour各10例，种子40000–40029；只用于模型完成后的独立轨迹评估，不进入训练、标定或选模。复合岛只在固定绕行场景允许放松障碍额外净空，物理圆不重叠并保留至少30m膨胀后外绕净宽；随机训练采样规则不变。场景设计仅用几何筛选，不根据任何策略胜负更换病例。

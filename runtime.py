@@ -68,6 +68,10 @@ def resolve_decision_config(settings=None, calibration_path=None, pretrained=Non
     strategy = settings.get("strategy", "nearest")
     if strategy == "nearest":
         return {"strategy": "nearest"}
+    if strategy == "distance_tour":
+        from Decision.distance import resolve_distance_config
+
+        return resolve_distance_config(settings)
     if strategy not in ("cost_greedy", "cost_tour"):
         raise ValueError(f"未知决策策略：{strategy}")
     from Decision.heuristic import DEFAULT_SETTINGS, resolve_config
@@ -161,8 +165,8 @@ def load_checkpoint(path, device="auto"):
         raise ValueError("检查点缺少 config/encoder 元数据，无法重建评估环境")
     decision = metadata.get("decision", metadata["config"].get("decision"))
     if decision is None and metadata.get("experiment") in (
-            "pi1_heuristic_greedy", "pi1_heuristic_tour"):
-        raise ValueError("启发式检查点缺少冻结决策配置，不能退回最近邻")
+            "pi1_distance_tour", "pi1_heuristic_greedy", "pi1_heuristic_tour"):
+        raise ValueError("目标决策检查点缺少冻结决策配置，不能退回最近邻")
     if decision is not None:
         metadata["decision"] = resolve_decision_config(decision)
     encoder = encoder_from_metadata(metadata["encoder"])
@@ -214,7 +218,8 @@ def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_
                 and summary.get("global_step", -1) >= metadata["global_step"]):
             source_steps = int(summary["new_training_steps"])
             cost_basis = "run_summary"
-    return {"path": str(path), "global_step": int(metadata["global_step"]),
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "global_step": int(metadata["global_step"]),
             "training_budget_steps": int(source_budget), "training_steps": source_steps,
             "cost_basis": cost_basis, "experiment": metadata.get("experiment"),
             "transfer_mode": transfer_mode, "transferred_components": components}
