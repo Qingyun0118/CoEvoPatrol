@@ -11,11 +11,11 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from evaluator import evaluate, evaluate_suite
-from experiments.configuration import FINETUNE_MODES
+from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS
 from experiments.scenes import load_or_create_suite
 from runtime import (build_env, create_agent, create_encoder, initialize_pretrained,
                      load_config, load_checkpoint, project_path,
-                     resolve_device, seed_everything, smoke_config, timestamp,
+                     resolve_decision_config, resolve_device, seed_everything, smoke_config, timestamp,
                      write_json, write_scalars)
 
 
@@ -44,8 +44,17 @@ class LossWindow:
         self.counts.clear()
 
 
-def validation_score(summary):
+def validation_score(summary, decision_config=None, num_waypoints=None):
     """模型选择只依赖已约定的环境指标，不混入失败短航程。"""
+    if decision_config and decision_config.get("strategy") in ("cost_greedy", "cost_tour"):
+        metrics = ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")
+        means = [summary[f"success_{key}_mean"] for key in metrics]
+        cost = (float(np.dot(np.asarray(decision_config["weights"]),
+                             np.asarray(means, dtype=float) /
+                             np.asarray(decision_config["calibration"]["scales"])))
+                if all(value is not None for value in means) else float("inf"))
+        return (summary["success_rate"], summary["collision_free_success_rate"],
+                summary["num_visited_mean"] / max(1, int(num_waypoints or 0)), -cost)
     length = summary["success_path_length_mean"]
     return (summary["success_rate"], summary["num_visited_mean"],
             -float(length) if length is not None else -float("inf"))
@@ -94,6 +103,12 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
         config["experiment"]["transfer_mode"] = transfer_mode
     if pretrained is not None and transfer_mode is None:
         raise ValueError("只有微调实验接受预训练模型")
+    if name in HEURISTIC_EXPERIMENTS:
+        config["decision"] = resolve_decision_config(config.get("decision"), pretrained=pretrained)
+        if config["decision"]["strategy"] != HEURISTIC_EXPERIMENTS[name]:
+            raise ValueError("实验与决策策略不一致")
+    decision = config.get("decision")
+    decision_kwargs = {"decision_config": decision} if decision else {}
     device = resolve_device(device or config.get("device", "auto"))
     seed_everything(seed)
     started = time.perf_counter()
@@ -151,6 +166,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     def metadata(step):
         values = {"config": config, "task": task, "seed": int(seed), "global_step": int(step),
                   "device": str(device), "encoder": encoder.to_dict()}
+        if decision:
+            values["decision"] = copy.deepcopy(decision)
         if name:
             values.update(experiment=name, final_task=final_task,
                           evaluation={key: config["evaluation"][key] for key in
@@ -171,7 +188,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
         nonlocal best_score
         output = run_dir / "evaluations" / f"validation_{step:09d}"
         if name:
-            summary, records = evaluate_suite(agent, encoder, final_suite, output_dir=output)
+            summary, records = evaluate_suite(agent, encoder, final_suite, output_dir=output,
+                                              **decision_kwargs)
             write_scalars(writer, "validation/final", summary, step)
         else:
             summary, records = evaluate(agent, eval_env, encoder, validation_seeds, output_dir=output)
@@ -189,11 +207,12 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                     stage_suites[index] = load_or_create_suite(stage, validation_seeds, path)
                     scene_records["stages"][str(index)] = stage_suites[index]
                 stage_summary, _ = evaluate_suite(agent, encoder, stage_suites[index],
-                    output_dir=run_dir / "evaluations" / f"stage_{index}_{step:09d}")
+                    output_dir=run_dir / "evaluations" / f"stage_{index}_{step:09d}", **decision_kwargs)
             write_scalars(writer, f"validation/stage_{index}", stage_summary, step)
             if schedule.consider(stage_summary["success_rate"], step, total_steps):
                 print(f"课程达标：stage={index}，将在当前回合结束后进入 {schedule.pending_stage}", flush=True)
-        score = validation_score(summary)
+        score = validation_score(summary, decision, final_task["env"]["num_waypoints"]
+                                 if final_task is not None else env.num_waypoints)
         if best_score is None or score > best_score:
             best_score = score
             agent.save(run_dir / "models" / "best.pt", metadata(step))
@@ -242,6 +261,11 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                           "collision_rate": collision_episodes / completed_episodes}
                 values.update({key: info[key] for key in
                                ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
+                if decision and env.decision_summary is not None:
+                    values["decision"] = env.decision_summary
+                    write_json(run_dir / "decisions" / f"train_{completed_episodes:06d}.json",
+                               {"global_step": step, "terminated": terminated, "truncated": truncated,
+                                "summary": env.decision_summary, "trace": env.decision_trace})
                 write_scalars(writer, "train", values, step)
                 if schedule.threshold is not None:
                     write_scalars(writer, f"train/stage_{schedule.current_stage}", values, step)
@@ -268,6 +292,13 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             validate(total_steps)
         window.flush(writer, step)
         training_seconds = time.perf_counter() - started
+        if decision and env.target_selector is not None and not done:
+            # 预算终止与环境超时分开记录，末条经验的真实结束标志保持不变。
+            env.target_selector.finish(env.decision_context())
+            write_json(run_dir / "decisions" / "training_budget_end.json",
+                       {"global_step": step, "terminated": False, "truncated": False,
+                        "training_budget_end": True, "summary": env.decision_summary,
+                        "trace": env.decision_trace})
         agent.save(run_dir / "models" / "latest.pt", metadata(step))
         report = metadata(step)
         report.update(training_completed=True, completed_episodes=completed_episodes,
@@ -279,7 +310,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             test_suite = load_or_create_suite(final_task, config["evaluation"]["test_seeds"],
                                               suite_root / "test.json")
             summary, records = evaluate_suite(test_agent, test_encoder, test_suite,
-                output_dir=run_dir / "evaluations" / "test_random", save_trajectories=True)
+                output_dir=run_dir / "evaluations" / "test_random", save_trajectories=True,
+                **decision_kwargs)
         else:
             summary, records = evaluate(test_agent, eval_env, test_encoder,
                 config["evaluation"]["test_seeds"], output_dir=run_dir / "evaluations" / "test_random",

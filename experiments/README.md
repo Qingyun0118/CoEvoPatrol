@@ -85,3 +85,9 @@ python -m unittest discover -s tests -v
 ```
 
 微调 smoke 同样需要显式 `--pretrained`，可使用第一条 smoke 生成的新 `local_goal` 模型。Smoke 缩短训练预算、回合时限与评估种子，并将场景缓存放在输出根目录下的 `smoke_scenes`，不混入正式缓存。Smoke 用于检查运行流程，不证明策略已经学会任务。
+
+## 启发式目标选择对照
+
+新增 `pi1_heuristic_greedy` 与 `pi1_heuristic_tour` 两个独立Actor-only迁移实验，各新增100万步，两入口均要求`--pretrained`和`--calibration`。控制奖励、45维编码和任务参数不变，分别采用四目标航段代价贪心与最多8点完整次序枚举。详见[方法、标定与运行说明](HEURISTIC_DECISIONS.md)。
+
+`python -m Decision.calibrate`生成独立标定；`python -m experiments.compare_decisions`比较原任务及五组泛化场景。旧命令和默认最近邻规则保持兼容。

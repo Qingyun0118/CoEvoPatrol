@@ -73,6 +73,14 @@ def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectori
     record = _plain(info)
     record.update(seed=int(seed), episode_return=episode_return, scene=scene,
                   terminated=bool(terminated), truncated=bool(truncated))
+    selector = getattr(env, "target_selector", None)
+    if selector is not None:
+        settings = getattr(selector, "config", {})
+        record["decision"] = _plain({
+            "strategy": getattr(selector, "strategy", settings.get("strategy")),
+            "summary": selector.summary(),
+            "trace": getattr(env, "decision_trace", getattr(selector, "trace", [])),
+        })
     if case_id is not None:
         record["case_id"] = case_id
     if save_trajectories:
@@ -112,6 +120,17 @@ def summarize_records(records):
     for metric in ("path_length", "elapsed_time", "energy_proxy", "path_smoothness"):
         summary[f"success_{metric}_mean"] = (
             float(np.mean([record[metric] for record in successes])) if successes else None)
+    decisions = [record["decision"] for record in records if "decision" in record]
+    if decisions:
+        totals = {}
+        for key in ("decision_count", "planning_seconds", "infeasible_candidates", "fallback_count"):
+            aliases = {"planning_seconds": ("planning_seconds", "computation_seconds", "elapsed_seconds")}.get(key, (key,))
+            totals[key] = sum(next((d["summary"][alias] for alias in aliases
+                                    if alias in d["summary"]), 0) for d in decisions)
+        summary["decision"] = {**totals, "num_episodes": len(decisions),
+                               "strategy_episodes": dict(Counter(d["strategy"] for d in decisions)),
+                               "seconds_per_decision": (totals["planning_seconds"] / totals["decision_count"]
+                                                        if totals["decision_count"] else None)}
     return summary
 
 
@@ -125,19 +144,29 @@ def _finish_evaluation(records, output_dir):
     return summary, records
 
 
-def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajectories=False):
+def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajectories=False,
+             decision_config=None):
     """确定性评估已有策略；不更新模型、不写经验池、不改探索随机数。"""
     seeds = list(seeds)
     if not seeds:
         raise ValueError("评估种子列表不能为空")
     output_dir = _output_path(output_dir, save_trajectories)
+    if decision_config is not None:
+        from Decision.heuristic import make_selector
+        from runtime import resolve_decision_config
+
+        selector = make_selector(resolve_decision_config(decision_config))
+        if selector is not None and eval_env.target_selection != "nearest_on_reach":
+            raise ValueError("启发式评估必须采用nearest_on_reach切换时机")
+        eval_env.target_selector = selector
     _check_encoder(encoder, eval_env)
     records = [_run_episode(agent, eval_env, encoder, seed, episode, output_dir, save_trajectories)
                for episode, seed in enumerate(seeds)]
     return _finish_evaluation(records, output_dir)
 
 
-def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False):
+def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False,
+                   decision_config=None):
     """重放共享布局与初始艏向，保证不同策略接受相同的完整任务。"""
     from runtime import build_env, write_json
 
@@ -145,6 +174,8 @@ def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=
         raise ValueError("评估套件不能为空")
     output_dir = _output_path(output_dir, save_trajectories)
     task_config = {"task": suite["task"], "env": suite["env"]}
+    if decision_config is not None:
+        task_config["decision"] = decision_config
     records = []
     for episode, case in enumerate(suite["cases"]):
         env = build_env(task_config, suite["task"], scene=case["scene"])
@@ -177,6 +208,8 @@ def main(argv=None):
     checkpoint = checkpoint.resolve()
     agent, encoder, metadata = load_checkpoint(checkpoint, args.device)
     config, task = metadata["config"], metadata["task"]
+    decision_config = metadata.get("decision", config.get("decision"))
+    decision_kwargs = {} if decision_config is None else {"decision_config": decision_config}
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S_%f")
     output_dir = args.output_dir or checkpoint.parent.parent / "evaluations" / f"standalone_{stamp}"
     if not output_dir.is_absolute():
@@ -199,7 +232,7 @@ def main(argv=None):
                                max_queue=logging.get("max_queue", 100))
         try:
             summary, _ = evaluate_suite(agent, encoder, suite, output_dir=output_dir / "random",
-                                        save_trajectories=not args.no_trajectories)
+                                        save_trajectories=not args.no_trajectories, **decision_kwargs)
             write_scalars(writer, f"{args.split}/random", summary, int(metadata["global_step"]))
             write_json(output_dir / "evaluation_scenes.json", suite)
             write_json(output_dir / "summary.json", {"random": summary})
@@ -211,6 +244,8 @@ def main(argv=None):
     seeds = config["evaluation"][f"{args.split}_seeds"]
     if not seeds:
         raise ValueError("评估种子列表不能为空")
+    if decision_config is not None:
+        config = {**config, "decision": decision_config}
     env = build_env(config, task)
     sketch_env = None
     # 先校验所有场景，避免长评估结束后才发现草图的目标数不兼容。

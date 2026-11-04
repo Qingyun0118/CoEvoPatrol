@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 from time import perf_counter
@@ -117,16 +118,50 @@ def comparison_markdown(comparison):
         lines.append("| " + " | ".join([_cell(label)] + [_cell(metrics[f"{metric}_mean"]) for metric in METRICS]) + " |")
     lines.extend(["", "效率均值仅统计成功回合；共同成功子集为空时保持缺失。能耗代理不是焦耳。",
                   "训练来源、耗时、阶段和逐回合结果见 comparison.json 与各模型目录。", ""])
+    if any("decision" in model for model in comparison["models"].values()):
+        lines.extend(["决策器诊断（估计代价与真实任务指标分别保存）：", "",
+                      "| 模型 | 决策器 | 决策次数 | 规划总耗时(s) | 不可行候选 | 最近邻退回次数 |",
+                      "|---|---|---:|---:|---:|---:|"])
+        for label, model in comparison["models"].items():
+            d = model["summary"].get("decision", {})
+            strategy = model.get("decision", {}).get("strategy", "nearest")
+            lines.append("| " + " | ".join([_cell(label), strategy] +
+                         [_cell(d.get(key)) for key in
+                          ("decision_count", "planning_seconds", "infeasible_candidates", "fallback_count")]) + " |")
+        lines.extend(["", "最近邻旧实现不记录额外规划诊断，缺失值不代表零开销。", ""])
     return "\n".join(lines)
 
 
-def compare_checkpoints(checkpoints, task_config, *, device="auto", output_dir=None):
+def decision_for_checkpoint(metadata, override=None, calibration=None):
+    """显式覆盖优先；没有覆盖时从检查点恢复，旧模型仍走原最近邻路径。"""
+    from runtime import resolve_decision_config
+
+    if override is None:
+        settings = metadata.get("decision", metadata.get("config", {}).get("decision"))
+        return None if settings is None else resolve_decision_config(settings)
+    stored = metadata.get("decision", metadata.get("config", {}).get("decision", {}))
+    settings = copy.deepcopy(stored) if isinstance(stored, dict) else {}
+    settings.update({"strategy": override} if isinstance(override, str) else copy.deepcopy(override))
+    calibration_path = None
+    if settings.get("strategy") != "nearest" and calibration is not None:
+        if isinstance(calibration, dict):
+            settings["calibration"] = copy.deepcopy(calibration)
+        else:
+            calibration_path = calibration
+    return resolve_decision_config(settings, calibration_path=calibration_path)
+
+
+def compare_checkpoints(checkpoints, task_config, *, device="auto", output_dir=None,
+                        decisions=None, calibration=None):
     """比较独立检查点；模型选择和训练均不会读取本次测试结果。"""
     labels = [label for label, _ in checkpoints]
     if not labels or len(labels) != len(set(labels)):
         raise ValueError("模型标签必须非空且不能重复")
     if any(not label.strip() for label in labels):
         raise ValueError("模型标签不能为空")
+    decisions = {} if decisions is None else decisions
+    if set(decisions) - set(labels):
+        raise ValueError("决策器覆盖标签必须对应 --checkpoint 标签")
     evaluation = task_config["evaluation"]
     suite_path = project_path(Path(evaluation["suite_root"]) / "test.json")
     suite = load_or_create_suite(task_config, evaluation["test_seeds"], suite_path)
@@ -137,12 +172,18 @@ def compare_checkpoints(checkpoints, task_config, *, device="auto", output_dir=N
     for index, (label, checkpoint) in enumerate(checkpoints):
         checkpoint = project_path(checkpoint).resolve()
         agent, encoder, metadata = load_checkpoint(checkpoint, device)
+        decision_config = decision_for_checkpoint(metadata, decisions.get(label), calibration)
         model_dir = output_dir / f"model_{index:03d}"
         started = perf_counter()
-        summary, records = evaluate_suite(agent, encoder, suite, output_dir=model_dir, save_trajectories=True)
+        decision_kwargs = {} if decision_config is None else {"decision_config": decision_config}
+        summary, records = evaluate_suite(agent, encoder, suite, output_dir=model_dir,
+                                          save_trajectories=True, **decision_kwargs)
         comparison["models"][label] = {"checkpoint": str(checkpoint), "output_dir": str(model_dir),
                                         "summary": summary, "training": training_provenance(metadata, checkpoint),
                                         "evaluation_elapsed_seconds": perf_counter() - started}
+        if decision_config is not None:
+            comparison["models"][label]["decision"] = decision_config
+            comparison["models"][label]["decision_source"] = "override" if label in decisions else "checkpoint"
         records_by_label[label] = records
     comparison["common_success"] = common_success_metrics(records_by_label)
     write_json(output_dir / "evaluation_scenes.json", suite)
@@ -153,12 +194,27 @@ def compare_checkpoints(checkpoints, task_config, *, device="auto", output_dir=N
     return comparison
 
 
+def parse_decisions(parser, entries, labels):
+    """两个比较入口共用标签覆盖的命令行校验。"""
+    decisions = {}
+    for entry in entries or []:
+        label, separator, strategy = entry.partition("=")
+        if (not separator or label not in labels or label in decisions
+                or strategy not in ("nearest", "cost_greedy", "cost_tour")):
+            parser.error("--decision 必须为已有且唯一的 LABEL=nearest|cost_greedy|cost_tour")
+        decisions[label] = strategy
+    return decisions
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="三策略共享场景统一评估")
     parser.add_argument("--task-config", default="experiments/final_task.json", type=Path)
     parser.add_argument("--checkpoint", action="append", required=True, metavar="LABEL=PATH")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--decision", action="append", metavar="LABEL=STRATEGY",
+                        help="按模型标签覆盖决策器；不指定时恢复检查点内配置")
+    parser.add_argument("--decision-calibration", type=Path, help="显式启发式覆盖共用的标定JSON")
     args = parser.parse_args(argv)
     checkpoints = []
     for entry in args.checkpoint:
@@ -167,7 +223,9 @@ def main(argv=None):
             parser.error("--checkpoint 必须采用 label=path 格式")
         checkpoints.append((label, path))
     task_config = json.loads(project_path(args.task_config).read_text(encoding="utf-8"))
-    return compare_checkpoints(checkpoints, task_config, device=args.device, output_dir=args.output_dir)
+    decisions = parse_decisions(parser, args.decision, {label for label, _ in checkpoints})
+    return compare_checkpoints(checkpoints, task_config, device=args.device, output_dir=args.output_dir,
+                               decisions=decisions, calibration=args.decision_calibration)
 
 
 if __name__ == "__main__":

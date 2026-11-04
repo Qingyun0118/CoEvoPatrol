@@ -7,11 +7,14 @@ import copy
 import json
 from pathlib import Path
 
-from runtime import project_path, smoke_config, timestamp
+from runtime import project_path, resolve_decision_config, smoke_config, timestamp
 
 
 FINETUNE_MODES = {"pi1_finetune": "actor_only",
-                 "pi1_finetune_actor_critic": "actor_critic"}
+                 "pi1_finetune_actor_critic": "actor_critic",
+                 "pi1_heuristic_greedy": "actor_only", "pi1_heuristic_tour": "actor_only"}
+HEURISTIC_EXPERIMENTS = {"pi1_heuristic_greedy": "cost_greedy",
+                         "pi1_heuristic_tour": "cost_tour"}
 EXPERIMENTS = ("pi1_direct", *FINETUNE_MODES, "pi2_curriculum")
 
 
@@ -26,6 +29,9 @@ def load_experiment_config(path, expected_name=None):
         transfer_mode = config["experiment"].setdefault("transfer_mode", FINETUNE_MODES[name])
         if transfer_mode != FINETUNE_MODES[name]:
             raise ValueError("微调迁移模式与实验入口不一致")
+    if name in HEURISTIC_EXPERIMENTS:
+        if config.get("decision", {}).get("strategy") != HEURISTIC_EXPERIMENTS[name]:
+            raise ValueError("启发式实验名称与决策策略不一致")
     with project_path(config["task_config"]).open(encoding="utf-8") as handle:
         final_task = json.load(handle)
     config["final_task"] = copy.deepcopy(final_task)
@@ -74,8 +80,14 @@ def experiment_main(name, argv=None):
     if name in FINETUNE_MODES:
         parser.add_argument("--pretrained", required=True, type=Path,
                             help="pi1_direct 检查点，按当前实验配置迁移在线网络")
+    if name in HEURISTIC_EXPERIMENTS:
+        parser.add_argument("--calibration", required=True, type=Path,
+                            help="同一pi_a的独立标定JSON，训练及评估期间冻结")
     args = parser.parse_args(argv)
     config = load_experiment_config(args.config, expected_name=name)
+    if name in HEURISTIC_EXPERIMENTS:
+        config["decision"] = resolve_decision_config(
+            config["decision"], calibration_path=args.calibration, pretrained=args.pretrained)
     if args.output_root:
         config["output"]["root"] = args.output_root
     if args.smoke_test:

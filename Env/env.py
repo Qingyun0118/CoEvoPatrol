@@ -243,7 +243,7 @@ class USVEnv(gym.Env):
         self, *, num_waypoints=None, num_obstacles=None, num_vortices=None,
         waypoints=None, obstacles=None, vortices=None, map_size=(200.0, 200.0),
         start=(5.0, 5.0), goal=None, closed_loop=False, background_current=(0.2, 0.1),
-        target_selection="nearest_each_step",
+        target_selection="nearest_each_step", target_selector=None,
         obstacle_radius=4.0, vortex_core_radius_range=(5.0, 8.0),
         vortex_edge_speed_range=(1.0, 1.5), clearance=10.0,
         waypoint_boundary_clearance=5.0,
@@ -260,6 +260,13 @@ class USVEnv(gym.Env):
         if target_selection not in ("nearest_each_step", "nearest_on_reach"):
             raise ValueError("target_selection must be nearest_each_step or nearest_on_reach")
         self.target_selection = target_selection
+        if target_selector is not None:
+            if not callable(target_selector):
+                raise ValueError("target_selector must be callable")
+            if target_selection != "nearest_on_reach":
+                raise ValueError("target_selector requires nearest_on_reach switching")
+        # 可选决策器由运行层装配，环境不依赖具体规划算法或模型。
+        self.target_selector = target_selector
         self.robot = Robot()
         self.map_size = _point(map_size, "map_size")
         if np.any(self.map_size <= 2 * self.robot.r):
@@ -544,7 +551,6 @@ class USVEnv(gym.Env):
         self.robot.reset(self.start, theta, self.get_current_velocity(*self.start))
         self._initial_heading_actual = float(self.robot.theta)
         self.visited = np.zeros(self.num_waypoints, dtype=np.int8)
-        self._target_index = self._nearest_target_index()
         self.visit_order = []
         self.trajectory = [np.array([self.robot.x, self.robot.y, self.robot.theta])]
         self.step_count = 0
@@ -556,6 +562,10 @@ class USVEnv(gym.Env):
         self.collision = self.step_collision = self.out_of_bounds = False
         self.collision_steps = 0
         self._ready = True
+        if self.target_selector is not None and hasattr(self.target_selector, "reset"):
+            self.target_selector.reset()
+        # 首次决策必须在动力学、访问进度和全部计数清零后执行。
+        self._target_index = self._choose_target_index()
         observation = self._get_observation()
         info = self._get_info()
         info["scene"] = self.get_scene()
@@ -591,11 +601,57 @@ class USVEnv(gym.Env):
         distances = np.linalg.norm(self.waypoints[remaining] - self.robot.position, axis=1)
         return int(remaining[np.argmin(distances)])
 
+    def decision_context(self):
+        """只提供已知地图及当前位置海流，不产生带噪观测或暴露远处流场。"""
+        self._require_reset()
+        robot = self.robot
+        current = self.get_current_velocity(*robot.position)
+        # 子步回调时 robot.velocity 尚可能滞后；组合新相对水速而不改真实动力学。
+        velocity = robot.velocity_r.copy()
+        velocity[:2] += current
+        return {"position": robot.position.copy(), "velocity": velocity,
+                "velocity_r": robot.velocity_r.copy(), "heading": float(robot.theta),
+                "left_thrust": float(robot.left_thrust), "right_thrust": float(robot.right_thrust),
+                "last_path_direction": self._last_path_direction, "current": current.copy(),
+                "map_size": self.map_size.copy(), "boat_radius": robot.r,
+                "boat_width": robot.width, "dt": robot.dt, "visit_radius": self.visit_radius,
+                "waypoints": self.waypoints.copy(), "visited": self.visited.copy(),
+                "goal": self.goal.copy(), "obstacles": [asdict(o) for o in self.obstacles],
+                "metrics": {name: float(getattr(self, name)) for name in
+                            ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")},
+                "step_count": self.step_count, "max_steps": self.max_steps,
+                "success": self._reason == "success", "termination_reason": self._reason}
+
+    @property
+    def decision_trace(self):
+        """回合决策记录只在日志落盘时读取，不加入每步观测。"""
+        return getattr(self.target_selector, "trace", [])
+
+    @property
+    def decision_summary(self):
+        """默认最近邻不新增统计字段，保留旧日志结构。"""
+        if self.target_selector is None or not hasattr(self.target_selector, "summary"):
+            return None
+        return self.target_selector.summary()
+
+    def _choose_target_index(self):
+        """将目标选择与切换时机分离，未配置回调时完全沿用最近邻。"""
+        if self.target_selector is None:
+            return self._nearest_target_index()
+        selected = self.target_selector(self.decision_context())
+        remaining = np.flatnonzero(self.visited == 0)
+        if not len(remaining):
+            return -1
+        if (isinstance(selected, bool) or not isinstance(selected, Integral)
+                or int(selected) not in remaining):
+            raise ValueError("target_selector must select an unvisited waypoint index")
+        return int(selected)
+
     def _update_target(self):
         """按模式重选目标；锁定模式仅在当前途径点已访问后切换。"""
         if (self.target_selection == "nearest_each_step"
                 or self._target_index >= 0 and self.visited[self._target_index]):
-            self._target_index = self._nearest_target_index()
+            self._target_index = self._choose_target_index()
 
     def _target_position(self):
         """读取活动目标世界坐标；调用方需要冻结奖励参考时应自行复制。"""
@@ -737,6 +793,9 @@ class USVEnv(gym.Env):
             reward += self.collision_penalty
         if self.out_of_bounds:
             reward += self.boundary_penalty
+        if ((self._terminated or self._truncated) and self.target_selector is not None
+                and hasattr(self.target_selector, "finish")):
+            self.target_selector.finish(self.decision_context())
         observation, info = self._get_observation(), self._get_info(newly_visited)
         if self.render_mode == "human":
             self.render()

@@ -34,8 +34,11 @@ class TestExperimentConfiguration(unittest.TestCase):
                 self.assertEqual(config["experiment"]["name"], name)
                 self.assertEqual(config["final_task"], final_task)
                 self.assertEqual(config["env"], final_task["env"])
+                # 课程预算可由实验者调整，解析器须保留文件中的预算。
+                source = json.loads((Path(__file__).resolve().parents[1] / "experiments" /
+                                     name / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(config["training"]["total_timesteps"],
-                                 1_500_000 if name == "pi2_curriculum" else 1_000_000)
+                                 source["training"]["total_timesteps"])
                 self.assertEqual(config["evaluation"]["frequency"], 20_000)
                 self.assertEqual(config["evaluation"]["validation_seeds"], list(range(10000, 10010)))
                 self.assertEqual(config["evaluation"]["test_seeds"], list(range(20000, 20100)))
@@ -67,6 +70,7 @@ class TestExperimentConfiguration(unittest.TestCase):
         for name in EXPERIMENT_NAMES:
             with self.subTest(experiment=name):
                 original = experiment_config(name)
+                original_budget = original["training"]["total_timesteps"]
                 with tempfile.TemporaryDirectory() as directory:
                     original["output"]["root"] = directory
                     reduced = smoke_config(original)
@@ -78,8 +82,7 @@ class TestExperimentConfiguration(unittest.TestCase):
                     self.assertTrue(all(s["env"]["max_steps"] == 64
                                         for s in reduced["training_stages"]))
                     self.assertTrue(Path(reduced["evaluation"]["suite_root"]).is_relative_to(directory))
-                    self.assertEqual(original["training"]["total_timesteps"],
-                                     1_500_000 if name == "pi2_curriculum" else 1_000_000)
+                    self.assertEqual(original["training"]["total_timesteps"], original_budget)
                     self.assertEqual(original["final_task"]["env"]["max_steps"], 2000)
 
     def test_finetune_cli_requires_source_and_dispatches_only_final_task(self):
