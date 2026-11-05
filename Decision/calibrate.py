@@ -79,6 +79,50 @@ def single_leg_config(metadata):
     return config
 
 
+def _json_input(value, label):
+    """读取显式配置，并保留文件或内联内容的来源摘要。"""
+    if isinstance(value, dict):
+        result = copy.deepcopy(value)
+        encoded = json.dumps(json_value(result), ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False).encode("utf-8")
+        source = {"kind": "inline", "sha256": hashlib.sha256(encoded).hexdigest()}
+    else:
+        path = project_path(value).resolve()
+        encoded = path.read_bytes()
+        result = json.loads(encoded)
+        source = {"kind": "file", "path": str(path),
+                  "sha256": hashlib.sha256(encoded).hexdigest()}
+    if not isinstance(result, dict):
+        raise ValueError(f"{label}必须为JSON对象")
+    return result, source
+
+
+def _explicit_single_leg_config(metadata, task):
+    """允许冻结微调策略在显式单航段分布上标定，不借用其闭环环境。"""
+    env = task.get("env")
+    if (task.get("task") != "open" or not isinstance(env, dict)
+            or isinstance(env.get("num_waypoints"), bool) or env.get("num_waypoints") != 0
+            or env.get("closed_loop", False)
+            or (env.get("waypoints") is not None and len(env["waypoints"]) != 0)):
+        raise ValueError("显式标定任务必须为零途径点、非闭环的open单航段")
+    config = copy.deepcopy(metadata["config"])
+    config["env"] = copy.deepcopy(env)
+    config.pop("decision", None)
+    return config
+
+
+def _fixed_reference(value):
+    reference, source = _json_input(value, "固定代价参考")
+    scales = np.asarray(reference.get("scales"), dtype=np.float64)
+    weights = np.asarray(reference.get("weights"), dtype=np.float64)
+    if scales.shape != (4,) or not np.all(np.isfinite(scales)) or np.any(scales <= 0):
+        raise ValueError("固定代价参考scales必须为四个正有限数")
+    if (weights.shape != (4,) or not np.all(np.isfinite(weights))
+            or np.any(weights < 0) or not np.isclose(weights.sum(), 1.)):
+        raise ValueError("固定代价参考weights必须为四个非负有限数且总和为1")
+    return scales.tolist(), weights.tolist(), source
+
+
 def _estimate_leg(context, target, config):
     """延迟导入，避免标定入口参与运行时构建的循环依赖。"""
     from Decision.heuristic import estimate_leg
@@ -116,18 +160,32 @@ def _positive_median(values, label):
 
 
 def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
-                         episodes=100, start_seed=30000):
+                         episodes=100, start_seed=30000, single_leg_task_config=None,
+                         fixed_cost_reference=None):
     """采集100个默认独立航段，统计参数和分量倍率；可缩小样本用于CPU检查。"""
     started = perf_counter()
     source_path = project_path(pretrained).resolve()
+    if output is not None and project_path(output).resolve() == source_path:
+        raise ValueError("标定输出不得覆盖来源检查点")
     source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
     agent, encoder, metadata = load_checkpoint(source_path, device)
     torch.set_num_threads(1)
     if getattr(encoder, "profile", None) != "local_goal" or encoder.state_dim != 45:
         raise ValueError("标定来源必须采用45维 local_goal 编码")
+    if single_leg_task_config is None:
+        config = single_leg_config(metadata)
+        environment_source = {"kind": "checkpoint", "path": str(source_path), "sha256": source_hash}
+        task = None
+    else:
+        task, environment_source = _json_input(single_leg_task_config, "单航段任务配置")
+        config = _explicit_single_leg_config(metadata, task)
     selected_seeds = resolve_calibration_seeds(seeds=seeds, episodes=episodes,
                                                start_seed=start_seed, metadata=metadata)
-    config = single_leg_config(metadata)
+    if task is not None:
+        resolve_calibration_seeds(seeds=selected_seeds, metadata=task)
+    fixed_scales, weights, reference_source = None, [.25] * 4, None
+    if fixed_cost_reference is not None:
+        fixed_scales, weights, reference_source = _fixed_reference(fixed_cost_reference)
     env = build_env(config, "open")
     encoder.validate_env(env)
     if agent.buffer is not None:
@@ -142,6 +200,7 @@ def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
     try:
         for episode, seed in enumerate(selected_seeds):
             observation, _ = env.reset(seed=seed)
+            scene = copy.deepcopy(env.get_scene())
             contexts = []
             done = False
             while not done:
@@ -161,7 +220,7 @@ def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
                 observation, _, terminated, truncated, info = env.step(action)
                 done = bool(terminated or truncated)
             final_context = env.decision_context()
-            records.append({"seed": int(seed), "success": bool(info["success"]),
+            records.append({"seed": int(seed), "scene": scene, "success": bool(info["success"]),
                             "termination_reason": info["termination_reason"],
                             "control_steps": len(contexts),
                             "actual_costs": _metric_vector(final_context).tolist()})
@@ -197,11 +256,12 @@ def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
         "nominal_speed": _positive_median(water_speeds, "相对水速"),
         "nominal_yaw_rate": _positive_median(yaw_rates, "偏航速度"),
         "nominal_thrust": _positive_median(thrusts, "绝对推力和"),
-        "multipliers": [1.] * 4, "scales": [1.] * 4,
+        "multipliers": [1.] * 4, "scales": [1.] * 4, "weights": weights,
+        "calibration_environment_source": environment_source,
         "source_checkpoint": {"path": str(source_path), "sha256": source_hash,
                               "global_step": int(metadata["global_step"]),
                               "experiment": metadata["experiment"]}}
-    decision = {"strategy": "cost_greedy", "weights": [.25] * 4,
+    decision = {"strategy": "cost_greedy", "weights": weights,
                 "grid_resolution": 2., "safety_margin": 1., "max_exact_waypoints": 8,
                 "acceleration": .5, "thrust_rate": 1000., "calibration": calibration}
     usable = []
@@ -221,7 +281,8 @@ def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
     raw_median = np.maximum(np.median(raw_values, axis=0), SCALE_FLOOR)
     true_median = np.maximum(np.median(true_values, axis=0), SCALE_FLOOR)
     multipliers = true_median / raw_median
-    calibration.update(multipliers=multipliers.tolist(), scales=true_median.tolist(),
+    calibration.update(multipliers=multipliers.tolist(),
+                       scales=true_median.tolist() if fixed_scales is None else fixed_scales,
                        metric_order=list(METRICS), units=["m", "s", "N·s", "rad²"],
                        seeds=selected_seeds, environment=config["env"], episodes=records,
                        summary={"num_episodes": len(records),
@@ -237,6 +298,9 @@ def calibrate_checkpoint(pretrained, output=None, *, device="cpu", seeds=None,
                        checks={"weights_unchanged": True, "source_file_unchanged": True,
                            "no_replay_or_update": True, "exploration_rng_unchanged": True,
                            "evaluation_seeds_excluded": True})
+    if reference_source is not None:
+        calibration["cost_reference_source"] = reference_source
+        calibration["checks"]["fixed_cost_reference_unchanged"] = True
     for sample in samples:
         sample["calibrated_costs"] = (None if sample["raw_costs"] is None else
                                         (np.asarray(sample["raw_costs"]) * multipliers).tolist())
@@ -255,9 +319,15 @@ def main(argv=None):
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--episodes", type=int, default=100)
     parser.add_argument("--start-seed", type=int, default=30000)
+    parser.add_argument("--single-leg-task-config", type=Path,
+                        help="显式零途径点open任务；标定微调检查点时必须提供")
+    parser.add_argument("--fixed-cost-reference", type=Path,
+                        help="沿用已有J的weights/scales，仅更新预测参数和倍率")
     args = parser.parse_args(argv)
     result = calibrate_checkpoint(args.pretrained, args.output, device=args.device,
-                                  episodes=args.episodes, start_seed=args.start_seed)
+                                  episodes=args.episodes, start_seed=args.start_seed,
+                                  single_leg_task_config=args.single_leg_task_config,
+                                  fixed_cost_reference=args.fixed_cost_reference)
     print(json.dumps({"output": str(project_path(args.output)),
                       "summary": result["summary"], "nominal_speed": result["nominal_speed"],
                       "nominal_yaw_rate": result["nominal_yaw_rate"],

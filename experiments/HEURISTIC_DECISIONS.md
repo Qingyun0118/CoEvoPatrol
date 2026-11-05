@@ -50,6 +50,17 @@ python -m Decision.calibrate --pretrained "$PI_A_CHECKPOINT" \
 
 本次100回合标定已保存在`Results/decision_calibration/pi1_direct_eec17b70f140.json`：99次成功、198个可用样本，适用于上述来源。
 
+冻结微调后的Actor重新标定时，必须显式指定单航段任务，避免误用完整闭环训练环境；同时固定已有J的权重和尺度：
+
+```bash
+python -m Decision.calibrate --pretrained <微调运行目录>/models/best.pt \
+  --single-leg-task-config experiments/decision_pipeline/tasks/single_leg.json \
+  --fixed-cost-reference <既有比较目录>/cost_reference.json \
+  --output <新比较目录>/calibration.json --device cpu
+```
+
+此模式只更新标称速度、偏航速度、推力和预测倍率，`scales`及`weights`沿用固定参考；新测量中位数仍保存在`summary.true_medians`。结果记录实际微调检查点、环境和评分参考的来源SHA256，以及各标定回合reset后的完整场景。API的`single_leg_task_config`和`fixed_cost_reference`接受字典或JSON路径。部署新标定时应显式将其`weights`传给决策配置；评估真实J继续使用原`cost_reference`，不重新训练或选模。
+
 ## 微调
 
 ```bash

@@ -1,6 +1,7 @@
 """验证标定数据隔离、单航段恢复、真实剩余指标及冻结策略状态。"""
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -66,6 +67,9 @@ class TinyEnv:
                 "metrics": dict(zip(("path_length", "elapsed_time", "energy_proxy", "path_smoothness"),
                                     [self.count, self.count * .5, self.count * 10., self.count * .1])),
                 "step_count": self.count}
+
+    def get_scene(self):
+        return {"seed": self.seed, "initial_heading": .5, "start": [0., 0.], "goal": [10., 0.]}
 
     def step(self, action):
         self.count += 1
@@ -143,6 +147,98 @@ class CalibrationTests(unittest.TestCase):
             for key, value in initial_parameters.items():
                 torch.testing.assert_close(agent.actor.state_dict()[key], value)
             self.assertEqual(json.loads(output.read_text())["seeds"], [30000, 30001])
+
+    def test_finetuned_actor_uses_explicit_task_and_fixed_reference(self):
+        metadata = source_metadata()
+        metadata["experiment"] = "pi1_heuristic_tour"
+        metadata["config"]["env"].update(num_waypoints=8, closed_loop=True)
+        task = {"task": "open", "env": {"num_waypoints": 0, "closed_loop": False,
+                "num_obstacles": 20, "num_vortices": 8, "random_initial_heading": True}}
+        reference = {"scales": [100., 50., 60000., 2.], "weights": [.1, .2, .3, .4]}
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "finetuned.pt"
+            source.write_bytes(b"frozen-finetuned")
+            task_path, reference_path = Path(folder) / "task.json", Path(folder) / "reference.json"
+            task_path.write_text(json.dumps(task), encoding="utf-8")
+            reference_path.write_text(json.dumps(reference), encoding="utf-8")
+            for task_input, reference_input in ((task, reference), (task_path, reference_path)):
+                with self.subTest(path_input=isinstance(task_input, Path)), \
+                        mock.patch("Decision.calibrate.load_checkpoint", return_value=(TinyAgent(), TinyEncoder(), metadata)), \
+                        mock.patch("Decision.calibrate.build_env", return_value=TinyEnv()) as build, \
+                        mock.patch("Decision.calibrate._estimate_leg", side_effect=nominal_estimate) as estimate:
+                    result = calibrate_checkpoint(source, episodes=2,
+                        single_leg_task_config=task_input, fixed_cost_reference=reference_input)
+                self.assertEqual(build.call_args.args[0]["env"], task["env"])
+                self.assertNotIn("decision", build.call_args.args[0])
+                self.assertEqual(result["source_checkpoint"]["experiment"], "pi1_heuristic_tour")
+                self.assertEqual(result["source_checkpoint"]["sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertEqual(result["scales"], reference["scales"])
+                self.assertEqual(result["weights"], reference["weights"])
+                self.assertEqual(estimate.call_args.args[2]["weights"], reference["weights"])
+                np.testing.assert_allclose(result["summary"]["true_medians"], [3., 1.5, 30., .3])
+                self.assertEqual(result["episodes"][0]["scene"]["seed"], 30000)
+                self.assertTrue(result["checks"]["fixed_cost_reference_unchanged"])
+                self.assertIn("sha256", result["calibration_environment_source"])
+                self.assertIn("sha256", result["cost_reference_source"])
+                if isinstance(task_input, Path):
+                    self.assertEqual(result["calibration_environment_source"]["sha256"],
+                                     hashlib.sha256(task_path.read_bytes()).hexdigest())
+                    self.assertEqual(result["cost_reference_source"]["sha256"],
+                                     hashlib.sha256(reference_path.read_bytes()).hexdigest())
+            self.assertEqual(metadata["config"]["env"]["num_waypoints"], 8)
+            self.assertEqual(source.read_bytes(), b"frozen-finetuned")
+
+    def test_finetuned_actor_without_explicit_task_is_rejected(self):
+        metadata = source_metadata()
+        metadata["experiment"] = "pi1_heuristic_greedy"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "finetuned.pt"
+            source.write_bytes(b"frozen")
+            with mock.patch("Decision.calibrate.load_checkpoint", return_value=(TinyAgent(), TinyEncoder(), metadata)), \
+                    mock.patch("Decision.calibrate.build_env") as build, \
+                    self.assertRaisesRegex(ValueError, "pi1_direct"):
+                calibrate_checkpoint(source, episodes=2)
+            build.assert_not_called()
+
+    def test_invalid_explicit_task_or_reference_fails_before_rollout(self):
+        task = {"task": "open", "env": {"num_waypoints": 0, "closed_loop": False}}
+        reference = {"scales": [1.] * 4, "weights": [.25] * 4}
+        cases = []
+        for key, value in (("task", "closed"), ("num_waypoints", 8), ("num_waypoints", False),
+                           ("closed_loop", True), ("waypoints", [[10., 10.]])):
+            invalid = copy.deepcopy(task)
+            (invalid if key == "task" else invalid["env"])[key] = value
+            cases.append((invalid, reference))
+        for key, value in (("scales", [0., 1., 1., 1.]), ("scales", [1., 2.]),
+                           ("weights", [-1., 1., 1., 0.]), ("weights", [.5] * 4)):
+            invalid = copy.deepcopy(reference)
+            invalid[key] = value
+            cases.append((task, invalid))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.pt"
+            source.write_bytes(b"frozen")
+            for invalid_task, invalid_reference in cases:
+                with self.subTest(task=invalid_task, reference=invalid_reference), \
+                        mock.patch("Decision.calibrate.load_checkpoint", return_value=(TinyAgent(), TinyEncoder(), source_metadata())), \
+                        mock.patch("Decision.calibrate.build_env") as build, self.assertRaises(ValueError):
+                    calibrate_checkpoint(source, episodes=2, single_leg_task_config=invalid_task,
+                                         fixed_cost_reference=invalid_reference)
+                build.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "不得覆盖来源检查点"):
+                calibrate_checkpoint(source, source)
+            self.assertEqual(source.read_bytes(), b"frozen")
+
+    def test_explicit_task_validation_split_is_protected(self):
+        task = {"task": "open", "env": {"num_waypoints": 0, "closed_loop": False},
+                "evaluation": {"test_seeds": [30000]}}
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.pt"
+            source.write_bytes(b"frozen")
+            with mock.patch("Decision.calibrate.load_checkpoint", return_value=(TinyAgent(), TinyEncoder(), source_metadata())), \
+                    mock.patch("Decision.calibrate.build_env") as build, \
+                    self.assertRaisesRegex(ValueError, "重叠"):
+                calibrate_checkpoint(source, episodes=2, single_leg_task_config=task)
+            build.assert_not_called()
 
     def test_no_success_is_not_given_artificial_zero_scales(self):
         with tempfile.TemporaryDirectory() as folder:
