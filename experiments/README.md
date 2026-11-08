@@ -97,3 +97,7 @@ python -m unittest discover -s tests -v
 [独立运行指南](decision_pipeline/README.md)保留0途径点/20障碍/8涡旋预训练和8途径点/20障碍/8涡旋的四组微调配置。预训练、标定和各组微调分别通过已有入口启动，手动指定来源检查点及标定文件；预算、种子和运行顺序可分别调整。该目录仅保存独立配置及场景，没有自动串联训练入口。
 
 第四个`distance_tour`仅优化完整欧氏巡回，与`nearest`、`cost_greedy`、`cost_tour`共用控制接口。三十个固定机制场景及几何验收见[场景索引](decision_pipeline/scenarios/README.md)，后续使用原比较入口即可重放同一套件。
+
+## CT补充能耗与平滑度奖励
+
+[EC/S奖励消融指南](REWARD_ECS.md)提供独立的CT seed 0配置：完整保留原奖励，仅追加真实能耗与平滑度增量惩罚，沿用同一πₐ、冻结标定与TD3超参数。结果写入独立目录；旧／新比较复用历史130条记录，仅评估新模型。

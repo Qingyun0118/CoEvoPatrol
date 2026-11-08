@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from Env.rewards import compute_learning_reward, resolve_learning_reward
 from evaluator import evaluate, evaluate_suite
 from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS, resolve_selection_reference
 from experiments.scoring import resolve_cost_reference, success_cost
@@ -129,6 +130,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     seed_everything(seed)
     started = time.perf_counter()
     settings = config["training"]
+    learning_reward = resolve_learning_reward(settings.get("learning_reward"))
+    augment_reward = learning_reward["profile"] == "legacy_plus_ecs"
+    if "learning_reward" in settings:
+        settings["learning_reward"] = copy.deepcopy(learning_reward)
     torch.set_num_threads(int(settings.get("torch_num_threads", 1)))
     total_steps = int(settings["total_timesteps"])
     learning_starts = int(settings["learning_starts"])
@@ -182,6 +187,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     def metadata(step):
         values = {"config": config, "task": task, "seed": int(seed), "global_step": int(step),
                   "device": str(device), "encoder": encoder.to_dict()}
+        if augment_reward:
+            values["learning_reward"] = copy.deepcopy(learning_reward)
         if decision:
             values["decision"] = copy.deepcopy(decision)
         if config["evaluation"].get("selection_profile") is not None:
@@ -258,11 +265,21 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                     sketch_env.close()
         obs, _ = env.reset(seed=seed)
         state, episode_return = encoder(obs), 0.0
+        reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
         validate(0)
         for step in range(1, total_steps + 1):
             action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
                       if step <= learning_starts and warmup_source == "uniform" else agent.act(state))
+            before_metrics = ({"energy_proxy": float(env.energy_proxy),
+                               "path_smoothness": float(env.path_smoothness)}
+                              if augment_reward else None)
             next_obs, reward, terminated, truncated, info = env.step(action)
+            if augment_reward:
+                # 环境原奖励完整保留；仅经验池和控制器学习使用新增惩罚后的奖励。
+                reward, terms = compute_learning_reward(reward, before_metrics, info, learning_reward)
+                reward_totals["native_return"] += terms["native_reward"]
+                reward_totals["energy_penalty"] += terms["energy_penalty"]
+                reward_totals["smoothness_penalty"] += terms["smoothness_penalty"]
             next_state = encoder(next_obs)
             # 必须先保存当前环境真实末观测，再执行任何 reset 或课程环境切换。
             agent.observe({"state": state, "action": action, "reward": reward,
@@ -282,6 +299,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                           "collision_rate": collision_episodes / completed_episodes}
                 values.update({key: info[key] for key in
                                ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
+                if augment_reward:
+                    values["reward"] = {**reward_totals, "learning_return": episode_return}
                 if decision and env.decision_summary is not None:
                     values["decision"] = env.decision_summary
                     write_json(run_dir / "decisions" / f"train_{completed_episodes:06d}.json",
@@ -309,6 +328,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                 else:
                     obs, _ = env.reset()
                 state, episode_return = encoder(obs), 0.0
+                reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
         if total_steps % frequency:
             validate(total_steps)
         window.flush(writer, step)
