@@ -72,6 +72,10 @@ def resolve_decision_config(settings=None, calibration_path=None, pretrained=Non
         from Decision.distance import resolve_distance_config
 
         return resolve_distance_config(settings)
+    if strategy in ("capability_greedy", "capability_tour"):
+        from Decision.capability_selector import resolve_capability_config
+
+        return resolve_capability_config(settings)
     if strategy not in ("cost_greedy", "cost_tour"):
         raise ValueError(f"未知决策策略：{strategy}")
     from Decision.heuristic import DEFAULT_SETTINGS, resolve_config

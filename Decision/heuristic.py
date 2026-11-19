@@ -23,7 +23,8 @@ def resolve_config(config=None):
     resolved = copy.deepcopy(DEFAULT_SETTINGS)
     resolved.update(copy.deepcopy(config or {}))
     strategy = resolved["strategy"]
-    if strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour"):
+    if strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour",
+                        "capability_greedy", "capability_tour"):
         raise ValueError("未知目标决策策略")
     if strategy == "nearest":
         return resolved
@@ -31,6 +32,10 @@ def resolve_config(config=None):
         from .distance import resolve_distance_config
 
         return resolve_distance_config(resolved)
+    if strategy in ("capability_greedy", "capability_tour"):
+        from .capability_selector import resolve_capability_config
+
+        return resolve_capability_config(config)
     if resolved.get("version") != 1:
         raise ValueError("不支持的启发式决策版本")
     weights = np.asarray(resolved["weights"], dtype=float)
@@ -295,4 +300,8 @@ def make_selector(config=None):
         from .distance import DistanceTourSelector
 
         return DistanceTourSelector(resolved)
+    if resolved["strategy"] in ("capability_greedy", "capability_tour"):
+        from .capability_selector import CapabilityTourSelector
+
+        return CapabilityTourSelector(resolved)
     return HeuristicSelector(resolved)
