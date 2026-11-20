@@ -63,6 +63,7 @@ DEFAULT_CAPABILITY_SETTINGS = {
     "reach_penalty_weight": 2.0,  # -log(p_reach_lower) 权重，累加等价最大化整条巡回可达率
     "collision_penalty_weight": 1.0,  # -log(1 - p_coll_upper) 软风险惩罚权重
     "score_scales": None,  # 可选 5 维正数评分尺度（推荐训练集均值，避免右偏指标主导 ω）
+    "metric_weights": None,  # 可选 5 维非负权重 [PL, PT, EC, S_sm, S_hinge10]，设置时替代 3 维 omega（用于与既有 4 指标 J 对齐评测）
 }
 
 
@@ -94,6 +95,12 @@ def resolve_capability_config(settings=None) -> dict:
         if arr.shape != (len(COST_METRICS),) or not np.all(np.isfinite(arr)) or np.any(arr <= 0):
             raise ValueError("score_scales 必须为 5 个正有限数")
         resolved["score_scales"] = arr.tolist()
+    metric_weights = resolved.get("metric_weights")
+    if metric_weights is not None:
+        mw = np.asarray(metric_weights, dtype=np.float64)
+        if mw.shape != (len(COST_METRICS),) or not np.all(np.isfinite(mw)) or np.any(mw < 0) or mw.sum() <= 0:
+            raise ValueError("metric_weights 必须为 5 个非负有限数且总和大于 0")
+        resolved["metric_weights"] = (mw / mw.sum()).tolist()
     return resolved
 
 
@@ -252,6 +259,8 @@ class CapabilityTourSelector:
             )
         else:
             self.score_scales = np.asarray(self.ensemble.cost_scales, dtype=np.float64)
+        raw_mw = self.config.get("metric_weights")
+        self.metric_weights = None if raw_mw is None else np.asarray(raw_mw, dtype=np.float64)
         self.reset()
 
     def reset(self):
@@ -296,22 +305,36 @@ class CapabilityTourSelector:
         map_size,
         boat_radius: float,
     ) -> tuple[np.ndarray | None, np.ndarray]:
-        key = ((round(float(a[0]), 4), round(float(a[1]), 4)), (round(float(b[0]), 4), round(float(b[1]), 4)))
+        ka = (round(float(a[0]), 4), round(float(a[1]), 4))
+        kb = (round(float(b[0]), 4), round(float(b[1]), 4))
+        key = (ka, kb)
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
-        ref_path = self._planner.path(a, b)
+        # 静态障碍图无向对称：若已算过 b->a 参考路径则直接反转复用，A* 搜索量减半
+        rev = self._geom_cache.get((kb, ka))
+        if rev is not None:
+            rev_rp = rev[0]
+            ref_path = None if rev_rp is None else rev_rp[::-1].copy()
+        else:
+            ref_path = self._planner.path(a, b)
         grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path)
         self._geom_cache[key] = (ref_path, grid)
         return ref_path, grid
 
     def _score_predictions(self, pred: dict[str, np.ndarray], ref_feasible: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """将批量能力模型输出映射为 (violations, additive_score)。"""
-        # 3 维非共线主轴悲观线性归一化代价：EC, S_smooth, S_hinge10（保持跨航段严格可加性）
-        idx = list(OMEGA_INDICES)
-        scales = self.score_scales[idx][None, :]
-        c_pess = (pred["cost_mean"][:, idx] + self.cost_kappa * pred["cost_std"][:, idx]) / scales
-        pref_score = c_pess @ self.omega
+        if self.metric_weights is not None:
+            # 可选 5 维完整权重（例如 [0.25, 0.25, 0.25, 0.25, 0.0] 用于与既有 4 指标 J 零样本对齐评测）
+            scales = self.score_scales[None, :]
+            c_pess = (pred["cost_mean"] + self.cost_kappa * pred["cost_std"]) / scales
+            pref_score = c_pess @ self.metric_weights
+        else:
+            # 3 维非共线主轴悲观线性归一化代价：EC, S_smooth, S_hinge10（保持跨航段严格可加性）
+            idx = list(OMEGA_INDICES)
+            scales = self.score_scales[idx][None, :]
+            c_pess = (pred["cost_mean"][:, idx] + self.cost_kappa * pred["cost_std"][:, idx]) / scales
+            pref_score = c_pess @ self.omega
 
         p_reach = np.clip(pred["p_reach_lower"], 1e-3, 1.0)
         p_safe = np.clip(1.0 - pred["p_coll_upper"], 1e-3, 1.0)

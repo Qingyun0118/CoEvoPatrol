@@ -24,7 +24,10 @@ def resolve_config(config=None):
     resolved.update(copy.deepcopy(config or {}))
     strategy = resolved["strategy"]
     if strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour",
-                        "capability_greedy", "capability_tour"):
+                        "capability_greedy", "capability_tour",
+                        "diffusion_greedy", "diffusion_tour",
+                        "hybrid_cphi_tour", "hybrid_mc_tour",
+                        "pointer_greedy", "pointer_tour"):
         raise ValueError("未知目标决策策略")
     if strategy == "nearest":
         return resolved
@@ -36,6 +39,18 @@ def resolve_config(config=None):
         from .capability_selector import resolve_capability_config
 
         return resolve_capability_config(config)
+    if strategy in ("diffusion_greedy", "diffusion_tour"):
+        from .diffusion_selector import resolve_diffusion_config
+
+        return resolve_diffusion_config(config)
+    if strategy in ("hybrid_cphi_tour", "hybrid_mc_tour"):
+        from .diffusion.hybrid import resolve_hybrid_config
+
+        return resolve_hybrid_config(config)
+    if strategy in ("pointer_greedy", "pointer_tour"):
+        from .pointer_selector import resolve_pointer_config
+
+        return resolve_pointer_config(config)
     if resolved.get("version") != 1:
         raise ValueError("不支持的启发式决策版本")
     weights = np.asarray(resolved["weights"], dtype=float)
@@ -304,4 +319,16 @@ def make_selector(config=None):
         from .capability_selector import CapabilityTourSelector
 
         return CapabilityTourSelector(resolved)
+    if resolved["strategy"] in ("diffusion_greedy", "diffusion_tour"):
+        from .diffusion_selector import DiffusionTourSelector
+
+        return DiffusionTourSelector(resolved)
+    if resolved["strategy"] in ("hybrid_cphi_tour", "hybrid_mc_tour"):
+        from .diffusion.hybrid import HybridTourSelector
+
+        return HybridTourSelector(resolved)
+    if resolved["strategy"] in ("pointer_greedy", "pointer_tour"):
+        from .pointer_selector import PointerTourSelector
+
+        return PointerTourSelector(resolved)
     return HeuristicSelector(resolved)

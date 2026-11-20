@@ -161,8 +161,15 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     env = stage_env()
     encoder = create_encoder(env, config.get("observation"))
     agent = create_agent(config, encoder.state_dim, device, seed)
-    source_checkpoint = (initialize_pretrained(agent, pretrained, encoder, transfer_mode)
-                         if pretrained is not None else None)
+    if pretrained is not None:
+        if name == "pi1_capability_tour_coevo":
+            source_checkpoint = initialize_pretrained(
+                agent, pretrained, encoder, transfer_mode,
+                allowed_source_experiments=("pi1_direct", "pi1_capability_tour", "pi1_capability_tour_coevo"))
+        else:
+            source_checkpoint = initialize_pretrained(agent, pretrained, encoder, transfer_mode)
+    else:
+        source_checkpoint = None
     source_steps = 0 if source_checkpoint is None else source_checkpoint["training_steps"]
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "models").mkdir()

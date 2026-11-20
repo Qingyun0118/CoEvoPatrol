@@ -18,27 +18,27 @@ from .features import COST_METRICS, GRID_CHANNELS, TERM_DIM, VEC_DIM
 from .model import CapabilityEnsemble, CapabilityNet
 
 
-def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
+def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float | None:
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
     if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
-        return float("nan")
+        return None
     rx = np.argsort(np.argsort(x)).astype(np.float64)
     ry = np.argsort(np.argsort(y)).astype(np.float64)
     rx -= rx.mean()
     ry -= ry.mean()
     denom = float(np.sqrt(np.sum(rx * rx) * np.sum(ry * ry)))
-    return float(np.sum(rx * ry) / denom) if denom > 0 else float("nan")
+    return float(np.sum(rx * ry) / denom) if denom > 0 else None
 
 
-def _roc_auc(y_true: np.ndarray, scores: np.ndarray) -> float:
+def _roc_auc(y_true: np.ndarray, scores: np.ndarray) -> float | None:
     """无第三方依赖的精确 Mann-Whitney ROC-AUC 计算。"""
     y = np.asarray(y_true, dtype=np.int64)
     s = np.asarray(scores, dtype=np.float64)
     pos = s[y == 1]
     neg = s[y == 0]
     if len(pos) == 0 or len(neg) == 0:
-        return float("nan")
+        return None
     order = np.argsort(s)
     ranks = np.empty_like(order, dtype=np.float64)
     # 处理并列分数（平均秩）

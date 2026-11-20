@@ -76,6 +76,18 @@ def resolve_decision_config(settings=None, calibration_path=None, pretrained=Non
         from Decision.capability_selector import resolve_capability_config
 
         return resolve_capability_config(settings)
+    if strategy in ("diffusion_greedy", "diffusion_tour"):
+        from Decision.diffusion_selector import resolve_diffusion_config
+
+        return resolve_diffusion_config(settings)
+    if strategy in ("hybrid_cphi_tour", "hybrid_mc_tour"):
+        from Decision.diffusion.hybrid import resolve_hybrid_config
+
+        return resolve_hybrid_config(settings)
+    if strategy in ("pointer_greedy", "pointer_tour"):
+        from Decision.pointer_selector import resolve_pointer_config
+
+        return resolve_pointer_config(settings)
     if strategy not in ("cost_greedy", "cost_tour"):
         raise ValueError(f"未知决策策略：{strategy}")
     from Decision.heuristic import DEFAULT_SETTINGS, resolve_config
@@ -169,7 +181,8 @@ def load_checkpoint(path, device="auto"):
         raise ValueError("检查点缺少 config/encoder 元数据，无法重建评估环境")
     decision = metadata.get("decision", metadata["config"].get("decision"))
     if decision is None and metadata.get("experiment") in (
-            "pi1_distance_tour", "pi1_heuristic_greedy", "pi1_heuristic_tour"):
+            "pi1_distance_tour", "pi1_heuristic_greedy", "pi1_heuristic_tour",
+            "pi1_capability_tour", "pi1_capability_tour_coevo"):
         raise ValueError("目标决策检查点缺少冻结决策配置，不能退回最近邻")
     if decision is not None:
         metadata["decision"] = resolve_decision_config(decision)
@@ -181,15 +194,16 @@ def load_checkpoint(path, device="auto"):
     return agent, encoder, metadata
 
 
-def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_only"):
+def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_only",
+                          allowed_source_experiments=("pi1_direct",)):
     """复制指定的在线网络并同步目标网络，不恢复优化器、经验池或更新计数。"""
     if transfer_mode not in ("actor_only", "actor_critic"):
         raise ValueError("transfer_mode 必须为 actor_only 或 actor_critic")
     path = project_path(checkpoint_path).resolve()
     checkpoint = torch.load(path, map_location=agent.device, weights_only=True)
     metadata = checkpoint.get("metadata", {})
-    if metadata.get("experiment") != "pi1_direct":
-        raise ValueError("微调来源必须是 pi1_direct 检查点")
+    if metadata.get("experiment") not in tuple(allowed_source_experiments):
+        raise ValueError(f"微调来源实验 {metadata.get('experiment')} 不在允许列表中：{allowed_source_experiments}")
     source_encoder = encoder_from_metadata(metadata.get("encoder", {}))
     if (encoder.to_dict().get("profile") != "local_goal"
             or source_encoder.to_dict() != encoder.to_dict()):
@@ -210,7 +224,8 @@ def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_
     if source_budget is None:
         raise ValueError("预训练模型缺少来源训练预算")
     # best 可能保存在运行早期，完整运行的实际成本应从同一来源运行汇总读取。
-    source_steps = int(metadata.get("new_training_steps", metadata["global_step"]))
+    source_steps = int(metadata.get("cumulative_training_steps",
+                                    metadata.get("new_training_steps", metadata["global_step"])))
     cost_basis = "checkpoint"
     summary_path = path.parent.parent / "training_summary.json"
     if summary_path.is_file():
@@ -220,7 +235,7 @@ def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_
                 and summary.get("seed") == metadata.get("seed")
                 and summary.get("config") == metadata.get("config")
                 and summary.get("global_step", -1) >= metadata["global_step"]):
-            source_steps = int(summary["new_training_steps"])
+            source_steps = int(summary.get("cumulative_training_steps", summary["new_training_steps"]))
             cost_basis = "run_summary"
     return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "global_step": int(metadata["global_step"]),

@@ -4,3 +4,5 @@ __pycache__/
 
 # 模型、事件日志和轨迹属于运行产物。
 Results/
+
+Paper/
