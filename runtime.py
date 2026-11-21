@@ -84,6 +84,16 @@ def resolve_decision_config(settings=None, calibration_path=None, pretrained=Non
         from Decision.diffusion.hybrid import resolve_hybrid_config
 
         return resolve_hybrid_config(settings)
+    from Decision.external import EXTERNAL_NEURAL_STRATEGIES, EXTERNAL_TRADITIONAL_STRATEGIES
+
+    if strategy in EXTERNAL_TRADITIONAL_STRATEGIES:
+        from Decision.external.traditional import resolve_traditional_config
+
+        return resolve_traditional_config(settings)
+    if strategy in EXTERNAL_NEURAL_STRATEGIES:
+        from Decision.external.neural_selectors import resolve_external_neural_config
+
+        return resolve_external_neural_config(settings)
     if strategy in ("pointer_greedy", "pointer_tour"):
         from Decision.pointer_selector import resolve_pointer_config
 

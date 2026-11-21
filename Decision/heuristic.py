@@ -23,12 +23,24 @@ def resolve_config(config=None):
     resolved = copy.deepcopy(DEFAULT_SETTINGS)
     resolved.update(copy.deepcopy(config or {}))
     strategy = resolved["strategy"]
+    from .external import EXTERNAL_NEURAL_STRATEGIES, EXTERNAL_TRADITIONAL_STRATEGIES
+
     if strategy not in ("nearest", "distance_tour", "cost_greedy", "cost_tour",
                         "capability_greedy", "capability_tour",
                         "diffusion_greedy", "diffusion_tour",
                         "hybrid_cphi_tour", "hybrid_mc_tour",
-                        "pointer_greedy", "pointer_tour"):
+                        "pointer_greedy", "pointer_tour",
+                        *EXTERNAL_TRADITIONAL_STRATEGIES,
+                        *EXTERNAL_NEURAL_STRATEGIES):
         raise ValueError("未知目标决策策略")
+    if strategy in EXTERNAL_TRADITIONAL_STRATEGIES:
+        from .external.traditional import resolve_traditional_config
+
+        return resolve_traditional_config(config)
+    if strategy in EXTERNAL_NEURAL_STRATEGIES:
+        from .external.neural_selectors import resolve_external_neural_config
+
+        return resolve_external_neural_config(config)
     if strategy == "nearest":
         return resolved
     if strategy == "distance_tour":
@@ -327,6 +339,16 @@ def make_selector(config=None):
         from .diffusion.hybrid import HybridTourSelector
 
         return HybridTourSelector(resolved)
+    from .external import EXTERNAL_NEURAL_STRATEGIES, EXTERNAL_TRADITIONAL_STRATEGIES
+
+    if resolved["strategy"] in EXTERNAL_TRADITIONAL_STRATEGIES:
+        from .external.traditional import ExternalTraditionalSelector
+
+        return ExternalTraditionalSelector(resolved)
+    if resolved["strategy"] in EXTERNAL_NEURAL_STRATEGIES:
+        from .external.neural_selectors import ExternalNeuralSelector
+
+        return ExternalNeuralSelector(resolved)
     if resolved["strategy"] in ("pointer_greedy", "pointer_tour"):
         from .pointer_selector import PointerTourSelector
 

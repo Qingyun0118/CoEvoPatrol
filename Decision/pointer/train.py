@@ -118,7 +118,8 @@ def collect_dream_dataset(
                 split = 1 if (ep % 20 >= 17) else 0
 
                 base_ctx = env.decision_context()
-                planner = ReferencePlanner(base_ctx, 2.0, 1.0)
+                use_astar = bool(ensemble.metadata.get("use_astar", True))
+                planner = ReferencePlanner(base_ctx, 2.0, 1.0) if use_astar else None
                 obstacles = base_ctx["obstacles"]
                 map_size = np.asarray(base_ctx["map_size"], dtype=np.float64)
                 boat_r = float(base_ctx["boat_radius"])
@@ -131,13 +132,17 @@ def collect_dream_dataset(
                     cached = geom_cache.get(key)
                     if cached is not None:
                         return cached
+                    if not use_astar:
+                        gr = build_corridor_grid(a, b, obstacles, map_size, boat_r, None, use_astar=False)
+                        geom_cache[key] = (None, gr)
+                        return None, gr
                     rev = geom_cache.get((kb, ka))
                     if rev is not None:
                         rev_rp = rev[0]
                         rp = None if rev_rp is None else rev_rp[::-1].copy()
                     else:
                         rp = planner.path(a, b)
-                    gr = build_corridor_grid(a, b, obstacles, map_size, boat_r, rp)
+                    gr = build_corridor_grid(a, b, obstacles, map_size, boat_r, rp, use_astar=True)
                     geom_cache[key] = (rp, gr)
                     return rp, gr
 
@@ -215,7 +220,7 @@ def collect_dream_dataset(
                         curr_wp = seq_wp[k_step - 1]
                         curr_pos = points_all[curr_wp]
                         rp_prev, gr_prev = pair_geom(prev_pos, curr_pos)
-                        vec_prev = extract_leg_vector(base_ctx, curr_pos, obstacles, map_size, boat_r, rp_prev)
+                        vec_prev = extract_leg_vector(base_ctx, curr_pos, obstacles, map_size, boat_r, rp_prev, use_astar=use_astar)
                         pred_prev = ensemble.predict(vec_prev[None, :], gr_prev[None, :], kappa=1.0)
                         current_loc = np.asarray(base_ctx["current"], dtype=np.float64)
                         st_mid = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)

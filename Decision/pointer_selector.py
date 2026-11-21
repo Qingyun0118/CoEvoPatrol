@@ -180,6 +180,7 @@ class PointerTourSelector:
 
         raw_mw = self.config.get("metric_weights")
         self.metric_weights = None if raw_mw is None else np.asarray(raw_mw, dtype=np.float64)
+        self.use_astar = bool(self.ensemble.metadata.get("use_astar", True))
         self.reset()
 
     def reset(self):
@@ -229,13 +230,17 @@ class PointerTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if not self.use_astar:
+            grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
+            self._geom_cache[key] = (None, grid)
+            return None, grid
         rev = self._geom_cache.get((kb, ka))
         if rev is not None:
             rev_rp = rev[0]
             ref_path = None if rev_rp is None else rev_rp[::-1].copy()
         else:
             ref_path = self._planner.path(a, b)
-        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path)
+        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path, use_astar=True)
         self._geom_cache[key] = (ref_path, grid)
         return ref_path, grid
 
@@ -246,7 +251,7 @@ class PointerTourSelector:
             raise ValueError("剩余未访问途径点数量超过 PointerTourSelector 容量上限")
         self._close_previous(context)
 
-        if self._planner is None:
+        if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
@@ -261,10 +266,10 @@ class PointerTourSelector:
         m = len(remaining)
         if m == 0:
             ref_path, grid = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path)
+            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path, use_astar=self.use_astar)
             pred = self.ensemble.predict(vec[None, :], grid[None, :], kappa=self.kappa)
             viol = int(
-                (ref_path is None)
+                (self.use_astar and ref_path is None)
                 + (pred["p_coll_upper"][0] > self.collision_threshold)
                 + (pred["p_reach_lower"][0] < self.reach_threshold)
                 + (pred["min_clear_lower"][0] < self.min_clear_threshold)

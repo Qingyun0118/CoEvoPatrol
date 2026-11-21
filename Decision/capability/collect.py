@@ -128,6 +128,7 @@ def _build_leg_record(
     reached: bool,
     valid_reach: bool,
     leg_steps: int,
+    use_astar: bool = True,
 ) -> dict:
     """将单段真实执行轨迹打包为统一训练样本。"""
     vec, grid, ref_path = extract_leg_features(
@@ -136,7 +137,8 @@ def _build_leg_record(
         start_ctx["obstacles"],
         start_ctx["map_size"],
         float(start_ctx["boat_radius"]),
-        planner=planner,
+        planner=planner if use_astar else None,
+        use_astar=use_astar,
     )
     dt = float(start_ctx["dt"])
     boat_r = float(start_ctx["boat_radius"])
@@ -167,7 +169,7 @@ def _build_leg_record(
     )
 
     heur_costs = np.full(4, np.nan, dtype=np.float32)
-    if heuristic_cfg is not None:
+    if heuristic_cfg is not None and planner is not None:
         est = _estimate_resolved(start_ctx, target_pos, heuristic_cfg, planner)
         if est.get("feasible") and est.get("costs") is not None:
             heur_costs = np.asarray(est["costs"], dtype=np.float32)
@@ -201,6 +203,7 @@ def _run_patrol_episode(
     max_leg_steps: int,
     min_fail_steps: int,
     heuristic_cfg: dict | None,
+    use_astar: bool = True,
 ) -> list[dict]:
     env_ref: list = [None]
     selector = _RolloutPolicySelector(rollout_mode, seed, env_ref)
@@ -246,7 +249,7 @@ def _run_patrol_episode(
         if len(thrust_all) != len(traj_all):
             thrust_all = np.resize(thrust_all, (len(traj_all), 2))
 
-        planner = ReferencePlanner(end_ctx, resolution=2.0, safety_margin=1.0)
+        planner = ReferencePlanner(end_ctx, resolution=2.0, safety_margin=1.0) if use_astar else None
         events = selector.events
         waypoints = np.asarray(end_ctx["waypoints"], dtype=np.float64).reshape(-1, 2)
         goal_pos = np.asarray(end_ctx["goal"], dtype=np.float64).reshape(2)
@@ -287,6 +290,7 @@ def _run_patrol_episode(
                 reached=reached,
                 valid_reach=valid_reach,
                 leg_steps=leg_steps,
+                use_astar=use_astar,
             )
             records.append(rec)
     finally:
@@ -302,6 +306,7 @@ def _run_single_leg_episode(
     max_leg_steps: int,
     hard_only: bool,
     heuristic_cfg: dict | None,
+    use_astar: bool = True,
 ) -> list[dict]:
     cfg = {"task": single_task["task"], "env": copy.deepcopy(single_task["env"])}
     cfg["env"]["max_steps"] = int(max_leg_steps)
@@ -319,6 +324,7 @@ def _run_single_leg_episode(
                 start_ctx["obstacles"],
                 start_ctx["map_size"],
                 float(start_ctx["boat_radius"]),
+                use_astar=use_astar,
             )
             # vec[12] = straight_min_clear/20, vec[1] = cos(dh), vec[16] = detour_ratio
             is_hard = (vec_probe[12] < 0.25) or (vec_probe[1] < -0.2) or (vec_probe[16] > 0.08)
@@ -348,7 +354,7 @@ def _run_single_leg_episode(
         if len(traj_all) <= 1:
             return []
 
-        planner = ReferencePlanner(start_ctx, resolution=2.0, safety_margin=1.0)
+        planner = ReferencePlanner(start_ctx, resolution=2.0, safety_margin=1.0) if use_astar else None
         reached = bool(end_ctx["success"])
         rec = _build_leg_record(
             start_ctx=start_ctx,
@@ -365,6 +371,7 @@ def _run_single_leg_episode(
             reached=reached,
             valid_reach=True,
             leg_steps=max(1, int(end_ctx["step_count"])),
+            use_astar=use_astar,
         )
         return [rec]
     finally:
@@ -375,7 +382,8 @@ _WORKER_STATE: dict = {}
 
 
 def _init_worker(pretrained_path: str, patrol_task: dict, single_task: dict,
-                 max_leg_steps: int, min_fail_steps: int, heuristic_cfg: dict | None):
+                 max_leg_steps: int, min_fail_steps: int, heuristic_cfg: dict | None,
+                 use_astar: bool = True):
     torch.set_num_threads(1)
     agent, encoder, _ = load_checkpoint(pretrained_path, device="cpu")
     _WORKER_STATE.clear()
@@ -387,6 +395,7 @@ def _init_worker(pretrained_path: str, patrol_task: dict, single_task: dict,
         max_leg_steps=max_leg_steps,
         min_fail_steps=min_fail_steps,
         heuristic_cfg=heuristic_cfg,
+        use_astar=bool(use_astar),
     )
 
 
@@ -403,6 +412,7 @@ def _worker_job(job: tuple) -> tuple[int, list[dict]]:
             st["max_leg_steps"],
             st["min_fail_steps"],
             st["heuristic_cfg"],
+            use_astar=st["use_astar"],
         )
     else:
         recs = _run_single_leg_episode(
@@ -413,6 +423,7 @@ def _worker_job(job: tuple) -> tuple[int, list[dict]]:
             st["max_leg_steps"],
             bool(extra),
             st["heuristic_cfg"],
+            use_astar=st["use_astar"],
         )
     return job_idx, recs
 
@@ -447,6 +458,7 @@ def collect_dataset(
     single_task_path: str | Path = DEFAULT_SINGLE_LEG_TASK,
     calibration_path: str | Path | None = None,
     workers: int = 8,
+    use_astar: bool = True,
 ) -> dict:
     """采集并保存阶段 A/B 共用的航段数据集。"""
     t0 = perf_counter()
@@ -485,6 +497,7 @@ def collect_dataset(
         _init_worker(
             str(pretrained_path), patrol_task, single_task,
             int(max_leg_steps), int(min_fail_steps), heuristic_cfg,
+            bool(use_astar),
         )
         for job in jobs:
             j_idx, recs = _worker_job(job)
@@ -500,6 +513,7 @@ def collect_dataset(
                 int(max_leg_steps),
                 int(min_fail_steps),
                 heuristic_cfg,
+                bool(use_astar),
             ),
         ) as pool:
             for j_idx, recs in pool.map(_worker_job, jobs, chunksize=8):
@@ -576,6 +590,7 @@ def collect_dataset(
             "term_dim": int(TERM_DIM),
             "traj_channels": int(TRAJ_CHANNELS),
             "cost_metrics": list(COST_METRICS),
+            "use_astar": bool(use_astar),
         },
         "summary": {
             "num_legs": int(len(all_records)),
@@ -621,6 +636,7 @@ def main(argv=None):
     parser.add_argument("--min-fail-steps", type=int, default=250, help="Patrol8 截断计为不可达的最小步数")
     parser.add_argument("--calibration", type=Path, default=None, help="可选启发式标定文件（用于同航段基线对比）")
     parser.add_argument("--workers", type=int, default=8, help="并行采样进程数")
+    parser.add_argument("--no-astar", action="store_true", help="彻底关闭 A*，采集纯神经无搜索特征")
     args = parser.parse_args(argv)
 
     manifest = collect_dataset(
@@ -635,6 +651,7 @@ def main(argv=None):
         min_fail_steps=args.min_fail_steps,
         calibration_path=args.calibration,
         workers=args.workers,
+        use_astar=not args.no_astar,
     )
     print(json.dumps(manifest["summary"], ensure_ascii=False, indent=2))
 

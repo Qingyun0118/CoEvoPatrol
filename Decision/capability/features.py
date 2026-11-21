@@ -196,6 +196,83 @@ def _polyline_summary(path: np.ndarray | None, straight_len: float, leg_angle: f
     )
 
 
+def _astar_free_corridor_summary(
+    start: np.ndarray,
+    goal: np.ndarray,
+    straight_len: float,
+    leg_angle: float,
+    init_heading: float,
+    ex: np.ndarray,
+    ey: np.ndarray,
+    obs: np.ndarray,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    """纯解析无 A* 的航段走廊几何摘要（微秒级 NumPy 计算，零图搜索）。"""
+    dh = wrap_angle(leg_angle - init_heading)
+    if straight_len < 1e-6 or len(obs) == 0:
+        return (1.0, straight_len, 0.0, math.cos(dh), math.sin(dh), 0.0, 40.0, 1.0, 0.0)
+
+    rel = obs[:, :2] - start[None, :]
+    u = rel @ ex
+    v = rel @ ey
+    r_eff = obs[:, 2]
+
+    # 筛选纵向投影落在航段范围 [-r_eff, straight_len + r_eff] 内的障碍物
+    in_span = (u >= -r_eff) & (u <= straight_len + r_eff)
+    straight_clears = _segment_point_distances(obs[:, :2], start, goal) - r_eff
+    direct_clear = float(np.min(straight_clears)) > 0.0
+
+    # 估计左右两侧绕行所需的最大横向偏置（仅针对阻挡直连弦的障碍物）
+    blocking = in_span & (np.abs(v) < r_eff + 1.5)
+    if np.any(blocking):
+        left_req = float(np.max(v[blocking] + r_eff[blocking] + 2.0))
+        right_req = float(np.max(-v[blocking] + r_eff[blocking] + 2.0))
+    else:
+        left_req = 0.0
+        right_req = 0.0
+
+    # 计算左右偏移走廊弦（偏移 ±12m）上的最小净空，辅助 CNN/MLP 判断哪侧通道更宽敞
+    left_offset = start + 12.0 * ey
+    left_goal = goal + 12.0 * ey
+    right_offset = start - 12.0 * ey
+    right_goal = goal - 12.0 * ey
+    left_clear = float(np.min(_segment_point_distances(obs[:, :2], left_offset, left_goal) - r_eff))
+    right_clear = float(np.min(_segment_point_distances(obs[:, :2], right_offset, right_goal) - r_eff))
+    best_side_clear = max(left_clear, right_clear)
+
+    if direct_clear:
+        lateral_shift = 0.0
+        signed_shift = 0.0
+    else:
+        # 选择所需偏移更小（同偏移选净空更大）的一侧作为解析绕行估计
+        if left_req < right_req - 1e-6 or (abs(left_req - right_req) <= 1e-6 and left_clear >= right_clear):
+            lateral_shift = max(0.0, left_req)
+            signed_shift = lateral_shift
+        else:
+            lateral_shift = max(0.0, right_req)
+            signed_shift = -lateral_shift
+
+    half_l = max(0.5 * straight_len, 1.0)
+    est_len = 2.0 * math.hypot(half_l, lateral_shift)
+    est_detour = float(np.clip(est_len / max(straight_len, 1.0) - 1.0, 0.0, 3.0))
+    bypass_angle = math.atan2(signed_shift, half_l)
+    entry_ang = leg_angle + bypass_angle
+    exit_rel = -bypass_angle
+    entry_turn = wrap_angle(entry_ang - init_heading)
+    est_total_turn = 2.0 * abs(bypass_angle)
+
+    return (
+        1.0 if direct_clear else 0.0,
+        est_len,
+        est_detour,
+        math.cos(entry_turn),
+        math.sin(entry_turn),
+        est_total_turn,
+        best_side_clear,
+        math.cos(exit_rel),
+        math.sin(exit_rel),
+    )
+
+
 def build_corridor_grid(
     start,
     target,
@@ -203,6 +280,8 @@ def build_corridor_grid(
     map_size,
     boat_radius: float,
     ref_path: np.ndarray | None,
+    *,
+    use_astar: bool = True,
 ) -> np.ndarray:
     """构建仅依赖几何端点的 3 通道航段走廊栅格 (3, 32, 16)，可在同回合缓存复用。"""
     start_arr = np.asarray(start, dtype=np.float64).reshape(2)
@@ -214,7 +293,7 @@ def build_corridor_grid(
 
     l_eff = max(length, 20.0)
     u_coords = np.linspace(-0.15 * l_eff, 1.15 * l_eff, GRID_X, dtype=np.float64)
-    v_coords = np.linspace(-35.0, 35.0, GRID_Y, dtype=np.float64)
+    v_coords = np.linspace(-40.0 if not use_astar else -35.0, 40.0 if not use_astar else 35.0, GRID_Y, dtype=np.float64)
     world_pts = (
         start_arr[None, None, :]
         + u_coords[:, None, None] * ex[None, None, :]
@@ -238,13 +317,19 @@ def build_corridor_grid(
     )
     grid[1] = np.clip(1.0 - wall_clear / 10.0, 0.0, 1.0).astype(np.float32)
 
-    # 通道 2：A* 参考路径走廊接近度 [0, 1]
-    if ref_path is not None and len(ref_path) >= 2:
+    # 通道 2：有 A* 时为 A* 参考路径接近度；去 A* 纯神经模式为直连中轴线脊背接近度（零搜索）
+    if use_astar and ref_path is not None and len(ref_path) >= 2:
         min_ref_dist = np.full((GRID_X, GRID_Y), np.inf, dtype=np.float64)
         for idx in range(len(ref_path) - 1):
             d = _segment_point_distances(world_pts, ref_path[idx], ref_path[idx + 1])
             np.minimum(min_ref_dist, d, out=min_ref_dist)
         grid[2] = np.clip(1.0 - min_ref_dist / 8.0, 0.0, 1.0).astype(np.float32)
+    elif not use_astar:
+        # 轴向在 [0, length] 内的直连中轴距离场，纯向量化常数时间
+        u_excess = np.maximum(0.0, np.maximum(-u_coords, u_coords - length))[:, None]
+        v_abs = np.abs(v_coords)[None, :]
+        chord_dist = np.hypot(u_excess, v_abs)
+        grid[2] = np.clip(1.0 - chord_dist / 8.0, 0.0, 1.0).astype(np.float32)
 
     return grid
 
@@ -256,8 +341,10 @@ def extract_leg_vector(
     map_size,
     boat_radius: float,
     ref_path: np.ndarray | None,
+    *,
+    use_astar: bool = True,
 ) -> np.ndarray:
-    """提取航段对齐坐标系下的 23 维向量特征（复用已知 A* 参考路径）。"""
+    """提取航段对齐坐标系下的 23 维向量特征（支持 A* 拓扑模式与纯解析无 A* 模式）。"""
     start = np.asarray(state["position"], dtype=np.float64).reshape(2)
     goal = np.asarray(target, dtype=np.float64).reshape(2)
     map_wh = np.asarray(map_size, dtype=np.float64).reshape(2)
@@ -291,6 +378,11 @@ def extract_leg_vector(
         straight_min_clear = 40.0
         num_blocking = 0.0
 
+    if use_astar:
+        summary9 = _polyline_summary(ref_path, length, leg_angle, heading, obs)
+    else:
+        summary9 = _astar_free_corridor_summary(start, goal, length, leg_angle, heading, ex, ey, obs)
+
     (
         ref_feas,
         ref_len,
@@ -301,7 +393,7 @@ def extract_leg_vector(
         ref_min_c,
         exit_cos,
         exit_sin,
-    ) = _polyline_summary(ref_path, length, leg_angle, heading, obs)
+    ) = summary9
 
     vec = np.array(
         [
@@ -345,23 +437,18 @@ def extract_leg_features(
     ref_path: np.ndarray | None = None,
     grid_resolution: float = 2.0,
     safety_margin: float = 1.0,
+    use_astar: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """提取航段对齐坐标系下的向量特征与 3 通道走廊栅格特征。
 
     仅使用起点状态、目标位置、已知障碍和起点当地海流，不读取涡旋或远处流场。
-
-    Returns:
-        (vec, grid, ref_path)
-        - vec: float32, shape (VEC_DIM,)
-        - grid: float32, shape (3, 32, 16)
-        - ref_path: A* 参考折线数组或 None
     """
     start = np.asarray(state["position"], dtype=np.float64).reshape(2)
     goal = np.asarray(target, dtype=np.float64).reshape(2)
     map_wh = np.asarray(map_size, dtype=np.float64).reshape(2)
     boat_r = float(boat_radius)
 
-    if ref_path is None:
+    if use_astar and ref_path is None:
         if planner is None:
             planner = ReferencePlanner(
                 {"map_size": map_wh, "boat_radius": boat_r, "obstacles": obstacles},
@@ -369,9 +456,11 @@ def extract_leg_features(
                 safety_margin=safety_margin,
             )
         ref_path = planner.path(start, goal)
+    elif not use_astar:
+        ref_path = None
 
-    vec = extract_leg_vector(state, goal, obstacles, map_wh, boat_r, ref_path)
-    grid = build_corridor_grid(start, goal, obstacles, map_wh, boat_r, ref_path)
+    vec = extract_leg_vector(state, goal, obstacles, map_wh, boat_r, ref_path, use_astar=use_astar)
+    grid = build_corridor_grid(start, goal, obstacles, map_wh, boat_r, ref_path, use_astar=use_astar)
     return vec, grid, ref_path
 
 

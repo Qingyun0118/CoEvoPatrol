@@ -425,6 +425,7 @@ def train_capability_ensemble(
         },
         "member_val_losses": member_val_losses,
         "cost_means": [float(x) for x in cost_means],
+        "use_astar": bool(manifest.get("config", {}).get("use_astar", True)),
     }
     ensemble = CapabilityEnsemble(
         members,

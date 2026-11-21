@@ -261,6 +261,7 @@ class CapabilityTourSelector:
             self.score_scales = np.asarray(self.ensemble.cost_scales, dtype=np.float64)
         raw_mw = self.config.get("metric_weights")
         self.metric_weights = None if raw_mw is None else np.asarray(raw_mw, dtype=np.float64)
+        self.use_astar = bool(self.ensemble.metadata.get("use_astar", True))
         self.reset()
 
     def reset(self):
@@ -311,6 +312,10 @@ class CapabilityTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if not self.use_astar:
+            grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
+            self._geom_cache[key] = (None, grid)
+            return None, grid
         # 静态障碍图无向对称：若已算过 b->a 参考路径则直接反转复用，A* 搜索量减半
         rev = self._geom_cache.get((kb, ka))
         if rev is not None:
@@ -318,7 +323,7 @@ class CapabilityTourSelector:
             ref_path = None if rev_rp is None else rev_rp[::-1].copy()
         else:
             ref_path = self._planner.path(a, b)
-        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path)
+        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path, use_astar=True)
         self._geom_cache[key] = (ref_path, grid)
         return ref_path, grid
 
@@ -359,7 +364,7 @@ class CapabilityTourSelector:
             raise ValueError("能力模型精确巡回的剩余途径点超过上限")
         self._close_previous(context)
 
-        if self._planner is None:
+        if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
@@ -375,9 +380,9 @@ class CapabilityTourSelector:
         m = len(remaining)
         if m == 0:
             ref_path, grid = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path)
+            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path, use_astar=self.use_astar)
             pred = self.ensemble.predict(vec[None, :], grid[None, :], kappa=self.kappa)
-            viol, score = self._score_predictions(pred, np.array([1.0 if ref_path is not None else 0.0]))
+            viol, score = self._score_predictions(pred, np.array([1.0 if (not self.use_astar or ref_path is not None) else 0.0]))
             elapsed = perf_counter() - started
             event = {
                 "chosen_index": -1,
@@ -420,9 +425,9 @@ class CapabilityTourSelector:
         # 索引 0..m-1 为首段 (START -> j)
         for j in range(m):
             rp, gr = self._pair_geom(pos0, rem_pts[j], obstacles, map_size, boat_r)
-            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp))
+            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
             p1_grids.append(gr)
-            p1_feas.append(1.0 if rp is not None else 0.0)
+            p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
 
         pair_indices: list[tuple[int, int]] = []
         if self.strategy == "capability_tour" and m >= 2:
@@ -432,9 +437,9 @@ class CapabilityTourSelector:
                         continue
                     rp, gr = self._pair_geom(rem_pts[i], rem_pts[j], obstacles, map_size, boat_r)
                     st_i = _canonical_state(rem_pts[i], rp, rem_pts[j], current)
-                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp))
+                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                     p1_grids.append(gr)
-                    p1_feas.append(1.0 if rp is not None else 0.0)
+                    p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     pair_indices.append((i, j))
 
         p1_pred = self.ensemble.predict(
@@ -493,15 +498,15 @@ class CapabilityTourSelector:
                     if nxt == curr or nxt == prev:
                         continue
                     rp, gr = self._pair_geom(pos_c, rem_pts[nxt], obstacles, map_size, boat_r)
-                    p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp))
+                    p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                     p2_grids.append(gr)
-                    p2_feas.append(1.0 if rp is not None else 0.0)
+                    p2_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     p2_keys.append((prev, curr, nxt))
                 # 转移到最终终点 GOAL (sentinel)
                 rp_g, gr_g = self._pair_geom(pos_c, goal_pos, obstacles, map_size, boat_r)
-                p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g))
+                p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=self.use_astar))
                 p2_grids.append(gr_g)
-                p2_feas.append(1.0 if rp_g is not None else 0.0)
+                p2_feas.append(1.0 if (not self.use_astar or rp_g is not None) else 0.0)
                 p2_keys.append((prev, curr, sentinel))
 
             p2_pred = self.ensemble.predict(
