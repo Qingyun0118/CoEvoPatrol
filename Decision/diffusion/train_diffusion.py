@@ -17,8 +17,14 @@ from Decision.capability.features import COST_METRICS, GRID_CHANNELS, VEC_DIM
 from Decision.capability.train import _roc_auc, _spearman_corr
 from runtime import json_value, project_path, resolve_device, write_json
 
-from .autoencoder import TrajectoryAutoencoder, evaluate_decoded_from_grid, pack_traj_scalars
+from .autoencoder import (
+    TrajectoryAutoencoder,
+    evaluate_decoded_from_grid,
+    evaluate_decoded_trajectories,
+    pack_traj_scalars,
+)
 from .diffusion_model import CondEncoder, LatentDenoiser, LatentTrajectoryModel, cosine_beta_schedule
+from .schema import training_trajectory_schema
 
 
 def _ema_update(target_mod: torch.nn.Module, source_mod: torch.nn.Module, decay: float = 0.995):
@@ -68,7 +74,40 @@ def _evaluate_calibration_split(
     tr_rec, sc_rec, _ = model.sample_trajectories(
         vec_ca, grid_ca, num_samples=num_samples, ddim_steps=ddim_steps, seed=12345
     )
-    ev = evaluate_decoded_from_grid(tr_rec, sc_rec, vec_ca[:, 0] * 200.0, grid_ca[:, 0])
+    has_exact_geom = (
+        "leg_start" in data
+        and "leg_target" in data
+        and "obstacles_padded" in data
+        and "num_obstacles" in data
+    )
+    if has_exact_geom:
+        starts_ca = data["leg_start"][cal_idx]
+        targets_ca = data["leg_target"][cal_idx]
+        obs_pad = data["obstacles_padded"][cal_idx]
+        obs_cnt = data["num_obstacles"][cal_idx]
+        obstacles_list = [
+            [
+                {"x": float(row[0]), "y": float(row[1]), "radius": float(row[2])}
+                for row in obs_pad[i, : int(obs_cnt[i])]
+            ]
+            for i in range(len(cal_idx))
+        ]
+        boat_r = float(data["boat_radius"][cal_idx[0]]) if "boat_radius" in data else float(np.hypot(5.0, 2.5) / 2.0)
+        ev = evaluate_decoded_trajectories(
+            tr_rec, sc_rec, starts_ca, targets_ca, obstacles_list, boat_r,
+            traj_resampling=model.metadata["traj_resampling"],
+        )
+        calibration_geometry = "exact_circle_segment"
+    else:
+        ev = evaluate_decoded_from_grid(
+            tr_rec,
+            sc_rec,
+            vec_ca[:, 0] * 200.0,
+            grid_ca[:, 0],
+            use_astar=bool(model.metadata.get("use_astar", True)),
+            traj_resampling=model.metadata["traj_resampling"],
+        )
+        calibration_geometry = "legacy_grid_fallback"
 
     costs_k = ev["costs_samples"]  # (N, K, 5)
     mc_k = ev["min_clear_samples"]  # (N, K)
@@ -99,8 +138,8 @@ def _evaluate_calibration_split(
         if len(pos_scores) > 0:
             q_i = max(0, min(len(pos_scores) - 1, int(np.floor(alpha * (len(pos_scores) + 1))) - 1))
             thresh = float(pos_scores[q_i])
-            fnr = float(np.mean(pos_scores < thresh))
-            fpr = float(np.mean(neg_scores >= thresh)) if len(neg_scores) > 0 else 0.0
+            fnr = float(np.mean(pos_scores <= thresh))
+            fpr = float(np.mean(neg_scores > thresh)) if len(neg_scores) > 0 else 0.0
         else:
             thresh, fnr, fpr = 0.20, 0.0, 0.0
         operating_points[f"alpha_{int(alpha * 100):02d}"] = {
@@ -166,13 +205,27 @@ def _evaluate_calibration_split(
     hard_gen_coll = float(np.mean(coll_k[hard_mask])) if np.any(hard_mask) else 0.0
     hard_true_coll = float(np.mean(true_coll[hard_mask])) if np.any(hard_mask) else 0.0
 
+    raw_alpha20 = float(operating_points["alpha_20"]["threshold"])
+    deployed_coll_thresh = float(np.clip(raw_alpha20, 0.08, 0.40))
+    deployed_fnr = float(np.mean(pos_scores <= deployed_coll_thresh)) if len(pos_scores) > 0 else 0.0
+    deployed_fpr = float(np.mean(neg_scores > deployed_coll_thresh)) if len(neg_scores) > 0 else 0.0
+    deployed_operating_point = {
+        "threshold": deployed_coll_thresh,
+        "raw_alpha20_threshold": raw_alpha20,
+        "clipped": bool(abs(deployed_coll_thresh - raw_alpha20) > 1e-12),
+        "empirical_fnr": deployed_fnr,
+        "empirical_fpr": deployed_fpr,
+    }
+
     safety_cal = {
         "clear_quantile": 0.15,
         "min_clear_threshold": 0.0,
-        "collision_threshold": float(np.clip(operating_points["alpha_20"]["threshold"], 0.08, 0.40)),
+        "collision_threshold": deployed_coll_thresh,
         "reach_threshold": 0.45,
         "smooth_risk_temp": 1.0,
+        "calibration_geometry": calibration_geometry,
         "operating_points": operating_points,
+        "deployed_operating_point": deployed_operating_point,
         "cal_num_legs": int(len(cal_idx)),
         "cal_collision_auc_score": coll_auc_score,
         "cal_collision_auc_q15": coll_auc_q15,
@@ -245,6 +298,13 @@ def train_latent_diffusion(
         p.requires_grad_(False)
 
     manifest = json.loads((ds_dir / "manifest.json").read_text(encoding="utf-8"))
+    schema = training_trajectory_schema(manifest.get("config", {}))
+    for sem_key, value in schema.items():
+        if ae_meta[sem_key] != value:
+            raise ValueError(
+                f"自编码器 {sem_key}={ae_meta[sem_key]!r} 与数据集 {sem_key}={value!r} 不一致，拒绝混用"
+            )
+
     raw = np.load(ds_dir / manifest["dataset_file"])
     data = {k: raw[k] for k in raw.files}
 
@@ -253,7 +313,9 @@ def train_latent_diffusion(
     va_idx = np.flatnonzero(splits == 1)
     ca_idx = np.flatnonzero(splits == 2)
 
-    scalars_all = pack_traj_scalars(data["traj_scalars"], data["costs"], data["reached"])
+    scalars_all = pack_traj_scalars(
+        data["traj_scalars"], data["costs"], data["reached"], include_ec=(ae.scalar_dim >= 5)
+    )
     z_all = _encode_all_latents(ae, data["traj"].astype(np.float32), scalars_all, dev)
 
     # 严格只在训练集上计算标准化统计量与冻结线性均值尺度
@@ -374,6 +436,7 @@ def train_latent_diffusion(
         "source_checkpoint": manifest["source_checkpoint"],
         "dataset_dir": str(ds_dir),
         "autoencoder_meta": ae_meta,
+        **schema,
         "cost_means": [float(x) for x in cost_means],
         "best_val_denoise_mse": float(best_val),
         "train_config": {

@@ -59,8 +59,20 @@ def main(argv=None):
 
     ens = CapabilityEnsemble.load(cap_path, device="cpu")
     assert ens.metadata.get("use_astar") is False, "期望加载 use_astar=False 的纯神经能力模型"
-    cost_means = list(ens.metadata.get("cost_means", [104.0, 35.0, 61000.0, 1.1, 225.0]))
+    cost_means = list(
+        ens.metadata.get(
+            "planning_score_scales",
+            ens.metadata.get("cost_means", [104.0, 35.0, 61000.0, 1.1, 225.0]),
+        )
+    )
     j_scales = list(cost_ref["scales"]) + [float(cost_means[4])]
+
+    # 若控制器检查点内嵌显式碰撞阈值则自动对齐，否则沿用 0.15
+    ctrl_meta = torch.load(ctrl_path, map_location="cpu", weights_only=True).get("metadata", {})
+    ctrl_dec = ctrl_meta.get("decision") or {}
+    coll_th = ctrl_dec.get("collision_threshold", 0.15)
+    reach_th = ctrl_dec.get("reach_threshold", 0.45)
+    mc_th = ctrl_dec.get("min_clear_threshold", -0.5)
 
     ptr_base = {
         "strategy": "pointer_tour",
@@ -79,9 +91,9 @@ def main(argv=None):
         "suffix_dp_threshold": 5,
         "kappa": 1.0,
         "cost_kappa": 0.25,
-        "collision_threshold": 0.15,
-        "reach_threshold": 0.45,
-        "min_clear_threshold": -0.5,
+        "collision_threshold": coll_th,
+        "reach_threshold": reach_th,
+        "min_clear_threshold": mc_th,
         "reach_penalty_weight": 2.0,
         "collision_penalty_weight": 1.0,
         "score_scales": cost_means,
@@ -98,9 +110,9 @@ def main(argv=None):
         "max_exact_waypoints": 8,
         "kappa": 1.0,
         "cost_kappa": 0.25,
-        "collision_threshold": 0.15,
-        "reach_threshold": 0.45,
-        "min_clear_threshold": -0.5,
+        "collision_threshold": coll_th,
+        "reach_threshold": reach_th,
+        "min_clear_threshold": mc_th,
         "reach_penalty_weight": 2.0,
         "collision_penalty_weight": 1.0,
         "score_scales": cost_means,

@@ -17,6 +17,7 @@ from Decision.capability.train import _batch_loss, _compute_train_stats, _roc_au
 from runtime import json_value, project_path, resolve_device, write_json
 
 from .diffusion_model import LatentTrajectoryModel
+from .schema import training_trajectory_schema
 from .hybrid import HYBRID_VEC_DIM, HybridCapabilityEnsemble, extract_diffusion_dist_features
 
 
@@ -78,11 +79,15 @@ def train_hybrid_ensemble(
     dev = resolve_device(device)
 
     manifest = json.loads((ds_dir / "manifest.json").read_text(encoding="utf-8"))
+    schema = training_trajectory_schema(manifest.get("config", {}))
     raw = np.load(ds_dir / manifest["dataset_file"])
     data = {k: raw[k] for k in raw.files}
 
     # 1. 用冻结 D_θ 一次性提取全部航段的 18 维分布摘要特征（与在线部署 100% 同口径）
     diff_model = LatentTrajectoryModel.load(diff_path, device=dev)
+    for key, value in schema.items():
+        if diff_model.metadata[key] != value:
+            raise ValueError(f"扩散模型与混合模型数据集的 {key} 不一致，拒绝混用")
     dist_out = extract_diffusion_dist_features(
         diff_model,
         data["vec"],
@@ -172,6 +177,7 @@ def train_hybrid_ensemble(
         vec_std=vec_std,
         cost_scales=cost_scales,
         metadata={
+            **schema,
             "source_checkpoint": manifest["source_checkpoint"],
             "diffusion_model_path": str(diff_path),
             "cost_means": [float(x) for x in cost_means],

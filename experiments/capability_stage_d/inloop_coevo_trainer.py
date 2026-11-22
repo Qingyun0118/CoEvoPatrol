@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import multiprocessing
 from multiprocessing.connection import wait as wait_conns
@@ -202,8 +203,18 @@ class _RemotePointerProxy:
         return self._conn.recv()
 
 
+def _assign_episode_split(episode_id: int) -> int:
+    """按回合唯一标识永久确定性分配 0=train (73%) / 1=val (12%) / 2=cal (15%)，杜绝跨代重划分与同回合拆分。"""
+    bucket = int(((int(episode_id) * 2654435761) >> 16) % 100)
+    if bucket < 12:
+        return 1
+    if bucket < 27:
+        return 2
+    return 0
+
+
 class OnlineLegBuffer:
-    """混合管理锚定离线航段（含困难单航段负样本）与在线滑动窗口航段。"""
+    """混合管理锚定离线航段（含困难单航段负样本）与在线滑动窗口航段，永久保持回合级 train/val/cal 划分。"""
 
     FIELDS = ("vec", "grid", "costs", "min_clear", "collision", "reached", "valid_reach", "term")
 
@@ -211,6 +222,7 @@ class OnlineLegBuffer:
         self.max_online = int(max_online)
         self.online_records: list[dict[str, np.ndarray]] = []
         self.recent_window_records: list[dict[str, np.ndarray]] = []
+        self.episode_splits: dict[int, int] = {}
         self.total_pushed = 0
 
         self.anchor_data: dict[str, np.ndarray] | None = None
@@ -228,6 +240,10 @@ class OnlineLegBuffer:
 
     def push_many(self, legs: list[dict]):
         for rec in legs:
+            ep_id = int(rec.get("episode_id", self.total_pushed))
+            if ep_id not in self.episode_splits:
+                self.episode_splits[ep_id] = _assign_episode_split(ep_id)
+            split_id = self.episode_splits[ep_id]
             cleaned = {
                 "vec": np.asarray(rec["vec"], dtype=np.float32),
                 "grid": np.asarray(rec["grid"], dtype=np.float32),
@@ -237,6 +253,9 @@ class OnlineLegBuffer:
                 "reached": np.uint8(rec["reached"]),
                 "valid_reach": np.uint8(rec["valid_reach"]),
                 "term": np.asarray(rec["term"], dtype=np.float32),
+                "episode_id": np.int64(ep_id),
+                "controller_gen": np.int32(rec.get("controller_gen", 0)),
+                "split": np.uint8(split_id),
             }
             self.online_records.append(cleaned)
             self.recent_window_records.append(cleaned)
@@ -256,6 +275,9 @@ class OnlineLegBuffer:
             "reached": np.asarray([r["reached"] for r in records], dtype=np.uint8),
             "valid_reach": np.asarray([r["valid_reach"] for r in records], dtype=np.uint8),
             "term": np.stack([r["term"] for r in records], axis=0).astype(np.float32),
+            "episode_id": np.asarray([r.get("episode_id", i) for i, r in enumerate(records)], dtype=np.int64),
+            "controller_gen": np.asarray([r.get("controller_gen", 0) for r in records], dtype=np.int32),
+            "split": np.asarray([r.get("split", 0) for r in records], dtype=np.uint8),
         }
 
     def clear_recent_window(self):
@@ -263,11 +285,12 @@ class OnlineLegBuffer:
 
 
 class CachedSceneGeometry:
-    """缓存单个场景的上下文及预计算 A* 走廊，支持新能力模型零 A* 开销重构二阶超图。"""
+    """缓存单个场景的上下文及预计算走廊栅格（支持 use_astar=True/False），支持新能力模型零重复搜索重构超图。"""
 
-    def __init__(self, base_ctx: dict):
+    def __init__(self, base_ctx: dict, *, use_astar: bool = True):
         self.base_ctx = copy.deepcopy(base_ctx)
-        self.planner = ReferencePlanner(self.base_ctx, 2.0, 1.0)
+        self.use_astar = bool(use_astar)
+        self.planner = ReferencePlanner(self.base_ctx, 2.0, 1.0) if self.use_astar else None
         self.obstacles = self.base_ctx["obstacles"]
         self.map_size = np.asarray(self.base_ctx["map_size"], dtype=np.float64)
         self.boat_r = float(self.base_ctx["boat_radius"])
@@ -280,19 +303,23 @@ class CachedSceneGeometry:
         cached = self.geom_cache.get(key)
         if cached is not None:
             return cached
+        if not self.use_astar:
+            gr = build_corridor_grid(a, b, self.obstacles, self.map_size, self.boat_r, None, use_astar=False)
+            self.geom_cache[key] = (None, gr)
+            return None, gr
         rev = self.geom_cache.get((kb, ka))
         if rev is not None:
             rev_rp = rev[0]
             rp = None if rev_rp is None else rev_rp[::-1].copy()
         else:
             rp = self.planner.path(a, b)
-        gr = build_corridor_grid(a, b, self.obstacles, self.map_size, self.boat_r, rp)
+        gr = build_corridor_grid(a, b, self.obstacles, self.map_size, self.boat_r, rp, use_astar=True)
         self.geom_cache[key] = (rp, gr)
         return rp, gr
 
 
 class OnlineHypergraphMentor:
-    """管理多尺度锚定场景与在线真实巡航状态，随 C_ψ^(g) 演化免 A* 刷新二阶专家图数据并增量更新 π_H^(g)。"""
+    """管理多尺度锚定场景与在线真实巡航状态，随 C_ψ^(g) 演化刷新二阶专家图数据并增量更新 π_H^(g)。"""
 
     def __init__(
         self,
@@ -301,6 +328,9 @@ class OnlineHypergraphMentor:
         start_seed: int,
         max_online_contexts: int,
         j_base_scales: list[float],
+        *,
+        use_astar: bool = True,
+        planning_score_scales: list[float] | None = None,
     ):
         self.scales_n = [int(n) for n in scales_n]
         self.max_m = max(max(self.scales_n), 8)
@@ -308,9 +338,14 @@ class OnlineHypergraphMentor:
         self.start_seed = int(start_seed)
         self.max_online_contexts = int(max_online_contexts)
         self.j_base_scales = [float(x) for x in j_base_scales]
+        self.use_astar = bool(use_astar)
+        self.planning_score_scales = (
+            [float(x) for x in planning_score_scales] if planning_score_scales is not None else None
+        )
 
         self.anchor_scenes: list[tuple[CachedSceneGeometry, int]] = []
-        self.online_contexts: list[dict] = []
+        self.online_contexts: list[tuple[dict, int]] = []
+        self._online_ctx_counter = 0
         self._init_anchor_scenes()
 
     def _init_anchor_scenes(self):
@@ -327,7 +362,7 @@ class OnlineHypergraphMentor:
                     scene_seed = int(self.start_seed + s_idx * 2000 + ep)
                     env.reset(seed=scene_seed)
                     split = 1 if (ep % 10 >= 8) else 0
-                    cached_scene = CachedSceneGeometry(env.decision_context())
+                    cached_scene = CachedSceneGeometry(env.decision_context(), use_astar=self.use_astar)
                     self.anchor_scenes.append((cached_scene, split))
             finally:
                 env.close()
@@ -336,7 +371,11 @@ class OnlineHypergraphMentor:
         for ctx in ctx_list:
             rem = np.flatnonzero(np.asarray(ctx["visited"]) == 0)
             if 2 <= len(rem) <= self.max_m:
-                self.online_contexts.append(copy.deepcopy(ctx))
+                ep_id = int(ctx.get("_episode_id", self._online_ctx_counter))
+                self._online_ctx_counter += 1
+                # 按回合 ID 永久确定性分配在线图上下文的 train/val（~15% val），跨代不重划分
+                split_flag = 1 if _assign_episode_split(ep_id) == 1 else 0
+                self.online_contexts.append((copy.deepcopy(ctx), split_flag))
         if len(self.online_contexts) > self.max_online_contexts:
             self.online_contexts = self.online_contexts[-self.max_online_contexts :]
 
@@ -345,10 +384,20 @@ class OnlineHypergraphMentor:
         ensemble: CapabilityEnsemble,
         seed: int,
     ) -> dict[str, np.ndarray]:
-        """用当前代 C_ψ^(g) 刷新全部多尺度锚定场景与在线真实状态的二阶专家图标签。"""
+        """用当前代 C_ψ^(g) 刷新全部多尺度锚定场景与在线真实状态的二阶专家图标签（固定规划评分尺度）。"""
         rng = np.random.default_rng(seed)
-        cost_means = list(ensemble.metadata.get("cost_means", [105.0, 36.0, 62000.0, 1.1, 220.0]))
-        j_scales = list(self.j_base_scales) + [float(cost_means[4])]
+        fixed_scales = (
+            self.planning_score_scales
+            if self.planning_score_scales is not None
+            else list(
+                ensemble.metadata.get(
+                    "planning_score_scales",
+                    ensemble.metadata.get("cost_means", [105.0, 36.0, 62000.0, 1.1, 220.0]),
+                )
+            )
+        )
+        j_scales = list(self.j_base_scales) + [float(fixed_scales[4])]
+        use_astar = bool(ensemble.metadata.get("use_astar", self.use_astar))
         max_m = self.max_m
 
         node_list, edge_list, glob_list, mask_list = [], [], [], []
@@ -372,10 +421,11 @@ class OnlineHypergraphMentor:
             fv_pad[:m] = g.first_viol
             fs_pad[:m] = g.first_score.astype(np.float32)
 
-            q_raw = np.array(
-                [float(b_by_f[j][1]) + 25.0 * float(b_by_f[j][0]) for j in range(m)],
-                dtype=np.float64,
-            )
+            viols_arr = np.array([float(b_by_f[j][0]) for j in range(m)], dtype=np.float64)
+            scores_arr = np.array([float(b_by_f[j][1]) for j in range(m)], dtype=np.float64)
+            score_span = float(np.max(scores_arr) - np.min(scores_arr)) if m > 1 else 0.0
+            viol_penalty = max(25.0, score_span + 5.0)
+            q_raw = scores_arr + viol_penalty * viols_arr
             q_min = float(np.min(q_raw))
             qd_pad[:m] = (q_raw - q_min).astype(np.float32)
 
@@ -395,10 +445,10 @@ class OnlineHypergraphMentor:
             nn_idx_list.append(nn_local)
             split_list.append(int(split_flag))
 
-        # 1. 多尺度锚定场景（复用已缓存的 A* 几何走廊，无重复 A* 搜索）
+        # 1. 多尺度锚定场景（复用已缓存走廊，无重复搜索）
         for cached_scene, split in self.anchor_scenes:
             base_ctx = cached_scene.base_ctx
-            omega, mw, sc = _sample_preference(rng, cost_means, j_scales)
+            omega, mw, sc = _sample_preference(rng, fixed_scales, j_scales)
             g0 = build_capability_graph(
                 base_ctx,
                 ensemble,
@@ -413,36 +463,40 @@ class OnlineHypergraphMentor:
             )
             pack_sample(g0, base_ctx, bf0, bbf0, split)
 
-            # 抽取 1 个中途跨航段状态
+            # 沿专家轨迹逐步推演到 1 个中途跨航段状态（保证每步前驱状态与几何走廊起点严格一致）
             seq_wp = [g0.remaining[idx] for idx in planned0[:-1]]
             if len(seq_wp) >= 4:
-                k_step = int(rng.integers(1, len(seq_wp) - 1))
+                k_target = int(rng.integers(1, len(seq_wp) - 1))
                 points_all = np.asarray(base_ctx["waypoints"], dtype=np.float64)
-                prev_pos = (
-                    np.asarray(base_ctx["position"], dtype=np.float64)
-                    if k_step == 1
-                    else points_all[seq_wp[k_step - 2]]
-                )
-                curr_wp = seq_wp[k_step - 1]
-                curr_pos = points_all[curr_wp]
-                rp_prev, gr_prev = cached_scene.pair_geom(prev_pos, curr_pos)
-                vec_prev = extract_leg_vector(
-                    base_ctx, curr_pos, cached_scene.obstacles, cached_scene.map_size, cached_scene.boat_r, rp_prev
-                )
-                pred_prev = ensemble.predict(vec_prev[None, :], gr_prev[None, :], kappa=1.0)
                 current_loc = np.asarray(base_ctx["current"], dtype=np.float64)
-                st_mid = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)
+                st_roll = copy.deepcopy(base_ctx)
+                for k_step in range(1, k_target + 1):
+                    prev_pos = np.asarray(st_roll["position"], dtype=np.float64)
+                    curr_wp = seq_wp[k_step - 1]
+                    curr_pos = points_all[curr_wp]
+                    rp_prev, gr_prev = cached_scene.pair_geom(prev_pos, curr_pos)
+                    vec_prev = extract_leg_vector(
+                        st_roll,
+                        curr_pos,
+                        cached_scene.obstacles,
+                        cached_scene.map_size,
+                        cached_scene.boat_r,
+                        rp_prev,
+                        use_astar=use_astar,
+                    )
+                    pred_prev = ensemble.predict(vec_prev[None, :], gr_prev[None, :], kappa=1.0)
+                    st_roll = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)
 
                 visited_mid = np.zeros(len(points_all), dtype=np.int8)
-                for v_wp in seq_wp[:k_step]:
+                for v_wp in seq_wp[:k_target]:
                     visited_mid[v_wp] = 1
                 ctx_mid = {
                     **base_ctx,
-                    **st_mid,
+                    **st_roll,
                     "visited": visited_mid,
-                    "step_count": int(k_step * 70),
+                    "step_count": int(k_target * 70),
                 }
-                omega_m, mw_m, sc_m = _sample_preference(rng, cost_means, j_scales)
+                omega_m, mw_m, sc_m = _sample_preference(rng, fixed_scales, j_scales)
                 g_mid = build_capability_graph(
                     ctx_mid,
                     ensemble,
@@ -458,10 +512,10 @@ class OnlineHypergraphMentor:
                     )
                     pack_sample(g_mid, ctx_mid, bf_m, bbf_m, split)
 
-        # 2. 在线真实巡航决策上下文（来自当前代控制器真实到达状态）
-        for idx, o_ctx in enumerate(self.online_contexts):
-            temp_geom = CachedSceneGeometry(o_ctx)
-            omega_o, mw_o, sc_o = _sample_preference(rng, cost_means, j_scales)
+        # 2. 在线真实巡航决策上下文（永久固定 train/val 划分）
+        for o_ctx, split_o in self.online_contexts:
+            temp_geom = CachedSceneGeometry(o_ctx, use_astar=use_astar)
+            omega_o, mw_o, sc_o = _sample_preference(rng, fixed_scales, j_scales)
             g_o = build_capability_graph(
                 o_ctx,
                 ensemble,
@@ -475,7 +529,6 @@ class OnlineHypergraphMentor:
                 bf_o, _, _, bbf_o = solve_expert_on_graph(
                     g_o, exact_limit=7, beam_width=8, suffix_dp_threshold=5
                 )
-                split_o = 1 if (idx % 10 == 9) else 0
                 pack_sample(g_o, o_ctx, bf_o, bbf_o, split_o)
 
         return {
@@ -499,76 +552,111 @@ def _incremental_update_capability(
     coevo_cfg: dict,
     generation: int,
     device: torch.device,
+    *,
+    is_smoke: bool = False,
 ) -> dict:
-    """基于在线真实航段窗口与锚定边界样本增量演化 5 成员能力集成 C_ψ^(g) 并重标定安全阈值。"""
+    """基于在线真实航段窗口与锚定边界样本增量演化 5 成员能力集成 C_ψ^(g) 并重标定安全阈值。
+
+    严格遵守实验隔离与增量稳定性原则：
+    1. 在线航段按回合 ID 永久固定 train/val/cal，非 smoke 运行绝不把 val/cal 回退进训练或把训练集拿来审计；
+    2. pre_sync / post_sync 审计严格在独立保留的在线 val+cal 子集上计算，绝不含训练拟合样本；
+    3. 冻结内部归一化统计量 (vec_mean/vec_std/cost_scales) 与规划评分尺度 (planning_score_scales)，
+       保证增量更新起点不发生人为函数跳变，跨代优化目标严格不变。
+    """
     t0 = time.perf_counter()
     recent_pack = leg_buffer.pack_records(leg_buffer.recent_window_records)
     online_pack = leg_buffer.pack_records(leg_buffer.online_records)
 
-    # 1. 演化前在最新在线窗口上量化能力漂移（Pre-Sync Drift Audit）
-    pre_audit = {}
-    eval_pack = recent_pack if (recent_pack is not None and len(recent_pack["vec"]) >= 8) else online_pack
-    if eval_pack is not None and len(eval_pack["vec"]) >= 4:
-        pred_pre = ensemble.predict(eval_pack["vec"], eval_pack["grid"], kappa=1.0)
-        reached_mask = eval_pack["reached"] == 1
-        pre_costs = {}
+    def _select_heldout(pack: dict[str, np.ndarray] | None) -> dict[str, np.ndarray] | None:
+        if pack is None:
+            return None
+        mask = pack["split"] != 0
+        if not np.any(mask):
+            return None
+        return {k: v[mask] for k, v in pack.items()}
+
+    def _audit_pack(pack: dict[str, np.ndarray] | None, *, include_summary: bool) -> dict:
+        if pack is None or len(pack["vec"]) < 1:
+            return {}
+        pred = ensemble.predict(pack["vec"], pack["grid"], kappa=1.0)
+        reached_mask = pack["reached"] == 1
+        costs_out = {}
         for j, m_name in enumerate(COST_METRICS):
             if np.any(reached_mask):
-                t_col = eval_pack["costs"][reached_mask, j]
-                p_col = pred_pre["cost_mean"][reached_mask, j]
-                pre_costs[m_name] = {
+                t_col = pack["costs"][reached_mask, j]
+                p_col = pred["cost_mean"][reached_mask, j]
+                costs_out[m_name] = {
                     "mae": float(np.mean(np.abs(p_col - t_col))),
-                    "spearman": _spearman_corr(p_col, t_col),
+                    "spearman": _spearman_corr(p_col, t_col) if len(t_col) >= 2 else None,
                     "true_mean": float(np.mean(t_col)),
                     "pred_mean": float(np.mean(p_col)),
                 }
-        pre_audit = {
-            "num_window_legs": int(len(eval_pack["vec"])),
-            "window_reach_rate": float(np.mean(eval_pack["reached"])),
-            "window_collision_rate": float(np.mean(eval_pack["collision"])),
-            "window_coll_auc": _roc_auc(eval_pack["collision"], pred_pre["p_coll_upper"]),
-            "window_min_clear_mae": float(np.mean(np.abs(pred_pre["min_clear_mean"] - eval_pack["min_clear"]))),
-            "costs": pre_costs,
+        res = {
+            "num_legs": int(len(pack["vec"])),
+            "window_coll_auc": _roc_auc(pack["collision"], pred["p_coll_upper"]),
+            "window_min_clear_mae": float(np.mean(np.abs(pred["min_clear_mean"] - pack["min_clear"]))),
+            "costs": costs_out,
         }
+        if include_summary:
+            res["num_window_legs"] = int(len(pack["vec"]))
+            res["window_reach_rate"] = float(np.mean(pack["reached"]))
+            res["window_collision_rate"] = float(np.mean(pack["collision"]))
+        return res
 
-    # 2. 组装混合训练/验证/校准集（在线航段过采样以确保快速跟踪新控制器动力学）
+    # 1. 演化前在严格保留的在线 val+cal 子集上量化能力漂移（正式运行绝不回退到训练样本）
+    recent_heldout = _select_heldout(recent_pack)
+    online_heldout = _select_heldout(online_pack)
+    if recent_heldout is not None and len(recent_heldout["vec"]) >= 4:
+        eval_pack = recent_heldout
+        audit_split_name = "recent_online_heldout_val_cal"
+    elif online_heldout is not None and len(online_heldout["vec"]) >= 1:
+        eval_pack = online_heldout
+        audit_split_name = "buffer_online_heldout_val_cal"
+    elif is_smoke:
+        eval_pack = recent_pack if recent_pack is not None else online_pack
+        audit_split_name = "smoke_only_fallback"
+    else:
+        eval_pack = None
+        audit_split_name = "no_heldout_online_samples"
+
+    pre_audit = _audit_pack(eval_pack, include_summary=True)
+    pre_audit["audit_split"] = audit_split_name
+
+    # 2. 按永久回合划分组装混合训练/验证/校准集（绝不将 val/cal 混入 train，正式运行绝不将 train 当作 val/cal）
     rng = np.random.default_rng(10000 + generation * 131)
     if leg_buffer.anchor_data is not None and online_pack is not None:
-        n_on = len(online_pack["vec"])
-        perm_on = rng.permutation(n_on)
-        n_on_val = max(1, int(0.12 * n_on))
-        n_on_cal = max(1, int(0.15 * n_on))
-        on_val_idx = perm_on[:n_on_val]
-        on_cal_idx = perm_on[n_on_val : n_on_val + n_on_cal]
-        on_tr_idx = perm_on[n_on_val + n_on_cal :]
-        if len(on_tr_idx) == 0:
-            on_tr_idx = perm_on
+        on_splits = online_pack["split"]
+        on_tr_idx = np.flatnonzero(on_splits == 0)
+        on_val_idx = np.flatnonzero(on_splits == 1)
+        on_cal_idx = np.flatnonzero(on_splits == 2)
 
         # 从锚定训练集抽取与在线训练集匹配的样本量（保留单航段边界与障碍碰撞多样性）
         n_anc_tr = len(leg_buffer.anchor_train_idx)
         max_anc = int(coevo_cfg.get("max_anchor_train_samples", 2048))
-        target_anc_tr = min(n_anc_tr, max_anc, max(min(512, max_anc), int(len(on_tr_idx) * 1.5)))
+        target_anc_tr = min(n_anc_tr, max_anc, max(min(512, max_anc), int(max(len(on_tr_idx), 1) * 1.5)))
         anc_tr_sub = rng.choice(leg_buffer.anchor_train_idx, size=target_anc_tr, replace=False)
         anc_val_sub = leg_buffer.anchor_val_idx[: min(len(leg_buffer.anchor_val_idx), max(32, max_anc // 4))]
         anc_cal_sub = leg_buffer.anchor_cal_idx[: min(len(leg_buffer.anchor_cal_idx), max(48, max_anc // 3))]
 
-        # 过采样在线训练样本使其占混合训练集的 ~50%
-        repeat_factor = max(1, int(round(len(anc_tr_sub) / max(len(on_tr_idx), 1))))
-        on_tr_rep = np.tile(on_tr_idx, repeat_factor)
+        # 仅当在线训练子集非空时过采样加入训练，绝不把 val/cal 混入训练
+        on_tr_rep = (
+            np.tile(on_tr_idx, max(1, int(round(len(anc_tr_sub) / len(on_tr_idx)))))
+            if len(on_tr_idx) > 0
+            else np.zeros((0,), dtype=np.int64)
+        )
 
         combined = {}
         for k in OnlineLegBuffer.FIELDS:
-            combined[k] = np.concatenate(
-                [
-                    leg_buffer.anchor_data[k][anc_tr_sub],
-                    online_pack[k][on_tr_rep],
-                    leg_buffer.anchor_data[k][anc_val_sub],
-                    online_pack[k][on_val_idx],
-                    leg_buffer.anchor_data[k][anc_cal_sub],
-                    online_pack[k][on_cal_idx],
-                ],
-                axis=0,
-            )
+            parts = [leg_buffer.anchor_data[k][anc_tr_sub]]
+            if len(on_tr_rep) > 0:
+                parts.append(online_pack[k][on_tr_rep])
+            parts.append(leg_buffer.anchor_data[k][anc_val_sub])
+            if len(on_val_idx) > 0:
+                parts.append(online_pack[k][on_val_idx])
+            parts.append(leg_buffer.anchor_data[k][anc_cal_sub])
+            if len(on_cal_idx) > 0:
+                parts.append(online_pack[k][on_cal_idx])
+            combined[k] = np.concatenate(parts, axis=0)
         n_tr = len(anc_tr_sub) + len(on_tr_rep)
         n_val = len(anc_val_sub) + len(on_val_idx)
         n_cal = len(anc_cal_sub) + len(on_cal_idx)
@@ -576,33 +664,48 @@ def _incremental_update_capability(
         val_idx = np.arange(n_tr, n_tr + n_val, dtype=np.int64)
         cal_idx = np.arange(n_tr + n_val, n_tr + n_val + n_cal, dtype=np.int64)
     elif online_pack is not None:
-        combined = online_pack
+        combined = {k: online_pack[k] for k in OnlineLegBuffer.FIELDS}
+        on_splits = online_pack["split"]
+        train_idx = np.flatnonzero(on_splits == 0)
+        val_idx = np.flatnonzero(on_splits == 1)
+        cal_idx = np.flatnonzero(on_splits == 2)
+        if not is_smoke and (len(train_idx) == 0 or len(val_idx) == 0 or len(cal_idx) == 0):
+            raise RuntimeError(
+                f"无锚定数据时在线永久划分不能为空（train={len(train_idx)}, val={len(val_idx)}, cal={len(cal_idx)}），"
+                "严禁将验证/校准样本回退至训练集"
+            )
         n_all = len(combined["vec"])
-        perm = rng.permutation(n_all)
-        n_tr = max(1, int(0.75 * n_all))
-        n_val = max(1, int(0.12 * n_all))
-        train_idx = perm[:n_tr]
-        val_idx = perm[n_tr : n_tr + n_val] if n_tr < n_all else perm
-        cal_idx = perm[n_tr + n_val :] if (n_tr + n_val) < n_all else perm
+        if len(train_idx) == 0:
+            train_idx = np.arange(n_all, dtype=np.int64)
+        if len(val_idx) == 0:
+            val_idx = cal_idx if len(cal_idx) > 0 else train_idx
+        if len(cal_idx) == 0:
+            cal_idx = val_idx
     else:
         raise RuntimeError("OnlineLegBuffer 为空且无锚定数据集，无法更新能力模型")
 
-    # 3. 更新归一化统计量（优先采用最新在线航段均值作为当前代 cost_means，使规划尺度实时跟随）
-    vec_mean, vec_std, cost_scales, cost_means = _compute_train_stats(
+    # 3. 保持原网络内部归一化统计量 (vec_mean, vec_std, cost_scales) 与规划评分尺度严格冻结不变，
+    #    避免在梯度更新前因更换归一化参数引入人为预测跳变；仅统计观测在线均值作诊断日志
+    frozen_planning_scales = np.asarray(
+        ensemble.metadata.get(
+            "planning_score_scales",
+            ensemble.metadata.get("cost_means", ensemble.cost_scales.tolist()),
+        ),
+        dtype=np.float64,
+    ).reshape(len(COST_METRICS))
+
+    vec_mean = np.asarray(ensemble.vec_mean, dtype=np.float32)
+    vec_std = np.asarray(ensemble.vec_std, dtype=np.float32)
+    cost_scales = np.asarray(ensemble.cost_scales, dtype=np.float32)
+
+    _, _, _, observed_cost_means = _compute_train_stats(
         combined["vec"][train_idx],
         combined["costs"][train_idx],
         combined["reached"][train_idx],
     )
     if online_pack is not None and np.sum(online_pack["reached"] == 1) >= 16:
         on_reached_costs = online_pack["costs"][online_pack["reached"] == 1]
-        cost_means = np.maximum(np.mean(on_reached_costs, axis=0), 1e-3).astype(np.float32)
-
-    ensemble.vec_mean = np.asarray(vec_mean, dtype=np.float32)
-    ensemble.vec_std = np.asarray(vec_std, dtype=np.float32)
-    ensemble.cost_scales = np.asarray(cost_scales, dtype=np.float32)
-    ensemble._vec_mean_t = torch.as_tensor(ensemble.vec_mean, dtype=torch.float32, device=device)
-    ensemble._vec_std_t = torch.as_tensor(ensemble.vec_std, dtype=torch.float32, device=device)
-    ensemble._cost_scales_t = torch.as_tensor(ensemble.cost_scales, dtype=torch.float32, device=device)
+        observed_cost_means = np.maximum(np.mean(on_reached_costs, axis=0), 1e-3).astype(np.float32)
 
     epochs = int(coevo_cfg["cap_update_epochs"])
     batch_size = int(coevo_cfg["cap_batch_size"])
@@ -654,7 +757,7 @@ def _incremental_update_capability(
         net.eval()
         member_val_losses.append(float(best_val))
 
-    # 4. 在校准子集上重跑 Conformal 安全阈值标定
+    # 4. 在独立校准子集上重跑 Conformal 安全阈值标定并记录裁剪后实际工作点 FNR/FPR
     pred_cal = ensemble.predict(combined["vec"][cal_idx], combined["grid"][cal_idx], kappa=1.0)
     true_coll_cal = combined["collision"][cal_idx].astype(np.int64)
     true_reach_cal = combined["reached"][cal_idx].astype(np.int64)
@@ -673,8 +776,8 @@ def _incremental_update_capability(
         if len(pos_scores) > 0:
             q_idx = max(0, min(len(pos_scores) - 1, int(np.floor(alpha * (len(pos_scores) + 1))) - 1))
             thresh = float(pos_scores[q_idx])
-            fnr = float(np.mean(pos_scores < thresh))
-            fpr = float(np.mean(neg_scores >= thresh)) if len(neg_scores) > 0 else 0.0
+            fnr = float(np.mean(pos_scores <= thresh))
+            fpr = float(np.mean(neg_scores > thresh)) if len(neg_scores) > 0 else 0.0
         else:
             thresh, fnr, fpr = 0.20, 0.0, 0.0
         operating_points[f"alpha_{int(alpha * 100):02d}"] = {
@@ -682,13 +785,23 @@ def _incremental_update_capability(
             "empirical_fnr": fnr,
             "empirical_fpr": fpr,
         }
-    default_coll_thresh = float(np.clip(operating_points["alpha_15"]["threshold"], 0.05, 0.50))
+    raw_alpha15 = float(operating_points["alpha_15"]["threshold"])
+    default_coll_thresh = float(np.clip(raw_alpha15, 0.05, 0.50))
+    deployed_fnr = float(np.mean(pos_scores <= default_coll_thresh)) if len(pos_scores) > 0 else 0.0
+    deployed_fpr = float(np.mean(neg_scores > default_coll_thresh)) if len(neg_scores) > 0 else 0.0
     safety_cal = {
         "kappa": 1.0,
         "collision_threshold": default_coll_thresh,
         "reach_threshold": 0.45,
         "min_clear_threshold": -0.5,
         "operating_points": operating_points,
+        "deployed_operating_point": {
+            "threshold": default_coll_thresh,
+            "raw_alpha15_threshold": raw_alpha15,
+            "clipped": bool(abs(default_coll_thresh - raw_alpha15) > 1e-12),
+            "empirical_fnr": deployed_fnr,
+            "empirical_fpr": deployed_fpr,
+        },
         "cal_num_legs": int(len(cal_idx)),
         "cal_collision_count": int(np.sum(true_coll_cal == 1)),
         "cal_collision_auc_upper": coll_auc,
@@ -696,40 +809,33 @@ def _incremental_update_capability(
         "cal_reach_auc": reach_auc,
     }
     ensemble.safety_calibration = safety_cal
-    ensemble.metadata["cost_means"] = cost_means.tolist()
+    # 保持 cost_means / planning_score_scales 严格冻结不变，单独记录当前代观测到的在线均值
+    ensemble.metadata["planning_score_scales"] = frozen_planning_scales.tolist()
+    ensemble.metadata["cost_means"] = frozen_planning_scales.tolist()
+    ensemble.metadata["observed_online_cost_means"] = observed_cost_means.tolist()
     ensemble.metadata["generation"] = int(generation)
     ensemble.metadata["online_legs_count"] = int(len(leg_buffer.online_records))
     ensemble.metadata["member_val_losses"] = member_val_losses
 
-    # 5. 演化后在同一在线窗口上复测（Post-Sync Alignment Verification）
-    post_audit = {}
-    if eval_pack is not None and len(eval_pack["vec"]) >= 4:
-        pred_post = ensemble.predict(eval_pack["vec"], eval_pack["grid"], kappa=1.0)
-        reached_mask = eval_pack["reached"] == 1
-        post_costs = {}
-        for j, m_name in enumerate(COST_METRICS):
-            if np.any(reached_mask):
-                t_col = eval_pack["costs"][reached_mask, j]
-                p_col = pred_post["cost_mean"][reached_mask, j]
-                post_costs[m_name] = {
-                    "mae": float(np.mean(np.abs(p_col - t_col))),
-                    "spearman": _spearman_corr(p_col, t_col),
-                    "true_mean": float(np.mean(t_col)),
-                    "pred_mean": float(np.mean(p_col)),
-                }
-        post_audit = {
-            "window_coll_auc": _roc_auc(eval_pack["collision"], pred_post["p_coll_upper"]),
-            "window_min_clear_mae": float(np.mean(np.abs(pred_post["min_clear_mean"] - eval_pack["min_clear"]))),
-            "costs": post_costs,
-        }
+    # 5. 演化后在同一严格保留的在线 val+cal 子集上复测（Post-Sync Out-of-Sample Alignment Verification）
+    post_audit = _audit_pack(eval_pack, include_summary=False)
+    post_audit["audit_split"] = audit_split_name
 
     leg_buffer.clear_recent_window()
     return {
         "generation": int(generation),
         "elapsed_seconds": time.perf_counter() - t0,
         "online_buffer_size": int(len(leg_buffer.online_records)),
-        "new_cost_means": cost_means.tolist(),
+        "online_split_counts": {
+            "train": int(np.sum(online_pack["split"] == 0)) if online_pack is not None else 0,
+            "val": int(np.sum(online_pack["split"] == 1)) if online_pack is not None else 0,
+            "cal": int(np.sum(online_pack["split"] == 2)) if online_pack is not None else 0,
+        },
+        "planning_score_scales": frozen_planning_scales.tolist(),
+        "observed_online_cost_means": observed_cost_means.tolist(),
+        "new_cost_means": observed_cost_means.tolist(),
         "collision_threshold": float(safety_cal["collision_threshold"]),
+        "deployed_operating_point": copy.deepcopy(safety_cal["deployed_operating_point"]),
         "member_val_loss_mean": float(np.mean(member_val_losses)),
         "pre_sync": pre_audit,
         "post_sync": post_audit,
@@ -857,10 +963,14 @@ def _coevo_env_worker(
     active_leg: dict | None = None
     pending_completed_legs: list[dict] = []
     pending_online_contexts: list[dict] = []
+    use_astar = bool(ens_meta_pack["metadata"].get("use_astar", True))
     planner_cache: list[ReferencePlanner | None] = [None]
     bonus_weight = float(coevo_cfg["outperformance_bonus_weight"])
     bonus_mw = np.asarray(coevo_cfg["outperformance_metric_weights"], dtype=np.float64).reshape(5)
     coll_bonus_pen = float(coevo_cfg["collision_bonus_penalty"])
+    worker_episode_seq = 0
+    worker_episode_uid = int(worker_id)
+    worker_generation = 0
 
     def _finalize_active_leg(end_ctx: dict, is_episode_end: bool):
         nonlocal active_leg
@@ -886,7 +996,7 @@ def _coevo_env_worker(
         valid_reach = True if not is_episode_end else (reached or leg_steps >= 60)
 
         traj_slice = np.asarray(env.trajectory[s_idx : e_idx + 1], dtype=np.float64)
-        if planner_cache[0] is None:
+        if use_astar and planner_cache[0] is None:
             planner_cache[0] = ReferencePlanner(end_ctx, resolution=2.0, safety_margin=1.0)
         vec, grid, _ = extract_leg_features(
             start_ctx,
@@ -894,7 +1004,8 @@ def _coevo_env_worker(
             start_ctx["obstacles"],
             start_ctx["map_size"],
             float(start_ctx["boat_radius"]),
-            planner=planner_cache[0],
+            planner=planner_cache[0] if use_astar else None,
+            use_astar=use_astar,
         )
         s_hinge, min_clear, leg_collision = compute_leg_safety(
             traj_slice[:, :2],
@@ -937,6 +1048,8 @@ def _coevo_env_worker(
                 "reached": int(1 if reached else 0),
                 "valid_reach": int(1 if valid_reach else 0),
                 "term": term,
+                "episode_id": int(worker_episode_uid),
+                "controller_gen": int(worker_generation),
                 "coevo_bonus": coevo_bonus,
                 "outperformance_margin": margin,
             }
@@ -975,7 +1088,9 @@ def _coevo_env_worker(
             }
             rem_count = int(np.sum(np.asarray(context["visited"]) == 0))
             if 2 <= rem_count <= 8:
-                pending_online_contexts.append(copy.deepcopy(context))
+                ctx_copy = copy.deepcopy(context)
+                ctx_copy["_episode_id"] = int(worker_episode_uid)
+                pending_online_contexts.append(ctx_copy)
             return chosen
 
     tracked_selector = _TrackedSelectorWrapper()
@@ -999,17 +1114,25 @@ def _coevo_env_worker(
             elif op == "sync_generation":
                 _, new_safety_cal, new_meta, new_scales = cmd
                 ens_proxy.update_meta(new_safety_cal, new_meta, new_scales)
-                selector.collision_threshold = float(new_safety_cal.get("collision_threshold", selector.collision_threshold))
-                selector.reach_threshold = float(new_safety_cal.get("reach_threshold", selector.reach_threshold))
-                selector.min_clear_threshold = float(new_safety_cal.get("min_clear_threshold", selector.min_clear_threshold))
-                if selector.config.get("score_scales") is None and "cost_means" in new_meta:
-                    selector.score_scales = np.maximum(
-                        np.asarray(new_meta["cost_means"], dtype=np.float64).reshape(len(COST_METRICS)), 1e-6
+                worker_generation = int(new_meta.get("generation", worker_generation + 1))
+                # 仅当配置未显式固定阈值时才随标定同步，确保训练与验证/评估阈值口径严格一致
+                if selector.config.get("collision_threshold") is None:
+                    selector.collision_threshold = float(
+                        new_safety_cal.get("collision_threshold", selector.collision_threshold)
                     )
+                if selector.config.get("reach_threshold") is None:
+                    selector.reach_threshold = float(new_safety_cal.get("reach_threshold", selector.reach_threshold))
+                if selector.config.get("min_clear_threshold") is None:
+                    selector.min_clear_threshold = float(
+                        new_safety_cal.get("min_clear_threshold", selector.min_clear_threshold)
+                    )
+                # 规划评分尺度已跨代冻结，不随每代观测均值漂移
                 conn.send(("sync_ack", worker_id))
             elif op == "reset":
                 pending_completed_legs.clear()
                 pending_online_contexts.clear()
+                worker_episode_seq += 1
+                worker_episode_uid = int(worker_episode_seq * 100 + worker_id)
                 obs, _ = env.reset(seed=int(cmd[1]))
                 episode_return = 0.0
                 reward_totals = {
@@ -1067,6 +1190,8 @@ def _coevo_env_worker(
                         "reward": {**reward_totals, "learning_return": float(episode_return)},
                         "decision": copy.deepcopy(env.decision_summary) if env.decision_summary is not None else None,
                     }
+                    worker_episode_seq += 1
+                    worker_episode_uid = int(worker_episode_seq * 100 + worker_id)
                     obs_new, _ = env.reset()
                     # reset 会触发下一回合首次选点，暂存其初始上下文到下一步回传
                     reset_state = encoder(obs_new)
@@ -1190,7 +1315,23 @@ def train_inloop_coevo(
     latest_ptr_path = (run_dir / "models" / "pointer_latest.pt").resolve()
     best_ptr_path = (run_dir / "models" / "pointer_best.pt").resolve()
 
+    # 在 fork 前仅设 CPU 随机种子，确保未加载预训练指针时 cpu_ptr 初始化完全可复现且不提前触发 CUDA
+    np.random.seed(int(seed))
+    torch.manual_seed(int(seed))
+
     cpu_ens = CapabilityEnsemble.load(init_cap_path, device="cpu")
+    # 冻结跨代统一的规划评分尺度（固定为初始能力模型的 cost_means 或配置显式给定的 score_scales）
+    raw_cfg_scales = config["decision"].get("score_scales")
+    if raw_cfg_scales is not None:
+        fixed_planning_scales = [float(x) for x in raw_cfg_scales]
+    else:
+        fixed_planning_scales = [
+            float(x)
+            for x in cpu_ens.metadata.get("planning_score_scales", cpu_ens.metadata.get("cost_means", cpu_ens.cost_scales.tolist()))
+        ]
+    use_astar_flag = bool(cpu_ens.metadata.get("use_astar", True))
+    cpu_ens.metadata["planning_score_scales"] = list(fixed_planning_scales)
+    cpu_ens.metadata["cost_means"] = list(fixed_planning_scales)
     cpu_ens.save(latest_cap_path)
     cpu_ens.save(best_cap_path)
     ens_meta_pack = {
@@ -1214,17 +1355,18 @@ def train_inloop_coevo(
             n_heads=4,
             n_layers=3,
             dropout=0.05,
-            metadata={"generation": 0, "source": "inloop_init"},
+            metadata={"generation": 0, "source": "inloop_init", "use_astar": use_astar_flag},
         )
     cpu_ptr.save(latest_ptr_path)
     cpu_ptr.save(best_ptr_path)
     del cpu_ptr
 
-    # 将决策配置绑定到本运行内的动态 capability_latest.pt / pointer_latest.pt
+    # 将决策配置绑定到本运行内的动态 capability_latest.pt / pointer_latest.pt 并显式冻结规划评分尺度
     decision = copy.deepcopy(config["decision"])
     decision["strategy"] = "pointer_tour"
     decision["model_path"] = str(latest_cap_path)
     decision["pointer_model_path"] = str(latest_ptr_path)
+    decision["score_scales"] = list(fixed_planning_scales)
     decision = resolve_decision_config(decision)
     config["decision"] = decision
     write_json(run_dir / "config.json", config)
@@ -1266,7 +1408,7 @@ def train_inloop_coevo(
     gpu_ensemble = CapabilityEnsemble.load(latest_cap_path, device=resolved_dev)
     gpu_pointer = CapabilityPointerNet.load(latest_ptr_path, device=resolved_dev)
 
-    # 初始化在线航段经验池与二阶超图导师池
+    # 初始化在线航段经验池与二阶超图导师池（显式传递 use_astar 与冻结规划评分尺度）
     anchor_ds_path = project_path(coevo_cfg["anchor_dataset_path"]) if coevo_cfg.get("anchor_dataset_path") else None
     leg_buffer = OnlineLegBuffer(anchor_ds_path, max_online=int(coevo_cfg["max_online_legs"]))
     j_ref_scales = list(config["evaluation"]["cost_reference"]["scales"])
@@ -1276,6 +1418,8 @@ def train_inloop_coevo(
         start_seed=int(coevo_cfg["ptr_seed_base"]),
         max_online_contexts=int(coevo_cfg["ptr_max_online_contexts"]),
         j_base_scales=j_ref_scales,
+        use_astar=use_astar_flag,
+        planning_score_scales=fixed_planning_scales,
     )
 
     # 若未传入预训练指针模型，则在 step=0 基于初始能力模型 C^(0) 快速预热生成第 0 代指针网络 π_H^(0)
@@ -1301,11 +1445,13 @@ def train_inloop_coevo(
             flush=True,
         )
 
-    # 保存 Gen-0 初始能力与指针快照
+    # 保存 Gen-0 初始能力与指针不可变快照
     gen0_dir = run_dir / "generations" / "gen_00"
     gen0_dir.mkdir(parents=True, exist_ok=True)
-    gpu_ensemble.save(gen0_dir / "capability_ensemble.pt")
-    gpu_pointer.save(gen0_dir / "pointer_policy.pt")
+    gen0_cap_path = (gen0_dir / "capability_ensemble.pt").resolve()
+    gen0_ptr_path = (gen0_dir / "pointer_policy.pt").resolve()
+    gpu_ensemble.save(gen0_cap_path)
+    gpu_pointer.save(gen0_ptr_path)
 
     tmp_cfg = copy.deepcopy(stage_env_cfg)
     tmp_cfg.pop("decision", None)
@@ -1338,20 +1484,36 @@ def train_inloop_coevo(
     final_suite = load_or_create_suite(final_task, validation_seeds, suite_root / "validation.json")
     scene_records = {"task": task, "validation": [], "test": [], "sketch": [], "stages": {}}
     best_score = None
+    best_val_step = None
+    best_val_generation = None
+    baseline_step0_summary = None
     training_seconds = None
     completed_episodes = 0
     collision_episodes = 0
     current_generation = 0
     generation_history: list[dict] = []
 
+    def _file_sha256(path: Path) -> str:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
     def _refresh_selector_caches():
         _ENSEMBLE_CACHE.clear()
         _POINTER_CACHE.clear()
 
-    def metadata(step_val: int, *, use_best_paths: bool = False) -> dict:
+    def metadata(
+        step_val: int,
+        *,
+        use_best_paths: bool = False,
+        cap_path_override: Path | None = None,
+        ptr_path_override: Path | None = None,
+    ) -> dict:
         dec_meta = copy.deepcopy(decision)
-        dec_meta["model_path"] = str(best_cap_path if use_best_paths else latest_cap_path)
-        dec_meta["pointer_model_path"] = str(best_ptr_path if use_best_paths else latest_ptr_path)
+        bound_cap = (cap_path_override or (best_cap_path if use_best_paths else latest_cap_path)).resolve()
+        bound_ptr = (ptr_path_override or (best_ptr_path if use_best_paths else latest_ptr_path)).resolve()
+        dec_meta["model_path"] = str(bound_cap)
+        dec_meta["pointer_model_path"] = str(bound_ptr)
+        dec_meta["model_sha256"] = _file_sha256(bound_cap) if bound_cap.is_file() else None
+        dec_meta["pointer_model_sha256"] = _file_sha256(bound_ptr) if bound_ptr.is_file() else None
         values = {
             "config": config,
             "task": task,
@@ -1375,7 +1537,11 @@ def train_inloop_coevo(
             "cumulative_training_steps": source_steps + int(step_val),
             "source_checkpoint": source_checkpoint,
             "parallel_envs": n_envs,
+            "use_astar": use_astar_flag,
+            "planning_score_scales": list(fixed_planning_scales),
             "coevolution_generation": int(current_generation),
+            "best_val_step": best_val_step,
+            "best_val_generation": best_val_generation,
             "coevolution_history": copy.deepcopy(generation_history),
             "training_elapsed_seconds": (time.perf_counter() - started)
             if training_seconds is None
@@ -1390,11 +1556,14 @@ def train_inloop_coevo(
             }
         return values
 
-    # 保存 Gen-0 初始控制器快照
-    agent.save(gen0_dir / "controller.pt", metadata(0))
+    # 保存 Gen-0 初始控制器快照（绑定不可变的 gen_00 能力与指针文件）
+    agent.save(
+        gen0_dir / "controller.pt",
+        metadata(0, cap_path_override=gen0_cap_path, ptr_path_override=gen0_ptr_path),
+    )
 
     def validate(step_val: int) -> dict:
-        nonlocal best_score
+        nonlocal best_score, best_val_step, best_val_generation, baseline_step0_summary
         _refresh_selector_caches()
         output = run_dir / "evaluations" / f"validation_{step_val:09d}"
         eval_dec = copy.deepcopy(decision)
@@ -1416,8 +1585,13 @@ def train_inloop_coevo(
             selection_profile=config["evaluation"].get("selection_profile"),
             cost_reference=config["evaluation"].get("cost_reference"),
         )
+        if step_val == 0:
+            baseline_step0_summary = copy.deepcopy(summary)
+        # 严格保持“验证最佳”定义：step=0 与全部训练步共同参与 best.pt 评选，评估报告再分别单列 best_val 与 final_gen
         if best_score is None or score > best_score:
             best_score = score
+            best_val_step = int(step_val)
+            best_val_generation = int(current_generation)
             gpu_ensemble.save(best_cap_path)
             gpu_pointer.save(best_ptr_path)
             _refresh_selector_caches()
@@ -1443,7 +1617,7 @@ def train_inloop_coevo(
         current_generation += 1
         gen_t0 = time.perf_counter()
         cap_rep = _incremental_update_capability(
-            gpu_ensemble, leg_buffer, coevo_cfg, current_generation, resolved_dev
+            gpu_ensemble, leg_buffer, coevo_cfg, current_generation, resolved_dev, is_smoke=is_smoke
         )
         ptr_rep = _incremental_update_pointer(
             gpu_pointer, gpu_ensemble, graph_mentor, coevo_cfg, current_generation, resolved_dev
@@ -1452,7 +1626,7 @@ def train_inloop_coevo(
         gpu_pointer.save(latest_ptr_path)
         _refresh_selector_caches()
 
-        # 向全部环境子进程热广播新能力参数与安全阈值
+        # 向全部环境子进程热广播新能力参数与安全阈值（显式固定阈值与冻结评分尺度不会被覆盖）
         new_cal = copy.deepcopy(gpu_ensemble.safety_calibration)
         new_meta = copy.deepcopy(gpu_ensemble.metadata)
         new_scales = np.asarray(gpu_ensemble.cost_scales, dtype=np.float32).copy()
@@ -1462,8 +1636,10 @@ def train_inloop_coevo(
 
         gen_dir = run_dir / "generations" / f"gen_{current_generation:02d}"
         gen_dir.mkdir(parents=True, exist_ok=True)
-        gpu_ensemble.save(gen_dir / "capability_ensemble.pt")
-        gpu_pointer.save(gen_dir / "pointer_policy.pt")
+        gen_cap_path = (gen_dir / "capability_ensemble.pt").resolve()
+        gen_ptr_path = (gen_dir / "pointer_policy.pt").resolve()
+        gpu_ensemble.save(gen_cap_path)
+        gpu_pointer.save(gen_ptr_path)
 
         gen_record = {
             "generation": int(current_generation),
@@ -1473,7 +1649,11 @@ def train_inloop_coevo(
             "pointer": ptr_rep,
         }
         generation_history.append(gen_record)
-        agent.save(gen_dir / "controller.pt", metadata(step_val))
+        # 代际检查点绑定不可变的同目录三元快照，杜绝回溯旧代时误加载 mutable latest 文件
+        agent.save(
+            gen_dir / "controller.pt",
+            metadata(step_val, cap_path_override=gen_cap_path, ptr_path_override=gen_ptr_path),
+        )
         write_json(gen_dir / "gen_report.json", gen_record)
         write_json(run_dir / "coevolution_history.json", generation_history)
 
@@ -1613,6 +1793,7 @@ def train_inloop_coevo(
             completed_episodes=completed_episodes,
             collision_episodes=collision_episodes,
             total_online_legs_collected=int(leg_buffer.total_pushed),
+            baseline_step0_summary=baseline_step0_summary,
         )
         write_json(run_dir / "training_summary.json", report)
 

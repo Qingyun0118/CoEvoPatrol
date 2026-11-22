@@ -151,6 +151,8 @@ class DiffusionTourSelector:
         self.score_scales = np.maximum(
             np.asarray(raw_scales, dtype=np.float64).reshape(len(COST_METRICS)), 1e-6
         )
+        self.use_astar = bool(self.model.metadata.get("use_astar", True))
+        self.traj_velocity_frame = str(self.model.metadata.get("traj_velocity_frame", "ground"))
         self.reset()
 
     def reset(self):
@@ -197,8 +199,12 @@ class DiffusionTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if not self.use_astar:
+            grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
+            self._geom_cache[key] = (None, grid)
+            return None, grid
         ref_path = self._planner.path(a, b)
-        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path)
+        grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, ref_path, use_astar=True)
         self._geom_cache[key] = (ref_path, grid)
         return ref_path, grid
 
@@ -231,7 +237,7 @@ class DiffusionTourSelector:
             raise ValueError("扩散精确巡回的剩余途径点超过上限")
         self._close_previous(context)
 
-        if self._planner is None:
+        if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
@@ -249,7 +255,7 @@ class DiffusionTourSelector:
 
         if m == 0:
             rp, gr = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, rp)
+            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, rp, use_astar=self.use_astar)
             pred = self.model.predict_and_evaluate(
                 vec[None, :],
                 gr[None, :],
@@ -262,7 +268,7 @@ class DiffusionTourSelector:
                 seed=call_seed,
                 clear_quantile=self.clear_quantile,
             )
-            viol, score = self._score_predictions(pred, np.array([1.0 if rp is not None else 0.0]))
+            viol, score = self._score_predictions(pred, np.array([1.0 if (not self.use_astar or rp is not None) else 0.0]))
             elapsed = perf_counter() - started
             event = {
                 "chosen_index": -1,
@@ -305,11 +311,11 @@ class DiffusionTourSelector:
         p1_vecs, p1_grids, p1_starts, p1_targets, p1_feas = [], [], [], [], []
         for j in range(m):
             rp, gr = self._pair_geom(pos0, rem_pts[j], obstacles, map_size, boat_r)
-            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp))
+            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
             p1_grids.append(gr)
             p1_starts.append(pos0)
             p1_targets.append(rem_pts[j])
-            p1_feas.append(1.0 if rp is not None else 0.0)
+            p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
 
         pair_indices: list[tuple[int, int]] = []
         if self.strategy == "diffusion_tour" and m >= 2:
@@ -319,11 +325,11 @@ class DiffusionTourSelector:
                         continue
                     rp, gr = self._pair_geom(rem_pts[i], rem_pts[j], obstacles, map_size, boat_r)
                     st_i = _canonical_state(rem_pts[i], rp, rem_pts[j], current)
-                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp))
+                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                     p1_grids.append(gr)
                     p1_starts.append(rem_pts[i])
                     p1_targets.append(rem_pts[j])
-                    p1_feas.append(1.0 if rp is not None else 0.0)
+                    p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     pair_indices.append((i, j))
 
         p1_pred = self.model.predict_and_evaluate(
@@ -374,11 +380,13 @@ class DiffusionTourSelector:
             arrival_states: dict[tuple[int, int], dict] = {}
             for j in range(m):
                 arrival_states[(sentinel, j)] = decode_terminal_state(
-                    pos0, rem_pts[j], p1_pred["term_medoid"][j], current
+                    pos0, rem_pts[j], p1_pred["term_medoid"][j], current,
+                    velocity_frame=self.traj_velocity_frame,
                 )
             for offset, (i, j) in enumerate(pair_indices, start=m):
                 arrival_states[(i, j)] = decode_terminal_state(
-                    rem_pts[i], rem_pts[j], p1_pred["term_medoid"][offset], current
+                    rem_pts[i], rem_pts[j], p1_pred["term_medoid"][offset], current,
+                    velocity_frame=self.traj_velocity_frame,
                 )
 
             # ---- Pass 2: 批量扩散采样全部二阶转弯感知转移边 ----
@@ -390,18 +398,18 @@ class DiffusionTourSelector:
                     if nxt == curr or nxt == prev:
                         continue
                     rp, gr = self._pair_geom(pos_c, rem_pts[nxt], obstacles, map_size, boat_r)
-                    p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp))
+                    p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                     p2_grids.append(gr)
                     p2_starts.append(pos_c)
                     p2_targets.append(rem_pts[nxt])
-                    p2_feas.append(1.0 if rp is not None else 0.0)
+                    p2_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     p2_keys.append((prev, curr, nxt))
                 rp_g, gr_g = self._pair_geom(pos_c, goal_pos, obstacles, map_size, boat_r)
-                p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g))
+                p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=self.use_astar))
                 p2_grids.append(gr_g)
                 p2_starts.append(pos_c)
                 p2_targets.append(goal_pos)
-                p2_feas.append(1.0 if rp_g is not None else 0.0)
+                p2_feas.append(1.0 if (not self.use_astar or rp_g is not None) else 0.0)
                 p2_keys.append((prev, curr, sentinel))
 
             p2_pred = self.model.predict_and_evaluate(

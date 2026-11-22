@@ -177,7 +177,7 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
 
 
 def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False,
-                   decision_config=None, cost_reference=None):
+                   decision_config=None, cost_reference=None, prepare_env=None):
     """重放共享布局与初始艏向，保证不同策略接受相同的完整任务。"""
     from runtime import build_env, write_json
 
@@ -194,6 +194,8 @@ def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=
         env = build_env(task_config, suite["task"], scene=case["scene"])
         try:
             _check_encoder(encoder, env)
+            if prepare_env is not None:
+                prepare_env(env)
             records.append(_run_episode(agent, env, encoder, case["seed"], episode,
                                         output_dir, save_trajectories, case["case_id"], **cost_kwargs))
         finally:

@@ -158,6 +158,174 @@ class TestExternalBaselines(unittest.TestCase):
             finally:
                 env.close()
 
+    def test_grl_ef_simpson_retrain_and_open_loop_rollout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            rep = train_single_external_model(
+                "liu_gat_pomo_simpson",
+                out_dir,
+                steps=2,
+                batch_size=4,
+                scales_n=(5,),
+                pomo_rollouts=8,
+                seed=0,
+                device="cpu",
+                val_num_scenes=4,
+            )
+            ckpt = Path(rep["checkpoint"])
+            self.assertTrue(ckpt.is_file())
+            self.assertEqual(ckpt.name, "liu_gat_pomo_simpson.pt")
+
+            cfg = resolve_decision_config(
+                {
+                    "strategy": "ext_liu_gat_pomo_rollout",
+                    "model_path": str(ckpt),
+                    "device": "cpu",
+                    "num_samples": 8,
+                    "oracle_current": True,
+                    "replan_mode": "open_loop",
+                    "stochastic_sampling": True,
+                }
+            )
+            selector = make_selector(cfg)
+            self.assertIsInstance(selector, ExternalNeuralSelector)
+
+            flow_calls = [0]
+            rollout_calls = []
+
+            def fake_rollout_ranker(routes):
+                rollout_calls.append(list(routes))
+                chosen_route = list(routes[0])
+                return {
+                    "num_generated": len(routes),
+                    "candidates": [
+                        {
+                            "planned_sequence": chosen_route + [-1],
+                            "success": True,
+                            "collision": False,
+                            "actual_cost": 1.23,
+                        }
+                    ],
+                    "winner_index": 0,
+                }
+
+            env = USVEnv(
+                num_waypoints=5,
+                num_obstacles=10,
+                num_vortices=4,
+                closed_loop=True,
+                target_selection="nearest_on_reach",
+                target_selector=selector,
+            )
+            try:
+                def counting_flow(x, y):
+                    flow_calls[0] += 1
+                    return env.get_current_velocity(x, y)
+
+                selector.set_oracle_flow_fn(counting_flow)
+                selector.rollout_ranker = fake_rollout_ranker
+                env.reset(seed=890)
+                self.assertGreater(flow_calls[0], 0)
+                self.assertEqual(len(rollout_calls), 1)
+                self.assertEqual(selector.summary()["decision_count"], 1)
+                locked_plan = list(selector.trace[0]["planned_sequence"])
+                self.assertEqual(len(locked_plan), 6)
+                self.assertEqual(locked_plan[-1], -1)
+
+                # 模拟已访问首目标和第三个目标，检验开环复用不重复触发 rollout 并跳过顺带访问点
+                visited = np.zeros(5, dtype=bool)
+                visited[locked_plan[0]] = True
+                visited[locked_plan[1]] = True
+                ctx = {
+                    "position": env.robot.position.copy(),
+                    "goal": env.goal.copy(),
+                    "current": env.get_current_velocity(*env.robot.position),
+                    "waypoints": env.waypoints.copy(),
+                    "visited": visited,
+                    "obstacles": [
+                        {"x": float(o.x), "y": float(o.y), "radius": float(o.radius)}
+                        for o in env.obstacles
+                    ],
+                    "map_size": env.map_size.copy(),
+                    "boat_radius": env.robot.r,
+                    "step_count": 10,
+                    "metrics": {
+                        "path_length": 10.0,
+                        "elapsed_time": 5.0,
+                        "energy_proxy": 100.0,
+                        "path_smoothness": 0.1,
+                    },
+                }
+                nxt = selector(ctx)
+                self.assertEqual(nxt, locked_plan[2])
+                self.assertEqual(len(rollout_calls), 1)
+                self.assertEqual(selector.summary()["decision_count"], 1)
+                self.assertTrue(selector.trace[-1].get("open_loop_cached"))
+
+                # 全部访问完应返回 -1 且不触发 rollout
+                ctx["visited"] = np.ones(5, dtype=bool)
+                self.assertEqual(selector(ctx), -1)
+                self.assertEqual(len(rollout_calls), 1)
+
+                # reset 后应清空缓存计划并重新触发一次 rollout
+                env.reset(seed=891)
+                self.assertEqual(len(rollout_calls), 2)
+                self.assertEqual(selector.summary()["decision_count"], 1)
+            finally:
+                env.close()
+
+    def test_traditional_selectors_open_loop_replan_mode(self):
+        cfg = resolve_decision_config(
+            {
+                "strategy": "ext_lkh3",
+                "lkh_restarts": 2,
+                "replan_mode": "open_loop",
+            }
+        )
+        selector = make_selector(cfg)
+        env = USVEnv(
+            num_waypoints=5,
+            num_obstacles=10,
+            num_vortices=4,
+            closed_loop=True,
+            target_selection="nearest_on_reach",
+            target_selector=selector,
+        )
+        try:
+            env.reset(seed=892)
+            self.assertEqual(selector.summary()["decision_count"], 1)
+            locked = list(selector.trace[0]["planned_sequence"])
+            self.assertEqual(len(locked), 6)
+            self.assertEqual(locked[-1], -1)
+
+            visited = np.zeros(5, dtype=bool)
+            visited[locked[0]] = True
+            ctx = {
+                "position": env.robot.position.copy(),
+                "goal": env.goal.copy(),
+                "current": env.get_current_velocity(*env.robot.position),
+                "waypoints": env.waypoints.copy(),
+                "visited": visited,
+                "obstacles": [
+                    {"x": float(o.x), "y": float(o.y), "radius": float(o.radius)}
+                    for o in env.obstacles
+                ],
+                "map_size": env.map_size.copy(),
+                "boat_radius": env.robot.r,
+                "step_count": 5,
+                "metrics": {
+                    "path_length": 5.0,
+                    "elapsed_time": 2.0,
+                    "energy_proxy": 50.0,
+                    "path_smoothness": 0.05,
+                },
+            }
+            self.assertEqual(selector(ctx), locked[1])
+            self.assertEqual(selector.summary()["decision_count"], 1)
+            self.assertTrue(selector.trace[-1].get("open_loop_cached"))
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

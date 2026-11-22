@@ -25,6 +25,11 @@ from experiments.capability_stage_a.evaluate import (
     _summarize_method,
 )
 from experiments.capability_stage_b.evaluate import DEFAULT_STAGE_A_ROOT, FROZEN_TRAIN_MEANS, _load_stage_a_refs
+from experiments.eval_fingerprint import (
+    invalidate_eval_fingerprint,
+    compute_eval_fingerprint,
+    write_eval_fingerprint,
+)
 from runtime import json_value, load_checkpoint, project_path, write_json
 
 DEFAULT_HYBRID_PRESETS = {
@@ -43,6 +48,7 @@ def _run_job(job: dict) -> tuple[str, str]:
     suite = json.loads(Path(job["suite_path"]).read_text(encoding="utf-8"))
     if job["max_cases"] is not None:
         suite["cases"] = suite["cases"][: int(job["max_cases"])]
+    invalidate_eval_fingerprint(Path(job["run_dir"]))
     evaluate_suite(
         agent,
         encoder,
@@ -51,6 +57,8 @@ def _run_job(job: dict) -> tuple[str, str]:
         save_trajectories=True,
         decision_config=job["decision_cfg"],
     )
+    if job.get("fingerprint") is not None:
+        write_eval_fingerprint(Path(job["run_dir"]), job["fingerprint"])
     return job["suite_name"], job["label"]
 
 
@@ -93,8 +101,6 @@ def main(argv=None):
         n_cases = len(suite["cases"])
         for label, preset in selected.items():
             rdir = out_dir / "evaluations" / sname / label
-            if args.resume and _is_completed_run(rdir, n_cases):
-                continue
             dcfg = {
                 "strategy": preset["strategy"],
                 "version": 1,
@@ -112,6 +118,11 @@ def main(argv=None):
                 "collision_penalty_weight": 1.0,
                 "score_scales": FROZEN_TRAIN_MEANS,
             }
+            fp = compute_eval_fingerprint(
+                pretrained, suite_paths[sname], dcfg, max_cases=args.max_cases
+            )
+            if args.resume and _is_completed_run(rdir, n_cases, fingerprint=fp):
+                continue
             jobs.append(
                 {
                     "suite_name": sname,
@@ -122,6 +133,7 @@ def main(argv=None):
                     "device": args.device,
                     "decision_cfg": dcfg,
                     "max_cases": args.max_cases,
+                    "fingerprint": fp,
                 }
             )
 
@@ -129,6 +141,7 @@ def main(argv=None):
         if int(args.workers) <= 1:
             agent, enc, _ = load_checkpoint(pretrained, device=args.device)
             for job in jobs:
+                invalidate_eval_fingerprint(Path(job["run_dir"]))
                 evaluate_suite(
                     agent,
                     enc,
@@ -137,6 +150,7 @@ def main(argv=None):
                     save_trajectories=True,
                     decision_config=job["decision_cfg"],
                 )
+                write_eval_fingerprint(Path(job["run_dir"]), job["fingerprint"])
         else:
             ctx = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=min(int(args.workers), len(jobs)), mp_context=ctx) as pool:

@@ -257,7 +257,7 @@ def _calibrate_and_evaluate(
     coll_brier = float(np.mean((pred["p_coll_mean"] - true_coll) ** 2))
     reach_brier = float(np.mean((pred["p_reach_mean"][valid_reach] - true_reach[valid_reach]) ** 2))
 
-    # Conformal 碰撞阈值曲线：在真实碰撞样本上按有限样本分位数确定阈值，控制漏检率
+    # Conformal 碰撞阈值曲线：与运行时违规判定 score > threshold 严格同口径（漏检 <= thresh，误剪 > thresh）
     pos_scores = np.sort(pred["p_coll_upper"][true_coll == 1])
     neg_scores = pred["p_coll_upper"][true_coll == 0]
     operating_points = {}
@@ -265,8 +265,8 @@ def _calibrate_and_evaluate(
         if len(pos_scores) > 0:
             q_idx = max(0, min(len(pos_scores) - 1, int(np.floor(alpha * (len(pos_scores) + 1))) - 1))
             thresh = float(pos_scores[q_idx])
-            fnr = float(np.mean(pos_scores < thresh))
-            fpr = float(np.mean(neg_scores >= thresh)) if len(neg_scores) > 0 else 0.0
+            fnr = float(np.mean(pos_scores <= thresh))
+            fpr = float(np.mean(neg_scores > thresh)) if len(neg_scores) > 0 else 0.0
         else:
             thresh, fnr, fpr = 0.20, 0.0, 0.0
         operating_points[f"alpha_{int(alpha * 100):02d}"] = {
@@ -275,9 +275,18 @@ def _calibrate_and_evaluate(
             "empirical_fpr": fpr,
         }
 
-    # 默认安全阈值选 alpha=0.15（若误剪率过高则保守限制在合理区间，仍保留完整曲线供实验选点）
-    default_coll_thresh = operating_points["alpha_15"]["threshold"]
-    default_coll_thresh = float(np.clip(default_coll_thresh, 0.05, 0.50))
+    # 默认安全阈值选 alpha=0.15（若误剪率过高则保守限制在合理区间，仍保留完整曲线与实际部署工作点）
+    raw_alpha15 = float(operating_points["alpha_15"]["threshold"])
+    default_coll_thresh = float(np.clip(raw_alpha15, 0.05, 0.50))
+    deployed_fnr = float(np.mean(pos_scores <= default_coll_thresh)) if len(pos_scores) > 0 else 0.0
+    deployed_fpr = float(np.mean(neg_scores > default_coll_thresh)) if len(neg_scores) > 0 else 0.0
+    deployed_operating_point = {
+        "threshold": default_coll_thresh,
+        "raw_alpha15_threshold": raw_alpha15,
+        "clipped": bool(abs(default_coll_thresh - raw_alpha15) > 1e-12),
+        "empirical_fnr": deployed_fnr,
+        "empirical_fpr": deployed_fpr,
+    }
 
     safety_cal = {
         "kappa": float(kappa),
@@ -285,6 +294,7 @@ def _calibrate_and_evaluate(
         "reach_threshold": 0.50,
         "min_clear_threshold": 0.5,
         "operating_points": operating_points,
+        "deployed_operating_point": deployed_operating_point,
         "cal_num_legs": int(len(cal_idx)),
         "cal_collision_count": int(np.sum(true_coll == 1)),
         "cal_collision_auc_upper": coll_auc,

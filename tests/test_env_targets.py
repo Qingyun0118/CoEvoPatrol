@@ -90,6 +90,42 @@ class TargetSelectionTests(unittest.TestCase):
         expected = env.timestep_penalty + 20. - np.hypot(2., 6.) + env.waypoint_reward
         self.assertAlmostEqual(reward, expected)
 
+    def test_rollout_fork_finishes_reach_step_without_changing_live_state(self):
+        env = make_env(waypoints=[(30., 20.), (50., 20.)],
+                       obstacles=[(32., 32., 4.)], perception_noise=True, max_steps=2)
+        place(env, (28.5, 20.))
+        branches = []
+
+        def select_next(context):
+            fork, obs, info = env.fork_for_rollout(lambda _: 1)
+            branches.append((fork, obs, info))
+            return 1
+
+        env.target_selector = select_next
+        observation, _, _, _, info = env.step([1., 0.5])
+        self.assertEqual(len(branches), 1)
+        fork, fork_obs, fork_info = branches[0]
+        try:
+            self.assertEqual(fork_info["step_count"], 1)
+            self.assertEqual(fork_info["num_visited"], 1)
+            self.assertEqual(fork.robot.left_thrust, 500.)
+            self.assertAlmostEqual(fork_info["elapsed_time"], info["elapsed_time"])
+            np.testing.assert_array_equal(fork.trajectory, env.trajectory[1:])
+            for key in observation:
+                np.testing.assert_array_equal(fork_obs[key], observation[key])
+
+            action = [0., 0.]
+            predicted, _, _, fork_truncated, _ = fork.step(action)
+            self.assertTrue(fork_truncated)
+            self.assertEqual(env.step_count, 1)
+            real, _, _, truncated, _ = env.step(action)
+            self.assertTrue(truncated)
+            for key in real:
+                np.testing.assert_array_equal(predicted[key], real[key])
+        finally:
+            fork.close()
+            env.close()
+
     def test_multiple_and_simultaneous_visits(self):
         env = make_env(waypoints=[(30., 20.), (34., 20.), (70., 20.)])
         observation, reward, _, _, info = scripted_step(

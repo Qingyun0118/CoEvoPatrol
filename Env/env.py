@@ -49,6 +49,7 @@ Rankine 涡流参考 Multi_Robot_Distributional_RL_Navigation
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass
 from numbers import Integral
 
@@ -553,6 +554,7 @@ class USVEnv(gym.Env):
         self.visited = np.zeros(self.num_waypoints, dtype=np.int8)
         self.visit_order = []
         self.trajectory = [np.array([self.robot.x, self.robot.y, self.robot.theta])]
+        self.velocity_r_trajectory = [self.robot.velocity_r[:2].copy()]
         self.step_count = 0
         self.path_length = self.elapsed_time = self.energy_proxy = self.path_smoothness = 0.0
         self._last_path_direction = None
@@ -561,6 +563,7 @@ class USVEnv(gym.Env):
         # 碰撞保留回合累计标志；当步标志独立重置，以记录瞬时接触和脱离后的状态。
         self.collision = self.step_collision = self.out_of_bounds = False
         self.collision_steps = 0
+        self._next_control_substep = None
         self._ready = True
         if self.target_selector is not None and hasattr(self.target_selector, "reset"):
             self.target_selector.reset()
@@ -657,6 +660,29 @@ class USVEnv(gym.Env):
         """读取活动目标世界坐标；调用方需要冻结奖励参考时应自行复制。"""
         return self.goal if self._target_index < 0 else self.waypoints[self._target_index]
 
+    def fork_for_rollout(self, target_selector):
+        """从选点回调处创建候选仿真，保留剩余预算和感知随机状态。"""
+        self._require_reset()
+        fork = copy.copy(self)
+        # 场景几何在 step 中只读，回合可变状态及感知随机数单独复制。
+        fork.robot = copy.deepcopy(self.robot)
+        fork.visited = self.visited.copy()
+        fork.visit_order = self.visit_order.copy()
+        fork.trajectory = [self.trajectory[-1].copy()]
+        fork.velocity_r_trajectory = [self.velocity_r_trajectory[-1].copy()]
+        fork._sensor_rng = copy.deepcopy(self._sensor_rng)
+        fork.render_mode = fork._figure = None
+        fork.target_selector = target_selector
+        fork._target_index = fork._choose_target_index()
+        # 候选只对决策点之后的碰撞负责，同一控制步此前的接触已发生。
+        fork.collision = fork.step_collision = fork.out_of_bounds = False
+        fork.collision_steps = 0
+        if self._next_control_substep is None:
+            return fork, fork._get_observation(), fork._get_info()
+        # 当前推力已在首子步更新，剩余物理子步继续保持该推力。
+        obs, _, _, _, info = fork._advance_control_step(None, self._next_control_substep)
+        return fork, obs, info
+
     def _get_observation(self):
         """组装艇体系观测，仅障碍物感知含噪声，不影响真实任务状态。"""
         robot = self.robot
@@ -718,15 +744,18 @@ class USVEnv(gym.Env):
         if action.shape != (2,) or not np.all(np.isfinite(action)):
             raise ValueError("action must contain two finite thrust-rate commands")
         action = np.clip(action, -1.0, 1.0)
-        position = self.robot.position
         self._update_target()
+        return self._advance_control_step(action)
+
+    def _advance_control_step(self, action, first_substep=0):
+        """执行动作持有期间的物理子步并更新回合指标。"""
         # 两种模式均冻结步初奖励参考；子步中切换目标不改变本步进展的计算基准。
         target = self._target_position().copy()
-        distance_before = np.linalg.norm(target - position)
+        distance_before = np.linalg.norm(target - self.robot.position)
         newly_visited = []
         self.step_collision = self.out_of_bounds = False
 
-        for substep in range(self.robot.N):
+        for substep in range(first_substep, self.robot.N):
             previous = self.robot.position
             current = self.get_current_velocity(*previous)
             self.robot.update_state(action, current, is_new_action=substep == 0)
@@ -751,6 +780,7 @@ class USVEnv(gym.Env):
                     self.path_smoothness += turn**2
                 self._last_path_direction = direction
             self.trajectory.append(np.array([*position, self.robot.theta]))
+            self.velocity_r_trajectory.append(self.robot.velocity_r[:2].copy())
 
             # 按真实船体几何检测每个子步，接触只计入惩罚，不打断后续积分和访问。
             if any(np.linalg.norm(position - self._center(o)) <= self.robot.r + o.radius
@@ -765,6 +795,7 @@ class USVEnv(gym.Env):
                 newly_visited.append(int(index))
             # 先标记全部到达点，再从该子步位置选择下一目标；本步推进器动作保持不变。
             if self.target_selection == "nearest_on_reach":
+                self._next_control_substep = substep + 1
                 self._update_target()
             # 访问全部途径点后才可在终点成功，闭环任务也必须满足此条件再返回基地。
             # 零途径点沿用该判定：首次 step 在终点范围内即可成功，无须先离开基地。
@@ -776,7 +807,9 @@ class USVEnv(gym.Env):
         # 此处不修改积分次序，也不改变后续动力学轨迹。
         self.robot.update_velocity(self.get_current_velocity(*self.robot.position))
         # 返回的新观测与下一动作目标同步，包括超时前最后一步发生的目标切换。
+        self._next_control_substep = self.robot.N
         self._update_target()
+        self._next_control_substep = None
         self.step_count += 1
         self.collision = self.collision or self.step_collision
         self.collision_steps += int(self.step_collision)

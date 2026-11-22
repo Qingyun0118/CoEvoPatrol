@@ -19,6 +19,12 @@ import torch
 from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
+from experiments.eval_fingerprint import (
+    invalidate_eval_fingerprint,
+    can_resume_eval,
+    compute_eval_fingerprint,
+    write_eval_fingerprint,
+)
 from runtime import json_value, load_checkpoint, project_path, write_json
 
 DEFAULT_RANDOM_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
@@ -141,6 +147,7 @@ def _run_preset_job(job: dict) -> tuple[str, str]:
     suite = json.loads(Path(job["suite_path"]).read_text(encoding="utf-8"))
     if job["max_cases"] is not None:
         suite["cases"] = suite["cases"][: int(job["max_cases"])]
+    invalidate_eval_fingerprint(Path(job["run_dir"]))
     evaluate_suite(
         agent,
         encoder,
@@ -149,13 +156,17 @@ def _run_preset_job(job: dict) -> tuple[str, str]:
         save_trajectories=True,
         decision_config=job["decision_cfg"],
     )
+    if job.get("fingerprint") is not None:
+        write_eval_fingerprint(Path(job["run_dir"]), job["fingerprint"])
     return job["suite_name"], job["label"]
 
 
-def _is_completed_run(run_dir: Path, expected_cases: int) -> bool:
+def _is_completed_run(run_dir: Path, expected_cases: int, fingerprint: dict | None = None) -> bool:
     ep_file = run_dir / "episodes.json"
     sum_file = run_dir / "summary.json"
     if not (ep_file.is_file() and sum_file.is_file()):
+        return False
+    if fingerprint is not None and not can_resume_eval(run_dir, fingerprint):
         return False
     try:
         summary = json.loads(sum_file.read_text(encoding="utf-8"))
@@ -209,8 +220,6 @@ def evaluate_stage_a(
         n_cases = len(suite["cases"])
         for label, preset in selected_presets.items():
             run_dir = out_dir / "evaluations" / suite_name / label
-            if resume and _is_completed_run(run_dir, n_cases):
-                continue
             decision_cfg = {
                 "strategy": preset["strategy"],
                 "version": 1,
@@ -228,6 +237,11 @@ def evaluate_stage_a(
                 decision_cfg["min_clear_threshold"] = float(min_clear_threshold)
             if score_scales is not None:
                 decision_cfg["score_scales"] = [float(x) for x in score_scales]
+            fp = compute_eval_fingerprint(
+                pretrained_path, suite_paths[suite_name], decision_cfg, max_cases=max_cases
+            )
+            if resume and _is_completed_run(run_dir, n_cases, fingerprint=fp):
+                continue
             pending_jobs.append(
                 {
                     "suite_name": suite_name,
@@ -238,6 +252,7 @@ def evaluate_stage_a(
                     "device": device,
                     "decision_cfg": decision_cfg,
                     "max_cases": max_cases,
+                    "fingerprint": fp,
                 }
             )
 
@@ -246,6 +261,7 @@ def evaluate_stage_a(
         if n_workers == 1:
             agent, encoder, _ = load_checkpoint(pretrained_path, device=device)
             for job in pending_jobs:
+                invalidate_eval_fingerprint(Path(job["run_dir"]))
                 evaluate_suite(
                     agent,
                     encoder,
@@ -254,6 +270,7 @@ def evaluate_stage_a(
                     save_trajectories=True,
                     decision_config=job["decision_cfg"],
                 )
+                write_eval_fingerprint(Path(job["run_dir"]), job["fingerprint"])
         else:
             ctx = multiprocessing.get_context("spawn")
             with ProcessPoolExecutor(max_workers=min(n_workers, len(pending_jobs)), mp_context=ctx) as pool:

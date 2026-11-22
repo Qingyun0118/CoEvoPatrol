@@ -74,7 +74,11 @@ def extract_diffusion_dist_features(
     tr_rec, sc_rec, z_samples = diffusion_model.sample_trajectories(
         vec_np, grid_np, num_samples=num_samples, ddim_steps=ddim_steps, seed=seed, batch_size=batch_size
     )
-    ev = evaluate_decoded_from_grid(tr_rec, sc_rec, vec_np[:, 0] * 200.0, grid_np[:, 0])
+    use_astar = bool(diffusion_model.metadata.get("use_astar", True))
+    ev = evaluate_decoded_from_grid(
+        tr_rec, sc_rec, vec_np[:, 0] * 200.0, grid_np[:, 0], use_astar=use_astar,
+        traj_resampling=diffusion_model.metadata["traj_resampling"],
+    )
 
     costs = ev["costs_samples"]  # (N, K, 5)
     mc = ev["min_clear_samples"]  # (N, K)
@@ -366,6 +370,8 @@ class HybridTourSelector:
         self.score_scales = np.maximum(
             np.asarray(self.config["score_scales"], dtype=np.float64).reshape(len(COST_METRICS)), 1e-6
         )
+        self.use_astar = bool(self.diffusion.metadata.get("use_astar", True))
+        self.traj_velocity_frame = str(self.diffusion.metadata.get("traj_velocity_frame", "ground"))
         self.reset()
 
     def reset(self):
@@ -405,8 +411,12 @@ class HybridTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if not self.use_astar:
+            gr = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
+            self._geom_cache[key] = (None, gr)
+            return None, gr
         rp = self._planner.path(a, b)
-        gr = build_corridor_grid(a, b, obstacles, map_size, boat_radius, rp)
+        gr = build_corridor_grid(a, b, obstacles, map_size, boat_radius, rp, use_astar=True)
         self._geom_cache[key] = (rp, gr)
         return rp, gr
 
@@ -449,7 +459,7 @@ class HybridTourSelector:
         if len(remaining) > self.config["max_exact_waypoints"]:
             raise ValueError("混合精确巡回剩余途径点超过上限")
         self._close_previous(context)
-        if self._planner is None:
+        if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
@@ -467,9 +477,9 @@ class HybridTourSelector:
 
         if m == 0:
             rp, gr = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, rp)
+            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, rp, use_astar=self.use_astar)
             pred, _ = self._predict_batch(vec[None, :], gr[None, :], call_seed)
-            viol, score = self._score_from_pred(pred, np.array([1.0 if rp is not None else 0.0]))
+            viol, score = self._score_from_pred(pred, np.array([1.0 if (not self.use_astar or rp is not None) else 0.0]))
             elapsed = perf_counter() - started
             event = {
                 "chosen_index": -1,
@@ -497,9 +507,9 @@ class HybridTourSelector:
         p1_vecs, p1_grids, p1_feas = [], [], []
         for j in range(m):
             rp, gr = self._pair_geom(pos0, rem_pts[j], obstacles, map_size, boat_r)
-            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp))
+            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
             p1_grids.append(gr)
-            p1_feas.append(1.0 if rp is not None else 0.0)
+            p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
 
         pair_indices: list[tuple[int, int]] = []
         if m >= 2:
@@ -509,9 +519,9 @@ class HybridTourSelector:
                         continue
                     rp, gr = self._pair_geom(rem_pts[i], rem_pts[j], obstacles, map_size, boat_r)
                     st_i = _canonical_state(rem_pts[i], rp, rem_pts[j], current)
-                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp))
+                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                     p1_grids.append(gr)
-                    p1_feas.append(1.0 if rp is not None else 0.0)
+                    p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     pair_indices.append((i, j))
 
         p1_vecs_arr = np.stack(p1_vecs, axis=0)
@@ -552,14 +562,14 @@ class HybridTourSelector:
                         if nxt == curr or nxt == prev:
                             continue
                         rp, gr = self._pair_geom(pos_c, rem_pts[nxt], obstacles, map_size, boat_r)
-                        p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp))
+                        p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                         p2_grids.append(gr)
-                        p2_feas.append(1.0 if rp is not None else 0.0)
+                        p2_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                         p2_keys.append((prev, curr, nxt))
                     rp_g, gr_g = self._pair_geom(pos_c, goal_pos, obstacles, map_size, boat_r)
-                    p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g))
+                    p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=self.use_astar))
                     p2_grids.append(gr_g)
-                    p2_feas.append(1.0 if rp_g is not None else 0.0)
+                    p2_feas.append(1.0 if (not self.use_astar or rp_g is not None) else 0.0)
                     p2_keys.append((prev, curr, sentinel))
 
                 p2_pred, _ = self._predict_batch(
@@ -585,11 +595,16 @@ class HybridTourSelector:
                 arrival_mode_states: dict[tuple[int, int], list[dict]] = {}
                 for j in range(m):
                     arrival_mode_states[(sentinel, j)] = [
-                        decode_terminal_state(pos0, rem_pts[j], arr_modes[j, km], current) for km in range(k_arr)
+                        decode_terminal_state(
+                            pos0, rem_pts[j], arr_modes[j, km], current, velocity_frame=self.traj_velocity_frame
+                        )
+                        for km in range(k_arr)
                     ]
                 for offset, (i, j) in enumerate(pair_indices, start=m):
                     arrival_mode_states[(i, j)] = [
-                        decode_terminal_state(rem_pts[i], rem_pts[j], arr_modes[offset, km], current)
+                        decode_terminal_state(
+                            rem_pts[i], rem_pts[j], arr_modes[offset, km], current, velocity_frame=self.traj_velocity_frame
+                        )
                         for km in range(k_arr)
                     ]
 
@@ -600,16 +615,16 @@ class HybridTourSelector:
                         if nxt == curr or nxt == prev:
                             continue
                         rp, gr = self._pair_geom(pos_c, rem_pts[nxt], obstacles, map_size, boat_r)
-                        feas_flag = 1.0 if rp is not None else 0.0
+                        feas_flag = 1.0 if (not self.use_astar or rp is not None) else 0.0
                         for st_m in mode_list:
-                            p2_vecs.append(extract_leg_vector(st_m, rem_pts[nxt], obstacles, map_size, boat_r, rp))
+                            p2_vecs.append(extract_leg_vector(st_m, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
                             p2_grids.append(gr)
                             p2_feas.append(feas_flag)
                         p2_keys.append((prev, curr, nxt))
                     rp_g, gr_g = self._pair_geom(pos_c, goal_pos, obstacles, map_size, boat_r)
-                    feas_g = 1.0 if rp_g is not None else 0.0
+                    feas_g = 1.0 if (not self.use_astar or rp_g is not None) else 0.0
                     for st_m in mode_list:
-                        p2_vecs.append(extract_leg_vector(st_m, goal_pos, obstacles, map_size, boat_r, rp_g))
+                        p2_vecs.append(extract_leg_vector(st_m, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=self.use_astar))
                         p2_grids.append(gr_g)
                         p2_feas.append(feas_g)
                     p2_keys.append((prev, curr, sentinel))

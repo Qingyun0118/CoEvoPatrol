@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from Decision.capability.features import COST_METRICS, GRID_CHANNELS, SAFETY_MARGIN_D0, VEC_DIM
 
 from .autoencoder import SCALAR_DIM, TrajectoryAutoencoder, evaluate_decoded_trajectories
+from .schema import trajectory_schema
 
 
 def cosine_beta_schedule(timesteps: int, s: float = 0.008) -> torch.Tensor:
@@ -218,6 +219,17 @@ class LatentTrajectoryModel:
             }
         )
         self.metadata = copy.deepcopy(metadata or {})
+        schema = trajectory_schema(self.metadata, default_version=2 if autoencoder.scalar_dim == 5 else 1)
+        if schema["traj_format_version"] == 2 and autoencoder.scalar_dim != 5:
+            raise ValueError("轨迹格式 v2 必须包含 5 维标量（含独立 EC）")
+        if "autoencoder_meta" in self.metadata:
+            ae_meta = self.metadata["autoencoder_meta"]
+            ae_schema = trajectory_schema(ae_meta)
+            # 新格式完整比较；历史 AE 未记录的字段不能凭默认值与扩散模型制造冲突。
+            checked_keys = schema.keys() if schema["traj_format_version"] == 2 else ae_meta.keys() & schema.keys()
+            if any(ae_schema[key] != schema[key] for key in checked_keys):
+                raise ValueError("扩散模型与内嵌自编码器的轨迹格式不一致")
+        self.metadata.update(schema)
 
     def _sync_buffers(self):
         self.betas = self.betas.to(self.device)
@@ -250,17 +262,18 @@ class LatentTrajectoryModel:
         """批量条件 DDIM 采样并解码为 K 条局部对齐轨迹与标量。
 
         Returns:
-            (traj_rec (B, K, 32, 8), scalar_rec (B, K, 4), z_samples (B, K, D))
+            (traj_rec (B, K, 32, 8), scalar_rec (B, K, scalar_dim), z_samples (B, K, D))
         """
         vec_np = np.asarray(vec_batch, dtype=np.float32).reshape(-1, VEC_DIM)
         grid_np = np.asarray(grid_batch, dtype=np.float32).reshape(-1, GRID_CHANNELS, 32, 16)
         n = len(vec_np)
         k_num = int(num_samples)
         d_dim = self.autoencoder.latent_dim
+        s_dim = int(self.autoencoder.scalar_dim)
         if n == 0:
             return (
                 np.zeros((0, k_num, self.autoencoder.traj_len, self.autoencoder.traj_channels), dtype=np.float32),
-                np.zeros((0, k_num, SCALAR_DIM), dtype=np.float32),
+                np.zeros((0, k_num, s_dim), dtype=np.float32),
                 np.zeros((0, k_num, d_dim), dtype=np.float32),
             )
 
@@ -319,7 +332,7 @@ class LatentTrajectoryModel:
             z_denorm = z_t * self._z_std_t[None, :] + self._z_mean_t[None, :]
             tr_rec, sc_rec = self.autoencoder.decode(z_denorm)
             traj_chunks.append(tr_rec.view(b, k_num, self.autoencoder.traj_len, self.autoencoder.traj_channels).cpu().numpy())
-            scalar_chunks.append(sc_rec.view(b, k_num, SCALAR_DIM).cpu().numpy())
+            scalar_chunks.append(sc_rec.view(b, k_num, s_dim).cpu().numpy())
             z_chunks.append(z_t.view(b, k_num, d_dim).cpu().numpy())
 
         return (
@@ -348,7 +361,8 @@ class LatentTrajectoryModel:
             vec_batch, grid_batch, num_samples=num_samples, ddim_steps=ddim_steps, seed=seed
         )
         ev = evaluate_decoded_trajectories(
-            traj_rec, scalar_rec, starts, targets, obstacles, boat_radius, d0=SAFETY_MARGIN_D0
+            traj_rec, scalar_rec, starts, targets, obstacles, boat_radius, d0=SAFETY_MARGIN_D0,
+            traj_resampling=self.metadata["traj_resampling"],
         )
 
         q_val = float(

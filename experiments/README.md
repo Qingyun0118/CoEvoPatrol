@@ -1,5 +1,9 @@
 # 四种导航训练实验
 
+阶段 B 新训练使用轨迹格式 v2：等时间采样、相对水流速度、瞬时阶跃保持推力，以及包含真实 EC（N·s）的五维航段标量。采集清单、自编码器与扩散模型会保存并检查格式和 A* 特征定义；更换数据时需重新采集，不能仅修改旧清单的版本号。旧四维标量检查点仍可读取和生成轨迹；旧等弧长轨迹缺少逐点时间，物理代价评估会明确报错，不按等时间轨迹解释。
+
+独立评估在覆盖回合数据前撤销 `eval_fingerprint.json`，完整评估结束后才重新写入。中断后再次使用 `--resume` 会重跑未完成的该组评估，避免复用旧汇总与新轨迹的混合结果。
+
 在项目根目录、conda `rlenv` 中运行。四个入口共用 `trainer.py`，原有 `trainer.py`、`evaluator.py` 入口保留。
 
 | 实验 | 默认新增训练步数 | 训练与最终推理 |
@@ -101,3 +105,25 @@ python -m unittest discover -s tests -v
 ## CT补充能耗与平滑度奖励
 
 [EC/S奖励消融指南](REWARD_ECS.md)提供独立的CT seed 0配置：完整保留原奖励，仅追加真实能耗与平滑度增量惩罚，沿用同一πₐ、冻结标定与TD3超参数。结果写入独立目录；旧／新比较复用历史130条记录，仅评估新模型。
+
+## GRL-EF 共享 TD3 仿真重排
+
+`experiments.compare_external_sota` 可通过 `--methods` 单独选择 `GRL-EF(TD3-rollout)`。按 Yue Liu 原文（Fig. 2(b)、Eq. (4)–(19) 与 Fig. 4）采用三项对齐：
+1. **真实涡旋环境 Simpson 重训权重**（`Decision.external.train_neural --models liu_gat_pomo_simpson`）：在真实 `USVEnv` 20 障碍 + 8 涡旋分布上，以 Eq. (4) 三点 Simpson 全流场物理代价矩阵与固定起点多轨迹随机探索（$K=32$）重训独立权重 `liu_gat_pomo_simpson.pt`，不覆盖原局部海流权重 `liu_gat_pomo.pt`；
+2. **Open-loop 出发前一次性规划**：在回合起点由 GRL-EF 随机采样 $K=32$ 条候选序列，去重后由共享冻结 TD3 从同一初始状态执行余下目标和返航（采用评估场景流场与剩余任务步数），依次比较完成任务、无碰撞完成、访问数与剩余真实 $J$，锁定胜出完整序列；
+3. **顺序执行与口径披露**：主回合沿胜出序列依次执行到底（顺带经过点自动跳过），不再到点重复重排。单次规划开销计入决策耗时（每回合 1 次规划，故 `IT` 即整回合规划时间）；`decision.trace` 首条事件的 `rollout_rerank` 记录全部候选、仿真步数、终止原因、执行指标和胜出索引。该方法在候选边特征与重排仿真两端均使用完整评估流场，仅作为全信息/仿真重排对照，与严守当地流速边界的 `GRL-EF` 和我方 `Ours` 在报告中明确区分。
+
+```bash
+python -m Decision.external.train_neural \
+  --models liu_gat_pomo_simpson --steps 1200 --pomo-rollouts 32 \
+  --output-dir Results/clean_v2/external_models --device cuda
+
+python -m experiments.compare_external_sota \
+  --controller <共享TD3检查点> \
+  --capability-model <能力模型检查点> \
+  --pointer-model <指针检查点> \
+  --external-models-dir <含liu_gat_pomo_simpson.pt的目录> \
+  --methods 'GRL-EF(TD3-rollout)' \
+  --skip-large-scale --device cpu \
+  --output-dir Results/comparisons/grl_ef_td3_rollout
+```

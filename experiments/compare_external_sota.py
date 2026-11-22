@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import copy
+from functools import partial
 import json
 from pathlib import Path
 
@@ -26,15 +27,23 @@ import torch
 
 from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
 from Decision.capability.model import CapabilityEnsemble
+from Decision.external import LIU_ROLLOUT_STRATEGY
 from evaluator import _run_episode, evaluate_suite, summarize_records
 from experiments.capability_stage_c.evaluate_stage_c import _ensure_large_scale_suites
-from experiments.scoring import actual_cost, resolve_cost_reference
+from experiments.eval_fingerprint import (
+    invalidate_eval_fingerprint,
+    can_resume_eval,
+    compute_eval_fingerprint,
+    write_eval_fingerprint,
+)
+from experiments.scoring import METRICS, actual_cost, resolve_cost_reference
 from runtime import build_env, load_checkpoint, project_path, write_json
 
 DEFAULT_RANDOM8_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
 DEFAULT_STRUCT8_SUITE = "experiments/decision_pipeline/scenarios/test.json"
 DEFAULT_CALIBRATION = "Results/decision_calibration/pi_a_20_8.json"
 DEFAULT_EXTERNAL_MODELS_DIR = "Results/external_baselines/models"
+TD3_ROLLOUT_METHOD = "GRL-EF(TD3-rollout)"
 
 
 def _load_cost_reference(calibration_path: str | Path) -> dict:
@@ -42,9 +51,62 @@ def _load_cost_reference(calibration_path: str | Path) -> dict:
     return resolve_cost_reference({"weights": [0.25, 0.25, 0.25, 0.25], "scales": cal["scales"]})
 
 
+def _rank_td3_rollouts(env, agent, encoder, cost_ref, routes):
+    """从同一个决策状态仿真每条不同的候选顺序，包含唯一返航段。"""
+    before = {key: getattr(env, key) for key in METRICS}
+    candidates = []
+    for route in dict.fromkeys(routes):
+        def next_target(context):
+            return next((index for index in route if not context["visited"][index]), -1)
+
+        fork, obs, info = env.fork_for_rollout(next_target)
+        try:
+            while info["termination_reason"] is None:
+                action = agent.act(encoder(obs), deterministic=True)
+                obs, _, _, _, info = fork.step(action)
+        finally:
+            fork.close()
+
+        metrics = {key: info[key] - before[key] for key in METRICS}
+        candidates.append({
+            "planned_sequence": [*route, -1],
+            "success": info["success"],
+            "collision": info["collision"],
+            "collision_steps": info["collision_steps"],
+            "num_visited": info["num_visited"],
+            "termination_reason": info["termination_reason"],
+            "control_steps": info["step_count"] - env.step_count,
+            "actual_cost": actual_cost(metrics, cost_ref),
+            **metrics,
+        })
+
+    def selection_key(index):
+        run = candidates[index]
+        return (not run["success"], not (run["success"] and not run["collision"]),
+                -run["num_visited"], run["actual_cost"])
+
+    return {
+        "num_generated": len(routes),
+        "candidates": candidates,
+        "winner_index": min(range(len(candidates)), key=selection_key),
+    }
+
+
+def _bind_td3_rollout_ranker(agent, encoder, cost_ref, env):
+    """仅由独立评估器向选序器绑定共享控制器的仿真重排入口（及忠实原文的全流场 Simpson 回调）。"""
+    env.target_selector.rollout_ranker = partial(_rank_td3_rollouts, env, agent, encoder, cost_ref)
+    if (
+        hasattr(env.target_selector, "set_oracle_flow_fn")
+        and env.target_selector.config.get("oracle_current")
+    ):
+        env.target_selector.set_oracle_flow_fn(
+            lambda x, y, _e=env: _e.get_current_velocity(x, y)
+        )
+
+
 def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dict) -> dict:
     s_succ, mc_succ, j_succ = [], [], []
-    boat_r = float(np.hypot(5.0, 2.5) / 2.0)
+    default_boat_r = float(np.hypot(5.0, 2.5) / 2.0)
     for rec in records:
         rec["actual_cost"] = actual_cost(rec, cost_ref)
         traj_rel = rec.get("trajectory_file")
@@ -52,6 +114,7 @@ def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_
             npz_path = eval_dir / traj_rel
             if npz_path.is_file():
                 traj = np.load(npz_path)["trajectory"]
+                boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
                 s_h, mc, _ = compute_leg_safety(
                     traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                 )
@@ -66,17 +129,36 @@ def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_
 
     dec_sum = summary.get("decision") or {}
     sec_per_dec = dec_sum.get("seconds_per_decision")
-    sec_per_ep = dec_sum.get("planning_seconds_mean")
+    dec_num_ep = dec_sum.get("num_episodes") or summary.get("num_episodes")
+    total_plan_sec = dec_sum.get("planning_seconds")
+    if total_plan_sec is not None and dec_num_ep:
+        sec_per_ep = float(total_plan_sec) / float(dec_num_ep)
+    else:
+        sec_per_ep = dec_sum.get("planning_seconds_mean")
+    dec_per_ep = (
+        float(dec_sum["decision_count"]) / float(dec_num_ep)
+        if "decision_count" in dec_sum and dec_num_ep
+        else None
+    )
     num_wp = max(1, int(records[0]["scene"]["num_waypoints"])) if records and "num_waypoints" in records[0]["scene"] else (
         max(1, len(records[0]["scene"].get("waypoints", []))) if records else 8
     )
     tsr = float(summary["num_visited_mean"]) / float(num_wp)
 
-    # 若为 structured_8，按 order / turn / detour 分组统计
-    subgroups = {}
-    if records and any("category" in r for r in records):
+    # 若为 structured_8，按 order / turn / detour 分组统计（同时兼容 category 字段与 case_id 前缀）
+    def _rec_category(r: dict) -> str | None:
+        if r.get("category"):
+            return str(r["category"])
+        cid = str(r.get("case_id") or "")
         for cat in ("order", "turn", "detour"):
-            sub = [r for r in records if r.get("category") == cat]
+            if cid.startswith(cat):
+                return cat
+        return None
+
+    subgroups = {}
+    if records and any(_rec_category(r) is not None for r in records):
+        for cat in ("order", "turn", "detour"):
+            sub = [r for r in records if _rec_category(r) == cat]
             if not sub:
                 continue
             sub_succ = [r for r in sub if r["success"]]
@@ -105,6 +187,7 @@ def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_
         "success_actual_cost_mean": float(np.mean(j_succ)) if j_succ else None,
         "success_safety_hinge10_mean": float(np.mean(s_succ)) if s_succ else None,
         "success_min_clear_mean": float(np.mean(mc_succ)) if mc_succ else None,
+        "decisions_per_episode": dec_per_ep,
         "seconds_per_decision": sec_per_dec,
         "planning_seconds_per_episode": sec_per_ep,
         "subgroups": subgroups,
@@ -160,7 +243,8 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict]:
     suite_name, method_name, ckpt_path, suite_path, eval_dir_str, decision_cfg, cost_ref, device, resume = job
     torch.set_num_threads(1)
     eval_dir = Path(eval_dir_str)
-    if resume and (eval_dir / "summary.json").is_file() and (eval_dir / "episodes.json").is_file():
+    fp = compute_eval_fingerprint(ckpt_path, suite_path, decision_cfg, cost_ref)
+    if resume and can_resume_eval(eval_dir, fp):
         summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
         records = json.loads((eval_dir / "episodes.json").read_text(encoding="utf-8"))
         return suite_name, method_name, _summarize_records(eval_dir, records, summary, cost_ref)
@@ -168,9 +252,12 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict]:
     suite = json.loads(Path(suite_path).read_text(encoding="utf-8"))
     agent, encoder, _ = load_checkpoint(ckpt_path, device=device)
 
+    invalidate_eval_fingerprint(eval_dir)
     if decision_cfg.get("strategy") == "ext_liu_gat_pomo_oracle":
         summary, records = _evaluate_oracle_liu_suite(agent, encoder, suite, eval_dir, decision_cfg, cost_ref)
     else:
+        prepare_env = (partial(_bind_td3_rollout_ranker, agent, encoder, cost_ref)
+                       if decision_cfg.get("strategy") == LIU_ROLLOUT_STRATEGY else None)
         summary, records = evaluate_suite(
             agent,
             encoder,
@@ -179,7 +266,9 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict]:
             save_trajectories=True,
             decision_config=decision_cfg,
             cost_reference=cost_ref,
+            prepare_env=prepare_env,
         )
+    write_eval_fingerprint(eval_dir, fp)
     return suite_name, method_name, _summarize_records(eval_dir, records, summary, cost_ref)
 
 
@@ -190,10 +279,20 @@ def build_method_configs(
     ext_models_dir: Path,
     cost_ref: dict,
     device: str,
+    collision_threshold: float | None = 0.15,
+    reach_threshold: float | None = 0.45,
+    min_clear_threshold: float | None = -0.5,
+    grl_ef_rollout_model: Path | None = None,
+    external_replan_mode: str = "closed_loop",
 ) -> dict[str, dict]:
     """构建主表与扩展表全部外部基线及我方方法配置。"""
     ens = CapabilityEnsemble.load(cap_model_path, device="cpu")
-    cost_means = list(ens.metadata.get("cost_means", [104.0, 35.0, 61000.0, 1.1, 225.0]))
+    cost_means = list(
+        ens.metadata.get(
+            "planning_score_scales",
+            ens.metadata.get("cost_means", [104.0, 35.0, 61000.0, 1.1, 225.0]),
+        )
+    )
     j_scales = list(cost_ref["scales"]) + [float(cost_means[4])]
 
     ptr_base = {
@@ -213,9 +312,9 @@ def build_method_configs(
         "suffix_dp_threshold": 5,
         "kappa": 1.0,
         "cost_kappa": 0.25,
-        "collision_threshold": 0.15,
-        "reach_threshold": 0.45,
-        "min_clear_threshold": -0.5,
+        "collision_threshold": collision_threshold,
+        "reach_threshold": reach_threshold,
+        "min_clear_threshold": min_clear_threshold,
         "reach_penalty_weight": 2.0,
         "collision_penalty_weight": 1.0,
         "score_scales": cost_means,
@@ -232,9 +331,9 @@ def build_method_configs(
         "max_exact_waypoints": 8,
         "kappa": 1.0,
         "cost_kappa": 0.25,
-        "collision_threshold": 0.15,
-        "reach_threshold": 0.45,
-        "min_clear_threshold": -0.5,
+        "collision_threshold": collision_threshold,
+        "reach_threshold": reach_threshold,
+        "min_clear_threshold": min_clear_threshold,
         "reach_penalty_weight": 2.0,
         "collision_penalty_weight": 1.0,
         "score_scales": cost_means,
@@ -243,10 +342,15 @@ def build_method_configs(
 
     methods: dict[str, dict] = {
         # --- 传统启发式 / 运筹优化类 ---
-        "GA": {"strategy": "ext_ga", "version": 1, "seed": 0},
-        "LKH-3": {"strategy": "ext_lkh3", "version": 1, "seed": 0},
-        "ACO+A*": {"strategy": "ext_aco_astar", "version": 1, "seed": 0},
-        "SFF*": {"strategy": "ext_sff", "version": 1, "seed": 0},
+        "GA": {"strategy": "ext_ga", "version": 1, "replan_mode": external_replan_mode, "seed": 0},
+        "ATSP-k-opt (LKH-style)": {
+            "strategy": "ext_lkh3",
+            "version": 1,
+            "replan_mode": external_replan_mode,
+            "seed": 0,
+        },
+        "ACO+A*": {"strategy": "ext_aco_astar", "version": 1, "replan_mode": external_replan_mode, "seed": 0},
+        "SFF*": {"strategy": "ext_sff", "version": 1, "replan_mode": external_replan_mode, "seed": 0},
         # --- 神经组合优化类 ---
         "AM": {
             "strategy": "ext_am",
@@ -254,6 +358,7 @@ def build_method_configs(
             "model_path": str((ext_models_dir / "am.pt").resolve()),
             "device": device,
             "num_samples": 1,
+            "replan_mode": external_replan_mode,
         },
         "POMO": {
             "strategy": "ext_pomo",
@@ -261,6 +366,7 @@ def build_method_configs(
             "model_path": str((ext_models_dir / "pomo.pt").resolve()),
             "device": device,
             "num_samples": 32,
+            "replan_mode": external_replan_mode,
         },
         "NAR4TSP": {
             "strategy": "ext_nar4tsp",
@@ -268,6 +374,7 @@ def build_method_configs(
             "model_path": str((ext_models_dir / "nar4tsp.pt").resolve()),
             "device": device,
             "num_samples": 1,
+            "replan_mode": external_replan_mode,
         },
         "GRL-EF": {
             "strategy": "ext_liu_gat_pomo",
@@ -275,6 +382,7 @@ def build_method_configs(
             "model_path": str((ext_models_dir / "liu_gat_pomo.pt").resolve()),
             "device": device,
             "num_samples": 32,
+            "replan_mode": external_replan_mode,
         },
         "GRL-EF(Oracle)": {
             "strategy": "ext_liu_gat_pomo_oracle",
@@ -283,6 +391,7 @@ def build_method_configs(
             "device": device,
             "num_samples": 32,
             "oracle_current": True,
+            "replan_mode": external_replan_mode,
         },
         # --- 我方方法组 ---
         "Ours-Greedy(bal3d)": {**ptr_base, "strategy": "pointer_greedy"},
@@ -299,26 +408,56 @@ def build_method_configs(
             "score_scales": j_scales,
         },
     }
+    simpson_default = ext_models_dir / "liu_gat_pomo_simpson.pt"
+    rollout_model = (
+        grl_ef_rollout_model
+        if grl_ef_rollout_model is not None
+        else (simpson_default if simpson_default.is_file() else ext_models_dir / "liu_gat_pomo.pt")
+    )
+    methods[TD3_ROLLOUT_METHOD] = {
+        **methods["GRL-EF"],
+        "strategy": LIU_ROLLOUT_STRATEGY,
+        "model_path": str(rollout_model.resolve()),
+        "oracle_current": True,
+        "replan_mode": "open_loop",
+        "stochastic_sampling": True,
+    }
     return methods
 
 
 def _render_markdown_tables(results: dict[str, dict[str, dict]]) -> str:
-    lines = ["# 外部 SOTA 方法与我方协同进化系统统一对比报告", ""]
+    lines = [
+        "# 外部 SOTA 方法与我方协同进化系统统一对比报告",
+        "",
+        "> 口径说明：`IT/ep (s)` 为单回合累计高层决策耗时（闭环方法累计全回合全部重规划次数，开环方法计入出发前单次规划耗时）；`IT/dec (ms)` 为单次决策平均耗时。",
+        "",
+    ]
     for suite_name, methods in results.items():
         lines.append(f"## {suite_name}")
         lines.append("")
-        lines.append("| Method | SR (%) | CF-SR (%) | CR (%) | TSR (%) | PL (m) | PT (s) | EC (N·s) | Sm (rad²) | J | IT (ms/dec) |")
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append(
+            "| Method | SR (%) | CF-SR (%) | CR (%) | TSR (%) | PL (m) | PT (s) | EC (N·s) | Sm (rad²) | J | IT/ep (s) | IT/dec (ms) |"
+        )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for m, s in methods.items():
             pl = f"{s['success_path_length_mean']:.1f}" if s["success_path_length_mean"] is not None else "N/A"
             pt = f"{s['success_elapsed_time_mean']:.1f}" if s["success_elapsed_time_mean"] is not None else "N/A"
             ec = f"{s['success_energy_proxy_mean']:.0f}" if s["success_energy_proxy_mean"] is not None else "N/A"
             sm = f"{s['success_path_smoothness_mean']:.2f}" if s["success_path_smoothness_mean"] is not None else "N/A"
             jv = f"{s['success_actual_cost_mean']:.3f}" if s["success_actual_cost_mean"] is not None else "N/A"
-            it = f"{s['seconds_per_decision']*1000:.2f}" if s["seconds_per_decision"] is not None else "N/A"
+            it_ep = (
+                f"{s['planning_seconds_per_episode']:.4f}"
+                if s.get("planning_seconds_per_episode") is not None
+                else "N/A"
+            )
+            it_dec = (
+                f"{s['seconds_per_decision']*1000:.2f}"
+                if s.get("seconds_per_decision") is not None
+                else "N/A"
+            )
             lines.append(
                 f"| {m} | {s['success_rate']*100:.1f} | {s['collision_free_success_rate']*100:.1f} | "
-                f"{s['collision_rate']*100:.1f} | {s['tsr']*100:.1f} | {pl} | {pt} | {ec} | {sm} | {jv} | {it} |"
+                f"{s['collision_rate']*100:.1f} | {s['tsr']*100:.1f} | {pl} | {pt} | {ec} | {sm} | {jv} | {it_ep} | {it_dec} |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -330,10 +469,18 @@ def main(argv=None):
     parser.add_argument("--capability-model", required=True, type=Path)
     parser.add_argument("--pointer-model", required=True, type=Path)
     parser.add_argument("--external-models-dir", type=Path, default=Path(DEFAULT_EXTERNAL_MODELS_DIR))
+    parser.add_argument("--grl-ef-rollout-model", type=Path, default=None, help="显式指定 GRL-EF(TD3-rollout) 权重路径")
     parser.add_argument("--calibration", type=Path, default=Path(DEFAULT_CALIBRATION))
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--methods", nargs="+", help=f"只运行指定对照行，可选择 '{TD3_ROLLOUT_METHOD}'")
+    parser.add_argument(
+        "--external-replan-mode",
+        choices=("closed_loop", "open_loop"),
+        default="closed_loop",
+        help="外部基线重规划模式：closed_loop（到点重规划）或 open_loop（按原论文出发前一次性规划）",
+    )
     parser.add_argument("--skip-large-scale", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
@@ -346,17 +493,29 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     cost_ref = _load_cost_reference(args.calibration)
 
+    ctrl_meta = torch.load(ctrl_path, map_location="cpu", weights_only=True).get("metadata", {})
+    ctrl_dec = ctrl_meta.get("decision") or {}
+    grl_rollout_path = (
+        project_path(args.grl_ef_rollout_model).resolve()
+        if args.grl_ef_rollout_model is not None
+        else None
+    )
     all_methods = build_method_configs(
         cap_model_path=cap_path,
         ptr_model_path=ptr_path,
         ext_models_dir=ext_dir,
         cost_ref=cost_ref,
         device=args.device,
+        collision_threshold=ctrl_dec.get("collision_threshold", 0.15),
+        reach_threshold=ctrl_dec.get("reach_threshold", 0.45),
+        min_clear_threshold=ctrl_dec.get("min_clear_threshold", -0.5),
+        grl_ef_rollout_model=grl_rollout_path,
+        external_replan_mode=args.external_replan_mode,
     )
 
     main_method_order = [
         "GA",
-        "LKH-3",
+        "ATSP-k-opt (LKH-style)",
         "ACO+A*",
         "SFF*",
         "AM",
@@ -371,19 +530,26 @@ def main(argv=None):
         "Ours(j_aligned)",
     ]
     scale_method_order = [
-        "LKH-3",
+        "ATSP-k-opt (LKH-style)",
         "POMO",
         "GRL-EF",
         "Ours-Greedy(bal3d)",
         "Ours(bal3d)",
         "Ours(j_aligned)",
     ]
+    if args.methods is not None:
+        unknown = [name for name in args.methods if name not in all_methods]
+        if unknown:
+            parser.error(f"未知对照方法：{', '.join(unknown)}")
+        main_method_order = list(dict.fromkeys(args.methods))
+        scale_method_order = [name for name in main_method_order
+                              if name in scale_method_order or name == TD3_ROLLOUT_METHOD]
 
     suite_jobs_spec: list[tuple[str, str, list[str]]] = [
         ("structured_8", str(project_path(DEFAULT_STRUCT8_SUITE).resolve()), main_method_order),
         ("random_8", str(project_path(DEFAULT_RANDOM8_SUITE).resolve()), main_method_order),
     ]
-    if not args.skip_large_scale:
+    if not args.skip_large_scale and scale_method_order:
         scale_paths = _ensure_large_scale_suites()
         for s_key in ("scale_10", "scale_12", "scale_15"):
             suite_jobs_spec.append((s_key, scale_paths[s_key], scale_method_order))
@@ -407,7 +573,8 @@ def main(argv=None):
             print(
                 f"[{sn:12s}] {mn:22s} | SR={summ['success_rate']*100:5.1f}% CF={summ['collision_free_success_rate']*100:5.1f}% "
                 f"PL={summ['success_path_length_mean'] or 0:6.1f} PT={summ['success_elapsed_time_mean'] or 0:5.1f} "
-                f"J={summ['success_actual_cost_mean'] or 0:.3f} IT={(summ['seconds_per_decision'] or 0)*1000:6.2f}ms",
+                f"J={summ['success_actual_cost_mean'] or 0:.3f} IT/ep={summ.get('planning_seconds_per_episode') or 0:.4f}s "
+                f"IT/dec={(summ['seconds_per_decision'] or 0)*1000:6.2f}ms",
                 flush=True,
             )
     else:
@@ -417,7 +584,8 @@ def main(argv=None):
                 print(
                     f"[{sn:12s}] {mn:22s} | SR={summ['success_rate']*100:5.1f}% CF={summ['collision_free_success_rate']*100:5.1f}% "
                     f"PL={summ['success_path_length_mean'] or 0:6.1f} PT={summ['success_elapsed_time_mean'] or 0:5.1f} "
-                    f"J={summ['success_actual_cost_mean'] or 0:.3f} IT={(summ['seconds_per_decision'] or 0)*1000:6.2f}ms",
+                    f"J={summ['success_actual_cost_mean'] or 0:.3f} IT/ep={summ.get('planning_seconds_per_episode') or 0:.4f}s "
+                    f"IT/dec={(summ['seconds_per_decision'] or 0)*1000:6.2f}ms",
                     flush=True,
                 )
 

@@ -31,6 +31,7 @@ DEFAULT_TRADITIONAL_SETTINGS = {
     "grid_resolution": 2.0,
     "safety_margin": 1.0,
     "nominal_speed": 2.5,
+    "replan_mode": "closed_loop",  # closed_loop（到点重规划）或 open_loop（出发前一次性规划）
     "seed": 0,
     # GA 参数
     "ga_pop_size": 60,
@@ -59,6 +60,10 @@ def resolve_traditional_config(settings=None) -> dict:
         raise ValueError("不支持的外部传统基线配置版本")
     if resolved.get("strategy") not in EXTERNAL_TRADITIONAL_STRATEGIES:
         raise ValueError(f"未知外部传统基线策略：{resolved.get('strategy')}")
+    replan_mode = str(resolved.get("replan_mode", "closed_loop"))
+    if replan_mode not in ("closed_loop", "open_loop"):
+        raise ValueError(f"不支持的 replan_mode：{replan_mode}")
+    resolved["replan_mode"] = replan_mode
     for key in ("grid_resolution", "nominal_speed", "sff_step_size", "sff_connect_radius"):
         val = resolved.get(key)
         if isinstance(val, bool) or not isinstance(val, Number) or not np.isfinite(val) or val <= 0:
@@ -520,6 +525,7 @@ class ExternalTraditionalSelector:
         self._planner = None
         self._path_cache: dict[tuple[tuple[float, float], tuple[float, float]], np.ndarray | None] = {}
         self._pending = None
+        self._open_loop_plan = None
         self._rng = np.random.default_rng(self._base_seed + 1337)
         self._counts = {
             "decision_count": 0,
@@ -579,6 +585,29 @@ class ExternalTraditionalSelector:
         current = np.asarray(context["current"], dtype=np.float64).reshape(2)
         points = np.asarray(context["waypoints"], dtype=np.float64).reshape(-1, 2)
 
+        # Open-loop（原论文静态一次性规划）：出发前锁定完整访问顺序，到点顺序取下一未访点
+        if self.config.get("replan_mode") == "open_loop" and self._open_loop_plan is not None:
+            visited_arr = np.asarray(context["visited"])
+            rem_plan = [int(idx) for idx in self._open_loop_plan if idx >= 0 and not visited_arr[idx]]
+            chosen = rem_plan[0] if rem_plan else -1
+            elapsed = perf_counter() - started
+            self.trace.append(
+                {
+                    "chosen_index": int(chosen),
+                    "planned_sequence": rem_plan + [-1],
+                    "planning_seconds": elapsed,
+                    "tour_score": 0.0,
+                    "step_count": int(context["step_count"]),
+                    "position": pos0.tolist(),
+                    "current": current.tolist(),
+                    "forced_goal": chosen < 0,
+                    "open_loop_cached": True,
+                }
+            )
+            self._pending = (len(self.trace) - 1, [float(context["metrics"][k]) for k in BASE_ENV_METRICS])
+            self._counts["planning_seconds"] += elapsed
+            return int(chosen)
+
         m = len(remaining)
         if m == 0:
             elapsed = perf_counter() - started
@@ -594,6 +623,8 @@ class ExternalTraditionalSelector:
                     "forced_goal": True,
                 }
             )
+            if self.config.get("replan_mode") == "open_loop":
+                self._open_loop_plan = [-1]
             self._pending = (len(self.trace) - 1, [float(context["metrics"][k]) for k in BASE_ENV_METRICS])
             self._counts["decision_count"] += 1
             self._counts["planning_seconds"] += elapsed
@@ -666,6 +697,8 @@ class ExternalTraditionalSelector:
 
         chosen = remaining[seq_local[0] - 1]
         planned = [remaining[u - 1] for u in seq_local] + [-1]
+        if self.config.get("replan_mode") == "open_loop":
+            self._open_loop_plan = [int(x) for x in planned]
         infeas = int(np.sum(feas_mat[start_idx, 1 : m + 1] == 0))
         elapsed = perf_counter() - started
         self.trace.append(

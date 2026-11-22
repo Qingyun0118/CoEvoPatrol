@@ -28,8 +28,9 @@ OMEGA_INDICES = (2, 3, 4)
 DEFAULT_OMEGA = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
 
 SAFETY_MARGIN_D0 = 10.0  # 安全裕度铰链积分截断净空（m）
-RESAMPLE_POINTS = 32  # 轨迹等弧长重采样点数（供阶段 B 轨迹模型复用）
-TRAJ_CHANNELS = 8  # [x_loc, y_loc, cos_dtheta, sin_dtheta, vx_loc, vy_loc, tl_norm, tr_norm]
+TRAJ_FORMAT_VERSION = 2  # 等时间、相对水速与瞬时阶跃保持推力；旧等弧长格式为 v1
+RESAMPLE_POINTS = 32  # 轨迹等时间重采样点数（供阶段 B 轨迹模型复用）
+TRAJ_CHANNELS = 8  # [x_loc, y_loc, cos_dtheta, sin_dtheta, vr_x_loc, vr_y_loc, tl_norm, tr_norm]
 
 VEC_DIM = 23
 GRID_CHANNELS = 3
@@ -484,8 +485,22 @@ def encode_terminal_state(start, target, terminal_state: dict) -> np.ndarray:
     )
 
 
-def decode_terminal_state(start, target, encoded: np.ndarray, current_estimate) -> dict:
-    """将能力模型预测的 7 维局部到达状态还原为世界系虚拟状态字典。"""
+def decode_terminal_state(
+    start,
+    target,
+    encoded: np.ndarray,
+    current_estimate,
+    *,
+    velocity_frame: str = "water",
+) -> dict:
+    """将能力模型预测的 7 维局部到达状态还原为世界系虚拟状态字典。
+
+    Args:
+        velocity_frame: ``"water"``（默认，encoded[2:4] 为相对水流速度，与 encode_terminal_state 一致）
+            或 ``"ground"``（兼容旧版对地速度轨迹，先减去当地流速再得到相对水流速度，避免重复叠加海流）。
+    """
+    if velocity_frame not in ("water", "ground"):
+        raise ValueError(f"不支持的 velocity_frame：{velocity_frame}")
     goal = np.asarray(target, dtype=np.float64).reshape(2)
     _, leg_angle, ex, ey = _leg_frame(np.asarray(start, dtype=np.float64), goal)
     arr = np.asarray(encoded, dtype=np.float64).reshape(TERM_DIM)
@@ -497,11 +512,16 @@ def decode_terminal_state(start, target, encoded: np.ndarray, current_estimate) 
     else:
         cos_dh, sin_dh = 1.0, 0.0
     heading = float((leg_angle + math.atan2(sin_dh, cos_dh)) % (2.0 * math.pi))
-    vr_world = (float(arr[2]) * _SPEED_SCALE) * ex + (float(arr[3]) * _SPEED_SCALE) * ey
-    velocity_r = np.array([vr_world[0], vr_world[1], float(arr[4])], dtype=np.float64)
+    v_world = (float(arr[2]) * _SPEED_SCALE) * ex + (float(arr[3]) * _SPEED_SCALE) * ey
     current = np.asarray(current_estimate, dtype=np.float64).reshape(2)
-    velocity = velocity_r.copy()
-    velocity[:2] += current
+    if velocity_frame == "ground":
+        velocity = np.array([v_world[0], v_world[1], float(arr[4])], dtype=np.float64)
+        velocity_r = velocity.copy()
+        velocity_r[:2] -= current
+    else:
+        velocity_r = np.array([v_world[0], v_world[1], float(arr[4])], dtype=np.float64)
+        velocity = velocity_r.copy()
+        velocity[:2] += current
     left_thrust = float(np.clip(float(arr[5]) * _THRUST_SCALE, -500.0, 1000.0))
     right_thrust = float(np.clip(float(arr[6]) * _THRUST_SCALE, -500.0, 1000.0))
     return {
@@ -523,10 +543,17 @@ def resample_trajectory(
     target,
     dt: float = 0.05,
     num_points: int = RESAMPLE_POINTS,
+    *,
+    velocity_r_substep: np.ndarray | None = None,
+    uniform_time: bool = True,
 ) -> tuple[np.ndarray, float, float]:
-    """按弧长等间距重采样航段轨迹到局部坐标系 (num_points, 8)，供阶段 B 复用。
+    """重采样航段轨迹到局部坐标系 (num_points, 8)，供阶段 B 复用。
 
-    特征列顺序：[x_loc/200, y_loc/200, cos_dtheta, sin_dtheta, vx_loc/5, vy_loc/5, tl/1000, tr/1000]。
+    特征列顺序：[x_loc/200, y_loc/200, cos_dtheta, sin_dtheta, vr_x_loc/5, vr_y_loc/5, tl/1000, tr/1000]。
+    - 当提供 ``velocity_r_substep`` 时，第 4–5 通道严格保存世界系相对水流速度投影到航段系的分量，
+      与 ``encode_terminal_state`` / ``decode_terminal_state`` 物理口径完全一致；
+    - 默认 ``uniform_time=True`` 按等时间重采样，使相邻采样点严格等间隔 ``PT / (num_points - 1)``，
+      确保推力能耗、安全铰链代价与末点偏航角速度积分无时间变形误差。
     同时返回总弧长 (m) 与总时长 (s)。
     """
     traj = np.asarray(traj_xytheta, dtype=np.float64).reshape(-1, 3)
@@ -546,23 +573,33 @@ def resample_trajectory(
         dy = np.diff(y_loc)
         seg = np.hypot(dx, dy)
         arc = np.concatenate([[0.0], np.cumsum(seg)])
-        vx = np.concatenate([[dx[0] / dt], dx / dt])
-        vy = np.concatenate([[dy[0] / dt], dy / dt])
         total_len = float(arc[-1])
         total_time = float((n_raw - 1) * dt)
     else:
         arc = np.zeros(1, dtype=np.float64)
-        vx = np.zeros(1, dtype=np.float64)
-        vy = np.zeros(1, dtype=np.float64)
         total_len = 0.0
         total_time = 0.0
+
+    if velocity_r_substep is not None and len(velocity_r_substep) == n_raw:
+        vr_arr = np.asarray(velocity_r_substep, dtype=np.float64).reshape(n_raw, -1)[:, :2]
+        vx = vr_arr @ ex
+        vy = vr_arr @ ey
+    elif n_raw > 1:
+        vx = np.concatenate([[dx[0] / dt], dx / dt])
+        vy = np.concatenate([[dy[0] / dt], dy / dt])
+    else:
+        vx = np.zeros(1, dtype=np.float64)
+        vy = np.zeros(1, dtype=np.float64)
 
     if thrusts_substep is not None and len(thrusts_substep) == n_raw:
         th = np.asarray(thrusts_substep, dtype=np.float64).reshape(n_raw, 2)
     else:
         th = np.zeros((n_raw, 2), dtype=np.float64)
 
-    if total_len > 1e-6 and n_raw > 1:
+    if n_raw > 1 and uniform_time:
+        s_grid = np.linspace(0.0, float(n_raw - 1), num_points, dtype=np.float64)
+        src_axis = np.arange(n_raw, dtype=np.float64)
+    elif total_len > 1e-6 and n_raw > 1:
         s_grid = np.linspace(0.0, total_len, num_points, dtype=np.float64)
         src_axis = arc
     elif n_raw > 1:
@@ -578,8 +615,17 @@ def resample_trajectory(
     itheta = np.interp(s_grid, src_axis, unwrapped)
     ivx = np.interp(s_grid, src_axis, vx)
     ivy = np.interp(s_grid, src_axis, vy)
-    itl = np.interp(s_grid, src_axis, th[:, 0])
-    itr = np.interp(s_grid, src_axis, th[:, 1])
+    if n_raw > 1 and uniform_time and num_points >= 2:
+        # 推力为分段常值阶跃保持：按瞬时右连续阶跃查表采样，保证末点 th[-1] 严格等于真实瞬时到达推力
+        # （能耗代理 EC 由自编码器第 5 标量直接保真编码环境真实绝对推力积分，不再由有符号推力近似反推）
+        step_idx = np.clip(np.ceil(s_grid).astype(np.int64), 0, n_raw - 1)
+        step_idx[0] = 0
+        step_idx[-1] = n_raw - 1
+        itl = th[step_idx, 0]
+        itr = th[step_idx, 1]
+    else:
+        itl = np.interp(s_grid, src_axis, th[:, 0])
+        itr = np.interp(s_grid, src_axis, th[:, 1])
 
     out = np.stack(
         [

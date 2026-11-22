@@ -12,16 +12,19 @@
    - ext_nar4tsp: Xiao et al. 非自回归边热图 TSP 模型
    - ext_liu_gat_pomo: Yue Liu et al. (2026) 边特征融合 GAT + POMO + K=32 重排（默认严守当地海流边界）
    - ext_liu_gat_pomo_oracle: 同上，开放论文原版全局三点 Simpson 海流采样的消融对照版
+   - ext_liu_gat_pomo_rollout: 同上生成当地海流候选，用共享控制器在仿真副本中重排
 """
 
 from __future__ import annotations
 
 EXTERNAL_TRADITIONAL_STRATEGIES = ("ext_ga", "ext_lkh3", "ext_aco_astar", "ext_sff")
+LIU_ROLLOUT_STRATEGY = "ext_liu_gat_pomo_rollout"
 EXTERNAL_NEURAL_STRATEGIES = (
     "ext_am",
     "ext_pomo",
     "ext_nar4tsp",
     "ext_liu_gat_pomo",
     "ext_liu_gat_pomo_oracle",
+    LIU_ROLLOUT_STRATEGY,
 )
 EXTERNAL_ALL_STRATEGIES = EXTERNAL_TRADITIONAL_STRATEGIES + EXTERNAL_NEURAL_STRATEGIES

@@ -27,6 +27,12 @@ import torch
 from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
+from experiments.eval_fingerprint import (
+    invalidate_eval_fingerprint,
+    can_resume_eval,
+    compute_eval_fingerprint,
+    write_eval_fingerprint,
+)
 from experiments.scenes import load_or_create_suite
 from experiments.scoring import actual_cost, resolve_cost_reference
 from runtime import json_value, load_checkpoint, project_path, write_json
@@ -105,7 +111,7 @@ def _ensure_large_scale_suites() -> dict[str, str]:
 
 def _augment_records(eval_dir: Path, records: list[dict], cost_ref: dict) -> dict:
     s_succ, mc_succ, j_succ = [], [], []
-    boat_r = float(np.hypot(5.0, 2.5) / 2.0)
+    default_boat_r = float(np.hypot(5.0, 2.5) / 2.0)
     for rec in records:
         rec["actual_cost"] = actual_cost(rec, cost_ref)
         if "safety_hinge10" not in rec or "min_clear" not in rec:
@@ -114,6 +120,7 @@ def _augment_records(eval_dir: Path, records: list[dict], cost_ref: dict) -> dic
                 npz_path = eval_dir / traj_rel
                 if npz_path.is_file():
                     traj = np.load(npz_path)["trajectory"]
+                    boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
                     s_h, mc, _ = compute_leg_safety(
                         traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                     )
@@ -197,7 +204,8 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict, list[dict]]:
     suite_name, preset_name, ckpt_path, suite_path, eval_dir_str, decision_cfg, cost_ref, device, resume = job
     torch.set_num_threads(1)
     eval_dir = Path(eval_dir_str)
-    if resume and (eval_dir / "summary.json").is_file() and (eval_dir / "episodes.json").is_file():
+    fp = compute_eval_fingerprint(ckpt_path, suite_path, decision_cfg, cost_ref)
+    if resume and can_resume_eval(eval_dir, fp):
         summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
         records = json.loads((eval_dir / "episodes.json").read_text(encoding="utf-8"))
         summ = _summarize(eval_dir, records, summary, cost_ref)
@@ -206,6 +214,7 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict, list[dict]]:
 
     suite = json.loads(Path(suite_path).read_text(encoding="utf-8"))
     agent, encoder, _ = load_checkpoint(ckpt_path, device=device)
+    invalidate_eval_fingerprint(eval_dir)
     summary, records = evaluate_suite(
         agent,
         encoder,
@@ -217,6 +226,7 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict, list[dict]]:
     )
     summ = _summarize(eval_dir, records, summary, cost_ref)
     write_json(eval_dir / "episodes.json", records)
+    write_eval_fingerprint(eval_dir, fp)
     return suite_name, preset_name, summ, records
 
 

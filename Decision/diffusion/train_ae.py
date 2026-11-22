@@ -17,6 +17,7 @@ from Decision.capability.train import _roc_auc, _spearman_corr
 from runtime import json_value, project_path, resolve_device, write_json
 
 from .autoencoder import TrajectoryAutoencoder, evaluate_decoded_from_grid, pack_traj_scalars
+from .schema import training_trajectory_schema
 
 
 def _ae_loss(
@@ -33,9 +34,17 @@ def _ae_loss(
     loss_cs = F.mse_loss(traj_rec[:, :, 2:4], traj_gt[:, :, 2:4])
     loss_end_cs = F.mse_loss(traj_rec[:, -1, 2:4], traj_gt[:, -1, 2:4])
     loss_vel = F.smooth_l1_loss(traj_rec[:, :, 4:6], traj_gt[:, :, 4:6], beta=0.1)
+    loss_end_vel = F.smooth_l1_loss(traj_rec[:, -1, 4:6], traj_gt[:, -1, 4:6], beta=0.05)
     loss_th = F.smooth_l1_loss(traj_rec[:, :, 6:8], traj_gt[:, :, 6:8], beta=0.1)
-    # 航段标量重建：[log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5)] + reached BCE
-    loss_sc = F.smooth_l1_loss(scalar_rec[:, :3], scalar_gt[:, :3], beta=0.1)
+    loss_end_th = F.smooth_l1_loss(traj_rec[:, -1, 6:8], traj_gt[:, -1, 6:8], beta=0.05)
+    # 航段标量重建：[log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5)] + reached BCE (+ v2 精确 log1p(EC/50000))
+    if scalar_gt.shape[-1] >= 5:
+        cont_rec = torch.cat([scalar_rec[:, :3], scalar_rec[:, 4:5]], dim=-1)
+        cont_gt = torch.cat([scalar_gt[:, :3], scalar_gt[:, 4:5]], dim=-1)
+    else:
+        cont_rec = scalar_rec[:, :3]
+        cont_gt = scalar_gt[:, :3]
+    loss_sc = F.smooth_l1_loss(cont_rec, cont_gt, beta=0.1)
     loss_rc = F.binary_cross_entropy_with_logits(scalar_rec[:, 3], scalar_gt[:, 3])
     # 温和隐空间正则，避免隐向量尺度爆炸，便于后续扩散模型拟合
     loss_reg = torch.mean(z * z)
@@ -46,7 +55,9 @@ def _ae_loss(
         + 2.0 * loss_cs
         + 1.5 * loss_end_cs
         + 1.0 * loss_vel
+        + 1.0 * loss_end_vel
         + 1.5 * loss_th
+        + 1.5 * loss_end_th
         + 2.0 * loss_sc
         + 0.5 * loss_rc
         + 1e-4 * loss_reg
@@ -81,6 +92,7 @@ def train_autoencoder(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = json.loads((ds_dir / "manifest.json").read_text(encoding="utf-8"))
+    schema = training_trajectory_schema(manifest.get("config", {}))
     raw = np.load(ds_dir / manifest["dataset_file"])
     traj_all = raw["traj"].astype(np.float32)
     scalars_all = pack_traj_scalars(raw["traj_scalars"], raw["costs"], raw["reached"])
@@ -167,11 +179,14 @@ def train_autoencoder(
     )
     end_h_deg = float(np.median(np.degrees(np.arccos(end_cos))))
 
+    use_astar = bool(manifest.get("config", {}).get("use_astar", True))
     ev = evaluate_decoded_from_grid(
         rec_tr_np[:, None, :, :],
         rec_sc_np[:, None, :],
         raw["vec"][ca_idx, 0] * 200.0,
         raw["grid"][ca_idx, 0],
+        use_astar=use_astar,
+        traj_resampling=schema["traj_resampling"],
     )
     rec_costs = ev["costs_samples"][:, 0, :]
     true_costs = raw["costs"][ca_idx]
@@ -188,6 +203,7 @@ def train_autoencoder(
     meta = {
         "source_checkpoint": manifest["source_checkpoint"],
         "dataset_dir": str(ds_dir),
+        **schema,
         "best_val_loss": float(best_val),
         "cal_ade_m": ade_m,
         "cal_fde_m": fde_m,

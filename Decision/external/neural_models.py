@@ -177,7 +177,9 @@ class OpenAttentionTSPNet(nn.Module):
         num_samples: int = 1,
         greedy: bool = False,
         first_step_diverse: bool = False,
+        pomo_greedy_prefix: bool = False,
         temperature: float = 1.0,
+        generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
         """并行解码 num_samples 条开放路径（覆盖所有中间途径点 1..M）。
 
@@ -254,17 +256,23 @@ class OpenAttentionTSPNet(nn.Module):
             probs = torch.exp(log_probs)
             ent = -(probs * log_probs.clamp(min=-1e4)).sum(dim=-1)
 
+            sample_ids = torch.arange(k_samples, device=device)[None, :].expand(bsz, k_samples).reshape(bk)
             if step_t == 0 and first_step_diverse and k_samples >= m:
                 # 开放变体 POMO 首步全覆盖：前 m 路强制覆盖全部首节点 1..M，其余路按分布采样
-                sample_ids = torch.arange(k_samples, device=device)[None, :].expand(bsz, k_samples).reshape(bk)
                 forced_mask = sample_ids < m
-                sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                sampled = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
                 forced_nodes = (sample_ids % m) + 1
                 nxt_idx = torch.where(forced_mask, forced_nodes, sampled)
             elif greedy:
                 nxt_idx = torch.argmax(logits, dim=-1)
+            elif first_step_diverse and pomo_greedy_prefix and k_samples >= m:
+                # 标准 POMO 混合解码：前 m 条多起点轨迹在后续步走确定性贪心，其余 K-m 条用局部生成器采样
+                greedy_mask = sample_ids < m
+                greedy_idx = torch.argmax(logits, dim=-1)
+                sampled_idx = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+                nxt_idx = torch.where(greedy_mask, greedy_idx, sampled_idx)
             else:
-                nxt_idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
+                nxt_idx = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
             chosen_lp = log_probs[batch_ar, nxt_idx]
             log_prob_sum = log_prob_sum + chosen_lp

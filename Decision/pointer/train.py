@@ -177,10 +177,12 @@ def collect_dream_dataset(
                     fv_pad[:m] = g.first_viol
                     fs_pad[:m] = g.first_score.astype(np.float32)
 
-                    q_raw = np.array(
-                        [float(b_by_f[j][1]) + 25.0 * float(b_by_f[j][0]) for j in range(m)],
-                        dtype=np.float64,
-                    )
+                    viols_arr = np.array([float(b_by_f[j][0]) for j in range(m)], dtype=np.float64)
+                    scores_arr = np.array([float(b_by_f[j][1]) for j in range(m)], dtype=np.float64)
+                    # 动态保证违规惩罚严格大于当前图全部候选的代价跨度，使 q_raw 排序与专家词典序 (viol, score) 100% 同序
+                    score_span = float(np.max(scores_arr) - np.min(scores_arr)) if m > 1 else 0.0
+                    viol_penalty = max(25.0, score_span + 5.0)
+                    q_raw = scores_arr + viol_penalty * viols_arr
                     q_min = float(np.min(q_raw))
                     qd_pad[:m] = (q_raw - q_min).astype(np.float32)
 
@@ -202,35 +204,35 @@ def collect_dream_dataset(
 
                 record_sample(graph0, base_ctx, best_first, best_by_first)
 
-                # 在梦境中沿专家轨迹随机前推到 1~2 个中途跨航段状态（带真实预测到达初速/航向/推力）
+                # 在梦境中沿专家轨迹逐步推演到 1~2 个中途跨航段状态（保证每段前驱状态与几何走廊起点严格一致）
                 seq_wp = [graph0.remaining[idx] for idx in planned[:-1]]
                 if len(seq_wp) >= 4:
-                    step_choices = [int(rng.integers(1, len(seq_wp) - 1))]
+                    step_choices = {int(rng.integers(1, len(seq_wp) - 1))}
                     if len(seq_wp) >= 9:
-                        s2 = int(rng.integers(2, len(seq_wp) - 2))
-                        if s2 not in step_choices:
-                            step_choices.append(s2)
+                        step_choices.add(int(rng.integers(2, len(seq_wp) - 2)))
+                    max_k = max(step_choices)
                     points_all = np.asarray(base_ctx["waypoints"], dtype=np.float64)
-                    for k_step in sorted(step_choices):
-                        prev_pos = (
-                            np.asarray(base_ctx["position"], dtype=np.float64)
-                            if k_step == 1
-                            else points_all[seq_wp[k_step - 2]]
-                        )
+                    current_loc = np.asarray(base_ctx["current"], dtype=np.float64)
+                    st_roll = copy.deepcopy(base_ctx)
+                    for k_step in range(1, max_k + 1):
+                        prev_pos = np.asarray(st_roll["position"], dtype=np.float64)
                         curr_wp = seq_wp[k_step - 1]
                         curr_pos = points_all[curr_wp]
                         rp_prev, gr_prev = pair_geom(prev_pos, curr_pos)
-                        vec_prev = extract_leg_vector(base_ctx, curr_pos, obstacles, map_size, boat_r, rp_prev, use_astar=use_astar)
+                        vec_prev = extract_leg_vector(
+                            st_roll, curr_pos, obstacles, map_size, boat_r, rp_prev, use_astar=use_astar
+                        )
                         pred_prev = ensemble.predict(vec_prev[None, :], gr_prev[None, :], kappa=1.0)
-                        current_loc = np.asarray(base_ctx["current"], dtype=np.float64)
-                        st_mid = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)
+                        st_roll = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)
+                        if k_step not in step_choices:
+                            continue
 
                         visited_mid = np.zeros(int(n_wp), dtype=np.int8)
                         for v_wp in seq_wp[:k_step]:
                             visited_mid[v_wp] = 1
                         ctx_mid = {
                             **base_ctx,
-                            **st_mid,
+                            **st_roll,
                             "visited": visited_mid,
                             "step_count": int(k_step * 70),
                         }

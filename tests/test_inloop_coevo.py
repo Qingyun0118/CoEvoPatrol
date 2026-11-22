@@ -68,7 +68,9 @@ class TestInLoopCoEvolution(unittest.TestCase):
 
         ens = _make_dummy_ensemble()
         cfg = resolve_coevo_settings({"cap_update_epochs": 2, "ptr_update_epochs": 2}, is_smoke=True)
-        cap_rep = _incremental_update_capability(ens, buf, cfg, generation=1, device=torch.device("cpu"))
+        cap_rep = _incremental_update_capability(
+            ens, buf, cfg, generation=1, device=torch.device("cpu"), is_smoke=True
+        )
         self.assertEqual(cap_rep["generation"], 1)
         self.assertEqual(len(cap_rep["new_cost_means"]), 5)
         self.assertIn("elapsed_time", cap_rep["pre_sync"]["costs"])
@@ -141,10 +143,16 @@ class TestInLoopCoEvolution(unittest.TestCase):
             history = json.loads((run_dir / "coevolution_history.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(len(history), 1)
 
-            # 检验保存的 best.pt 可以被 runtime.load_checkpoint 独立恢复
+            # 检验保存的 best.pt 与代际检查点可以被独立恢复且满足 R9 / R10 约束
             _, _, meta = load_checkpoint(run_dir / "models" / "best.pt", device="cpu")
             self.assertEqual(meta["decision"]["strategy"], "pointer_tour")
-            self.assertGreaterEqual(meta["coevolution_generation"], 1)
+            self.assertIsNotNone(meta.get("best_val_step"))
+            self.assertGreaterEqual(meta["global_step"], 0)
+
+            _, _, meta_g0 = load_checkpoint(run_dir / "generations" / "gen_00" / "controller.pt", device="cpu")
+            self.assertIn("gen_00", meta_g0["decision"]["model_path"])
+            self.assertIn("gen_00", meta_g0["decision"]["pointer_model_path"])
+            self.assertIsNotNone(meta_g0["decision"].get("model_sha256"))
 
 
 if __name__ == "__main__":

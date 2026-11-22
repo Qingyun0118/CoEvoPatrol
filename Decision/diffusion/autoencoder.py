@@ -1,7 +1,7 @@
 """阶段 B 轨迹自编码器（Enc / Dec）与解码轨迹的解析物理代价评估。
 
-输入轨迹为阶段 A 已落盘的局部对齐 32 点序列 (32, 8) 以及 4 维航段标量：
-  [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached_flag]
+输入轨迹为阶段 A 已落盘的局部对齐 32 点序列 (32, 8) 以及 5 维航段标量：
+  [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached_flag, log1p(EC/50000)]
 训练完成后冻结权重，保证隐空间 z 的几何与物理语义在整个扩散与规划流程中保持稳定。
 """
 
@@ -23,31 +23,43 @@ from Decision.capability.features import (
     TRAJ_CHANNELS,
     obstacle_array,
 )
+from .schema import require_uniform_time, trajectory_schema
 
-SCALAR_DIM = 4  # [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached_logit]
+SCALAR_DIM = 5  # [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached_logit, log1p(EC/50000)]
 _PL_SCALE = 150.0
 _PT_SCALE = 75.0
 _SM_SCALE = 2.5
+_EC_SCALE = 50000.0
 _DIST_SCALE = 200.0
 _SPEED_SCALE = 5.0
 _THRUST_SCALE = 1000.0
 
 
-def pack_traj_scalars(traj_scalars: np.ndarray, costs: np.ndarray, reached: np.ndarray) -> np.ndarray:
-    """将真实航段标量打包为自编码器目标 (N, 4)：[log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached]。"""
+def pack_traj_scalars(
+    traj_scalars: np.ndarray,
+    costs: np.ndarray,
+    reached: np.ndarray,
+    *,
+    include_ec: bool = True,
+) -> np.ndarray:
+    """将真实航段标量打包为自编码器目标：
+    v2 (include_ec=True, 5维): [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reached, log1p(EC/50000)]；
+    v1 (include_ec=False, 4维): 兼容旧版检查点。
+    """
     pl = np.maximum(np.asarray(traj_scalars[:, 0], dtype=np.float32), 0.0)
     pt = np.maximum(np.asarray(traj_scalars[:, 1], dtype=np.float32), 0.0)
+    ec = np.maximum(np.asarray(costs[:, 2], dtype=np.float32), 0.0)
     sm = np.maximum(np.asarray(costs[:, 3], dtype=np.float32), 0.0)
     rc = np.asarray(reached, dtype=np.float32)
-    return np.stack(
-        [
-            np.log1p(pl / _PL_SCALE),
-            np.log1p(pt / _PT_SCALE),
-            np.log1p(sm / _SM_SCALE),
-            rc,
-        ],
-        axis=1,
-    ).astype(np.float32)
+    cols = [
+        np.log1p(pl / _PL_SCALE),
+        np.log1p(pt / _PT_SCALE),
+        np.log1p(sm / _SM_SCALE),
+        rc,
+    ]
+    if include_ec:
+        cols.append(np.log1p(ec / _EC_SCALE))
+    return np.stack(cols, axis=1).astype(np.float32)
 
 
 class _ResConv1dBlock(nn.Module):
@@ -66,9 +78,9 @@ class _ResConv1dBlock(nn.Module):
 
 
 class TrajectoryAutoencoder(nn.Module):
-    """把 32 点航段轨迹与 4 维标量压缩为定长隐向量 z（默认 24 维）。"""
+    """把 32 点航段轨迹与航段标量（v2 为 5 维，含精确 EC）压缩为定长隐向量 z（默认 24 维）。"""
 
-    VERSION = 1
+    VERSION = 2
 
     def __init__(
         self,
@@ -112,7 +124,7 @@ class TrajectoryAutoencoder(nn.Module):
             nn.Linear(192, self.latent_dim),
         )
 
-        # 解码器：z -> 特征图 (B, 128, 4) -> 上采样 3 次回 (B, 8, 32) + 4 维标量头
+        # 解码器：z -> 特征图 (B, 128, 4) -> 上采样 3 次回 (B, 8, 32) + 航段标量头
         self.dec_fc = nn.Sequential(
             nn.Linear(self.latent_dim, 192),
             nn.LayerNorm(192),
@@ -144,13 +156,13 @@ class TrajectoryAutoencoder(nn.Module):
         )
 
     def encode(self, traj: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
-        """输入 traj (B, 32, 8) 与 scalars (B, 4)，输出隐向量 z (B, latent_dim)。"""
+        """输入 traj (B, 32, 8) 与 scalars (B, scalar_dim)，输出隐向量 z。"""
         h_seq = self.enc_conv(traj.transpose(1, 2)).flatten(1)
         h_sc = self.enc_scalar(scalars)
         return self.enc_fc(torch.cat([h_seq, h_sc], dim=-1))
 
     def decode(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """将隐向量 z 还原为 (traj_rec (B, 32, 8), scalar_rec (B, 4))。"""
+        """将隐向量 z 还原为 (traj_rec (B, 32, 8), scalar_rec (B, scalar_dim))。"""
         bsz = z.shape[0]
         feat_len = self.traj_len // 8
         h = self.dec_fc(z).view(bsz, self.base_channels * 2, feat_len)
@@ -170,6 +182,10 @@ class TrajectoryAutoencoder(nn.Module):
     def save(self, path: str | Path, metadata: dict | None = None) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        meta = copy.deepcopy(metadata or {})
+        meta.update(trajectory_schema(meta, default_version=2 if self.scalar_dim == 5 else 1))
+        if meta["traj_format_version"] == 2 and self.scalar_dim != 5:
+            raise ValueError("轨迹格式 v2 必须包含 5 维标量（含独立 EC）")
         payload = {
             "version": self.VERSION,
             "arch": {
@@ -180,7 +196,7 @@ class TrajectoryAutoencoder(nn.Module):
                 "base_channels": self.base_channels,
             },
             "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
-            "metadata": copy.deepcopy(metadata or {}),
+            "metadata": meta,
         }
         torch.save(payload, target)
         return target
@@ -188,7 +204,7 @@ class TrajectoryAutoencoder(nn.Module):
     @classmethod
     def load(cls, path: str | Path, device: str | torch.device = "cpu") -> tuple["TrajectoryAutoencoder", dict]:
         payload = torch.load(Path(path), map_location="cpu", weights_only=True)
-        if payload.get("version") != cls.VERSION:
+        if payload.get("version") not in (1, cls.VERSION):
             raise ValueError(f"不支持的轨迹自编码器版本：{payload.get('version')}")
         arch = payload["arch"]
         model = cls(
@@ -200,7 +216,11 @@ class TrajectoryAutoencoder(nn.Module):
         )
         model.load_state_dict(payload["state_dict"])
         model.to(device).eval()
-        return model, copy.deepcopy(payload.get("metadata", {}))
+        meta = copy.deepcopy(payload.get("metadata", {}))
+        meta.update(trajectory_schema(meta, default_version=int(payload["version"])))
+        if meta["traj_format_version"] == 2 and model.scalar_dim != 5:
+            raise ValueError("轨迹格式 v2 必须包含 5 维标量（含独立 EC）")
+        return model, meta
 
 
 def _point_to_segments_min_clear(
@@ -251,12 +271,13 @@ def evaluate_decoded_trajectories(
     *,
     d0: float = SAFETY_MARGIN_D0,
     reach_dist_tol: float = 8.0,
+    traj_resampling: str = "uniform_time",
 ) -> dict[str, np.ndarray]:
     """从解码后的 K 条轨迹直接解析计算 5 项物理代价、障碍碰撞、净空与到达状态。
 
     Args:
         traj_rec: (B, K, 32, 8) 局部对齐坐标系解码轨迹。
-        scalar_rec: (B, K, 4) 解码标量 [log1p(PL/150), log1p(PT/75), log1p(S_sm/2.5), reach_logit]。
+        scalar_rec: (B, K, 5)，末项为 log1p(EC/50000)；兼容旧版 4 维标量。
         starts: (B, 2) 世界系起点。
         targets: (B, 2) 世界系目标点。
         obstacles: 障碍列表（同一场景共享）或长度为 B 的障碍列表。
@@ -271,6 +292,7 @@ def evaluate_decoded_trajectories(
         - world_xy: (B, K, 32, 2)
         - term_samples: (B, K, 7) 航段对齐系下末点状态 [cos, sin, vx/5, vy/5, yaw_rate_est, tl/1000, tr/1000]
     """
+    require_uniform_time(traj_resampling)
     tr = np.asarray(traj_rec, dtype=np.float32)
     sc = np.asarray(scalar_rec, dtype=np.float32)
     st = np.asarray(starts, dtype=np.float64).reshape(-1, 2)
@@ -294,10 +316,15 @@ def evaluate_decoded_trajectories(
     pl = _PL_SCALE * np.expm1(np.clip(sc[:, :, 0], 0.0, 5.0))
     pt = _PT_SCALE * np.expm1(np.clip(sc[:, :, 1], 0.0, 5.0))
     s_sm = _SM_SCALE * np.expm1(np.clip(sc[:, :, 2], 0.0, 6.0))
-    # EC = 平均绝对推力之和 * 航行时间（已在数据集上验证 r = 0.9903）
-    tl = np.clip(tr[:, :, :, 6], -0.5, 1.0) * _THRUST_SCALE
-    tr_th = np.clip(tr[:, :, :, 7], -0.5, 1.0) * _THRUST_SCALE
-    ec = np.mean(np.abs(tl) + np.abs(tr_th), axis=-1) * pt
+    seg_dt = pt[:, :, None] / float(max(t_len - 1, 1))
+    if sc.shape[-1] >= 5:
+        # v2 精确绝对推力积分标量：彻底消除推力反向时“先平均再取绝对值”的低估偏差
+        ec = _EC_SCALE * np.expm1(np.clip(sc[:, :, 4], 0.0, 6.0))
+    else:
+        # 兼容 v1 旧版 4 标量检查点
+        tl = np.clip(tr[:, :, :, 6], -0.5, 1.0) * _THRUST_SCALE
+        tr_th = np.clip(tr[:, :, :, 7], -0.5, 1.0) * _THRUST_SCALE
+        ec = np.mean(np.abs(tl) + np.abs(tr_th), axis=-1) * pt
 
     # 3. 几何解析障碍净空、碰撞与 S_hinge10
     if isinstance(obstacles, list) and len(obstacles) == bsz and (len(obstacles) > 0 and isinstance(obstacles[0], list)):
@@ -313,8 +340,7 @@ def evaluate_decoded_trajectories(
         seg_clears, min_clears = _point_to_segments_min_clear(world_xy, obs_arr)
 
     coll_samples = (min_clears <= 0.0).astype(np.float32)
-    # 沿 31 段按等时间权重近似铰链积分：sum_s max(0, d0 - clear_s)^2 * (PT / 31)
-    seg_dt = pt[:, :, None] / float(t_len - 1)
+    # 等时间重采样下每段精确时长为 PT / (T - 1)
     s_hinge10 = np.sum(np.maximum(0.0, float(d0) - seg_clears) ** 2 * seg_dt, axis=-1).astype(np.float32)
 
     costs_samples = np.stack([pl, pt, ec, s_sm, s_hinge10], axis=-1).astype(np.float32)
@@ -361,12 +387,15 @@ def evaluate_decoded_from_grid(
     *,
     d0: float = SAFETY_MARGIN_D0,
     reach_dist_tol: float = 8.0,
+    use_astar: bool = True,
+    traj_resampling: str = "uniform_time",
 ) -> dict[str, np.ndarray]:
     """在离线数据集（仅含走廊障碍栅格 grid[0]，无世界系障碍列表）上解析评估解码轨迹。
 
-    使用双线性插值从 grid[0] 还原沿轨迹净空 clear = 15*(1 - occ)，经实测在真实轨迹上
-    min_clear 秩相关 0.978、碰撞 AUC 0.972、S_hinge10 秩相关 0.955。
+    使用双线性插值从 grid[0] 还原沿轨迹净空 clear = 15*(1 - occ)，并按 use_astar 匹配横向走廊宽度
+    （use_astar=True 为 ±35 m，use_astar=False 为 ±40 m）。
     """
+    require_uniform_time(traj_resampling)
     tr = np.asarray(traj_rec, dtype=np.float32)
     sc = np.asarray(scalar_rec, dtype=np.float32)
     lengths = np.asarray(leg_lengths, dtype=np.float64).reshape(-1)
@@ -379,8 +408,9 @@ def evaluate_decoded_from_grid(
     l_eff = np.maximum(lengths, 20.0)[:, None, None]
     u_min = -0.15 * l_eff
     u_max = 1.15 * l_eff
+    half_w = 35.0 if use_astar else 40.0
     fu = (x_loc - u_min) / (u_max - u_min) * 31.0
-    fv = (y_loc + 35.0) / 70.0 * 15.0
+    fv = (y_loc + half_w) / (2.0 * half_w) * 15.0
     inside = (fu >= 0.0) & (fu <= 31.0) & (fv >= 0.0) & (fv <= 15.0)
     fu_c = np.clip(fu, 0.0, 30.999)
     fv_c = np.clip(fv, 0.0, 14.999)
@@ -403,10 +433,14 @@ def evaluate_decoded_from_grid(
     pl = _PL_SCALE * np.expm1(np.clip(sc[:, :, 0], 0.0, 5.0))
     pt = _PT_SCALE * np.expm1(np.clip(sc[:, :, 1], 0.0, 5.0))
     s_sm = _SM_SCALE * np.expm1(np.clip(sc[:, :, 2], 0.0, 6.0))
-    tl = np.clip(tr[:, :, :, 6], -0.5, 1.0) * _THRUST_SCALE
-    tr_th = np.clip(tr[:, :, :, 7], -0.5, 1.0) * _THRUST_SCALE
-    ec = np.mean(np.abs(tl) + np.abs(tr_th), axis=-1) * pt
-    s_hinge10 = (np.sum(np.maximum(0.0, float(d0) - clear_pts) ** 2, axis=-1) * (pt / float(t_len))).astype(np.float32)
+    if sc.shape[-1] >= 5:
+        ec = _EC_SCALE * np.expm1(np.clip(sc[:, :, 4], 0.0, 6.0))
+    else:
+        tl = np.clip(tr[:, :, :, 6], -0.5, 1.0) * _THRUST_SCALE
+        tr_th = np.clip(tr[:, :, :, 7], -0.5, 1.0) * _THRUST_SCALE
+        ec = np.mean(np.abs(tl) + np.abs(tr_th), axis=-1) * pt
+    seg_clears = np.minimum(clear_pts[:, :, :-1], clear_pts[:, :, 1:])
+    s_hinge10 = (np.sum(np.maximum(0.0, float(d0) - seg_clears) ** 2, axis=-1) * (pt / float(max(t_len - 1, 1)))).astype(np.float32)
     costs_samples = np.stack([pl, pt, ec, s_sm, s_hinge10], axis=-1).astype(np.float32)
 
     reach_logit = np.clip(sc[:, :, 3], -12.0, 12.0)

@@ -23,6 +23,12 @@ import torch
 from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
+from experiments.eval_fingerprint import (
+    invalidate_eval_fingerprint,
+    can_resume_eval,
+    compute_eval_fingerprint,
+    write_eval_fingerprint,
+)
 from experiments.scoring import actual_cost, resolve_cost_reference
 from runtime import load_checkpoint, project_path, write_json
 
@@ -38,7 +44,7 @@ def _load_cost_reference(calibration_path: str | Path) -> dict:
 
 def _summarize(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dict) -> dict:
     s_succ, mc_succ, j_succ = [], [], []
-    boat_r = float(np.hypot(5.0, 2.5) / 2.0)
+    default_boat_r = float(np.hypot(5.0, 2.5) / 2.0)
     for rec in records:
         rec["actual_cost"] = actual_cost(rec, cost_ref)
         traj_rel = rec.get("trajectory_file")
@@ -46,6 +52,7 @@ def _summarize(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dic
             npz_path = eval_dir / traj_rel
             if npz_path.is_file():
                 traj = np.load(npz_path)["trajectory"]
+                boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
                 s_h, mc, _ = compute_leg_safety(
                     traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                 )
@@ -79,13 +86,15 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict]:
     suite_name, preset_name, ckpt_path, suite_path, eval_dir_str, decision_cfg, cost_ref, device, resume = job
     torch.set_num_threads(1)
     eval_dir = Path(eval_dir_str)
-    if resume and (eval_dir / "summary.json").is_file() and (eval_dir / "episodes.json").is_file():
+    fp = compute_eval_fingerprint(ckpt_path, suite_path, decision_cfg, cost_ref)
+    if resume and can_resume_eval(eval_dir, fp):
         summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
         records = json.loads((eval_dir / "episodes.json").read_text(encoding="utf-8"))
         return suite_name, preset_name, _summarize(eval_dir, records, summary, cost_ref)
 
     suite = json.loads(Path(suite_path).read_text(encoding="utf-8"))
     agent, encoder, _ = load_checkpoint(ckpt_path, device=device)
+    invalidate_eval_fingerprint(eval_dir)
     summary, records = evaluate_suite(
         agent,
         encoder,
@@ -95,6 +104,7 @@ def _eval_worker(job: tuple) -> tuple[str, str, dict]:
         decision_config=decision_cfg,
         cost_reference=cost_ref,
     )
+    write_eval_fingerprint(eval_dir, fp)
     return suite_name, preset_name, _summarize(eval_dir, records, summary, cost_ref)
 
 
@@ -105,9 +115,20 @@ def _make_pointer_decision(
     device: str,
     *,
     j_aligned: bool = False,
+    fixed_score_scales: list[float] | None = None,
+    collision_threshold: float | None = 0.15,
+    reach_threshold: float | None = 0.45,
+    min_clear_threshold: float | None = -0.5,
 ) -> dict:
     ens = CapabilityEnsemble.load(cap_path, device="cpu")
-    cost_means = list(ens.metadata.get("cost_means", [105.0, 36.0, 62000.0, 1.1, 220.0]))
+    cost_means = list(
+        fixed_score_scales
+        if fixed_score_scales is not None
+        else ens.metadata.get(
+            "planning_score_scales",
+            ens.metadata.get("cost_means", [105.0, 36.0, 62000.0, 1.1, 220.0]),
+        )
+    )
     base = {
         "strategy": "pointer_tour",
         "version": 1,
@@ -125,9 +146,9 @@ def _make_pointer_decision(
         "suffix_dp_threshold": 5,
         "kappa": 1.0,
         "cost_kappa": 0.25,
-        "collision_threshold": 0.15,
-        "reach_threshold": 0.45,
-        "min_clear_threshold": -0.5,
+        "collision_threshold": collision_threshold,
+        "reach_threshold": reach_threshold,
+        "min_clear_threshold": min_clear_threshold,
         "reach_penalty_weight": 2.0,
         "collision_penalty_weight": 1.0,
         "score_scales": cost_means,
@@ -154,49 +175,83 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     cost_ref = _load_cost_reference(args.calibration)
 
+    # 读取该运行冻结的规划评分尺度与安全阈值，保证所有代际与错配行在完全相同的评分与风险口径下对比
+    run_cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8")) if (run_dir / "config.json").is_file() else {}
+    run_dec = run_cfg.get("decision") or {}
+    fixed_scales = run_dec.get("score_scales")
+    coll_th = run_dec.get("collision_threshold", 0.15)
+    reach_th = run_dec.get("reach_threshold", 0.45)
+    mc_th = run_dec.get("min_clear_threshold", -0.5)
+    dec_kw = {
+        "fixed_score_scales": fixed_scales,
+        "collision_threshold": coll_th,
+        "reach_threshold": reach_th,
+        "min_clear_threshold": mc_th,
+    }
+
     gen0_dir = run_dir / "generations" / "gen_00"
     gen_dirs = sorted((run_dir / "generations").glob("gen_*"))
     final_gen_dir = gen_dirs[-1] if gen_dirs else gen0_dir
     final_ctrl = final_gen_dir / "controller.pt"
     final_cap = final_gen_dir / "capability_ensemble.pt"
     final_ptr = final_gen_dir / "pointer_policy.pt"
+    final_gen_tag = final_gen_dir.name  # e.g. "gen_10"
 
-    # 1. 构建跨代交叉配对消融矩阵（Gen-00 vs 最终第 10 代）+ 最终双预设
+    # 1. 构建跨代交叉配对消融矩阵（Gen-00 vs 最终代）+ 明确单列验证最佳模型 best.pt
     pairings: dict[str, tuple[Path, dict]] = {
         "gen00_matched_bal3d": (
             gen0_dir / "controller.pt",
             _make_pointer_decision(
-                gen0_dir / "capability_ensemble.pt", gen0_dir / "pointer_policy.pt", cost_ref, args.device
+                gen0_dir / "capability_ensemble.pt", gen0_dir / "pointer_policy.pt", cost_ref, args.device, **dec_kw
             ),
         ),
         "mismatch_new_ctrl_old_brain": (
             final_ctrl,
             _make_pointer_decision(
-                gen0_dir / "capability_ensemble.pt", gen0_dir / "pointer_policy.pt", cost_ref, args.device
+                gen0_dir / "capability_ensemble.pt", gen0_dir / "pointer_policy.pt", cost_ref, args.device, **dec_kw
             ),
         ),
         "mismatch_old_ctrl_new_brain": (
             gen0_dir / "controller.pt",
-            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device),
+            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device, **dec_kw),
         ),
-        "coevo_gen10_bal3d": (
+        f"coevo_final_{final_gen_tag}_bal3d": (
             final_ctrl,
-            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device, j_aligned=False),
+            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device, j_aligned=False, **dec_kw),
         ),
-        "coevo_gen10_j_aligned": (
+        f"coevo_final_{final_gen_tag}_j_aligned": (
             final_ctrl,
-            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device, j_aligned=True),
+            _make_pointer_decision(final_cap, final_ptr, cost_ref, args.device, j_aligned=True, **dec_kw),
         ),
     }
+
+    best_ctrl = run_dir / "models" / "best.pt"
+    best_cap = run_dir / "models" / "capability_best.pt"
+    best_ptr = run_dir / "models" / "pointer_best.pt"
+    best_meta_info = None
+    if best_ctrl.is_file() and best_cap.is_file() and best_ptr.is_file():
+        b_meta = torch.load(best_ctrl, map_location="cpu", weights_only=True).get("metadata", {})
+        best_meta_info = {
+            "global_step": b_meta.get("global_step"),
+            "coevolution_generation": b_meta.get("coevolution_generation"),
+        }
+        pairings["best_val_bal3d"] = (
+            best_ctrl,
+            _make_pointer_decision(best_cap, best_ptr, cost_ref, args.device, j_aligned=False, **dec_kw),
+        )
+        pairings["best_val_j_aligned"] = (
+            best_ctrl,
+            _make_pointer_decision(best_cap, best_ptr, cost_ref, args.device, j_aligned=True, **dec_kw),
+        )
 
     # 2. 加入中间演化代快照（Gen-03, Gen-06, Gen-07, Gen-08, Gen-09）
     for g_idx in (3, 6, 7, 8, 9):
         g_dir = run_dir / "generations" / f"gen_{g_idx:02d}"
-        if (g_dir / "controller.pt").is_file():
+        if (g_dir / "controller.pt").is_file() and g_dir != final_gen_dir:
             pairings[f"gen{g_idx:02d}_matched_bal3d"] = (
                 g_dir / "controller.pt",
                 _make_pointer_decision(
-                    g_dir / "capability_ensemble.pt", g_dir / "pointer_policy.pt", cost_ref, args.device
+                    g_dir / "capability_ensemble.pt", g_dir / "pointer_policy.pt", cost_ref, args.device, **dec_kw
                 ),
             )
 
@@ -237,6 +292,10 @@ def main(argv=None):
 
     report = {
         "run_dir": str(run_dir),
+        "final_generation_dir": final_gen_tag,
+        "best_val_checkpoint": best_meta_info,
+        "fixed_planning_score_scales": fixed_scales,
+        "collision_threshold": coll_th,
         "suites": results,
     }
     write_json(out_dir / "inloop_coevo_report.json", report)

@@ -31,6 +31,7 @@ from .features import (
     SAFETY_MARGIN_D0,
     TERM_DIM,
     TRAJ_CHANNELS,
+    TRAJ_FORMAT_VERSION,
     VEC_DIM,
     compute_leg_safety,
     encode_terminal_state,
@@ -45,6 +46,9 @@ PROTECTED_SEEDS = (
     | set(range(20000, 20100))
     | set(range(30000, 30100))
     | set(range(40000, 40030))
+    | set(range(60000, 60030))
+    | set(range(61000, 61030))
+    | set(range(62000, 62030))
 )
 
 
@@ -112,6 +116,29 @@ class _RolloutPolicySelector:
         return chosen
 
 
+def _compute_substep_velocity_r(
+    env,
+    traj_slice: np.ndarray,
+    start_ctx: dict,
+    end_ctx: dict,
+    dt: float,
+) -> np.ndarray:
+    """计算航段每个物理子步的世界系相对水流速度 (n_raw, 2)，与环境动力学及终态标签口径严格一致。"""
+    n_raw = len(traj_slice)
+    vr = np.zeros((n_raw, 2), dtype=np.float64)
+    if n_raw == 0:
+        return vr
+    vr[0] = np.asarray(start_ctx["velocity_r"], dtype=np.float64).reshape(3)[:2]
+    if n_raw == 1:
+        return vr
+    for i in range(1, n_raw - 1):
+        v_ground = (traj_slice[i + 1, :2] - traj_slice[i, :2]) / float(dt)
+        cur = np.asarray(env.get_current_velocity(float(traj_slice[i, 0]), float(traj_slice[i, 1])), dtype=np.float64)
+        vr[i] = v_ground - cur[:2]
+    vr[-1] = np.asarray(end_ctx["velocity_r"], dtype=np.float64).reshape(3)[:2]
+    return vr
+
+
 def _build_leg_record(
     *,
     start_ctx: dict,
@@ -120,7 +147,8 @@ def _build_leg_record(
     chosen_index: int,
     traj_slice: np.ndarray,
     thrust_slice: np.ndarray,
-    planner: ReferencePlanner,
+    velocity_r_slice: np.ndarray | None,
+    planner: ReferencePlanner | None,
     heuristic_cfg: dict | None,
     scene_seed: int,
     source_kind: int,
@@ -166,6 +194,8 @@ def _build_leg_record(
         target_pos,
         dt=dt,
         num_points=RESAMPLE_POINTS,
+        velocity_r_substep=velocity_r_slice,
+        uniform_time=True,
     )
 
     heur_costs = np.full(4, np.nan, dtype=np.float32)
@@ -173,6 +203,11 @@ def _build_leg_record(
         est = _estimate_resolved(start_ctx, target_pos, heuristic_cfg, planner)
         if est.get("feasible") and est.get("costs") is not None:
             heur_costs = np.asarray(est["costs"], dtype=np.float32)
+
+    obs_raw = np.array(
+        [[float(o["x"]), float(o["y"]), float(o["radius"])] for o in start_ctx["obstacles"]],
+        dtype=np.float32,
+    ).reshape(-1, 3)
 
     return {
         "vec": vec,
@@ -186,6 +221,10 @@ def _build_leg_record(
         "traj": traj_res,
         "traj_scalars": np.array([traj_len, traj_time], dtype=np.float32),
         "heur_costs": heur_costs,
+        "leg_start": np.asarray(start_ctx["position"], dtype=np.float32).reshape(2),
+        "leg_target": np.asarray(target_pos, dtype=np.float32).reshape(2),
+        "boat_radius": np.float32(boat_r),
+        "obstacles": obs_raw,
         "scene_seed": np.int64(scene_seed),
         "source_kind": np.uint8(source_kind),  # 0=patrol8, 1=single_leg, 2=single_leg_hard
         "leg_index": np.int32(leg_index),
@@ -224,15 +263,13 @@ def _run_patrol_episode(
         while not (terminated or truncated):
             state = encoder(obs)
             action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
-            t_before = np.array([env.robot.left_thrust, env.robot.right_thrust], dtype=np.float64)
             len_before = len(env.trajectory)
             obs, _, terminated, truncated, _ = env.step(action)
             added = len(env.trajectory) - len_before
             t_after = np.array([env.robot.left_thrust, env.robot.right_thrust], dtype=np.float64)
             if added > 0:
-                alphas = np.linspace(1.0 / added, 1.0, added, dtype=np.float64)[:, None]
-                interp = (1.0 - alphas) * t_before[None, :] + alphas * t_after[None, :]
-                thrust_history.extend(interp)
+                # 环境在控制步首子步一次性更新推力并在其余子步保持恒定（阶跃保持，非斜坡插值）
+                thrust_history.extend([t_after.copy() for _ in range(added)])
 
             if len(selector.events) > prev_event_count:
                 prev_event_count = len(selector.events)
@@ -245,6 +282,11 @@ def _run_patrol_episode(
         end_ctx = env.decision_context()
         end_traj_idx = len(env.trajectory) - 1
         traj_all = np.asarray(env.trajectory, dtype=np.float64)
+        vr_all = (
+            np.asarray(env.velocity_r_trajectory, dtype=np.float64)
+            if hasattr(env, "velocity_r_trajectory") and len(env.velocity_r_trajectory) == len(traj_all)
+            else None
+        )
         thrust_all = np.asarray(thrust_history, dtype=np.float64)
         if len(thrust_all) != len(traj_all):
             thrust_all = np.resize(thrust_all, (len(traj_all), 2))
@@ -275,13 +317,21 @@ def _run_patrol_episode(
 
             if e_idx <= s_idx:
                 continue
+            leg_traj = traj_all[s_idx : e_idx + 1]
+            # 优先直接使用环境逐子步记录的真实动力学相对水速（越界裁剪时仍精确），缺失时回退差分估算
+            leg_vr = (
+                vr_all[s_idx : e_idx + 1]
+                if vr_all is not None
+                else _compute_substep_velocity_r(env, leg_traj, start_ctx, e_ctx, float(start_ctx["dt"]))
+            )
             rec = _build_leg_record(
                 start_ctx=start_ctx,
                 end_ctx=e_ctx,
                 target_pos=target_pos,
                 chosen_index=chosen,
-                traj_slice=traj_all[s_idx : e_idx + 1],
+                traj_slice=leg_traj,
                 thrust_slice=thrust_all[s_idx : e_idx + 1],
+                velocity_r_slice=leg_vr,
                 planner=planner,
                 heuristic_cfg=heuristic_cfg,
                 scene_seed=seed,
@@ -336,15 +386,12 @@ def _run_single_leg_episode(
         while not (terminated or truncated):
             state = encoder(obs)
             action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
-            t_before = np.array([env.robot.left_thrust, env.robot.right_thrust], dtype=np.float64)
             len_before = len(env.trajectory)
             obs, _, terminated, truncated, _ = env.step(action)
             added = len(env.trajectory) - len_before
             t_after = np.array([env.robot.left_thrust, env.robot.right_thrust], dtype=np.float64)
             if added > 0:
-                alphas = np.linspace(1.0 / added, 1.0, added, dtype=np.float64)[:, None]
-                interp = (1.0 - alphas) * t_before[None, :] + alphas * t_after[None, :]
-                thrust_history.extend(interp)
+                thrust_history.extend([t_after.copy() for _ in range(added)])
 
         end_ctx = env.decision_context()
         traj_all = np.asarray(env.trajectory, dtype=np.float64)
@@ -356,6 +403,11 @@ def _run_single_leg_episode(
 
         planner = ReferencePlanner(start_ctx, resolution=2.0, safety_margin=1.0) if use_astar else None
         reached = bool(end_ctx["success"])
+        leg_vr = (
+            np.asarray(env.velocity_r_trajectory, dtype=np.float64)
+            if hasattr(env, "velocity_r_trajectory") and len(env.velocity_r_trajectory) == len(traj_all)
+            else _compute_substep_velocity_r(env, traj_all, start_ctx, end_ctx, float(start_ctx["dt"]))
+        )
         rec = _build_leg_record(
             start_ctx=start_ctx,
             end_ctx=end_ctx,
@@ -363,6 +415,7 @@ def _run_single_leg_episode(
             chosen_index=-1,
             traj_slice=traj_all,
             thrust_slice=thrust_all,
+            velocity_r_slice=leg_vr,
             planner=planner,
             heuristic_cfg=heuristic_cfg,
             scene_seed=seed,
@@ -540,6 +593,16 @@ def collect_dataset(
         elif s in cal_seeds:
             splits[idx] = 2
 
+    max_obs = max((len(r["obstacles"]) for r in all_records), default=0)
+    obstacles_padded = np.zeros((len(all_records), max(max_obs, 1), 3), dtype=np.float32)
+    num_obstacles = np.zeros((len(all_records),), dtype=np.int32)
+    for idx, rec in enumerate(all_records):
+        obs_arr = rec["obstacles"]
+        cnt = len(obs_arr)
+        num_obstacles[idx] = cnt
+        if cnt > 0:
+            obstacles_padded[idx, :cnt, :] = obs_arr
+
     packed = {
         "vec": np.stack([r["vec"] for r in all_records], axis=0),
         "grid": np.stack([r["grid"] for r in all_records], axis=0),
@@ -552,6 +615,11 @@ def collect_dataset(
         "traj": np.stack([r["traj"] for r in all_records], axis=0),
         "traj_scalars": np.stack([r["traj_scalars"] for r in all_records], axis=0),
         "heur_costs": np.stack([r["heur_costs"] for r in all_records], axis=0),
+        "leg_start": np.stack([r["leg_start"] for r in all_records], axis=0),
+        "leg_target": np.stack([r["leg_target"] for r in all_records], axis=0),
+        "boat_radius": np.array([r["boat_radius"] for r in all_records], dtype=np.float32),
+        "obstacles_padded": obstacles_padded,
+        "num_obstacles": num_obstacles,
         "scene_seed": np.array([r["scene_seed"] for r in all_records], dtype=np.int64),
         "source_kind": np.array([r["source_kind"] for r in all_records], dtype=np.uint8),
         "leg_index": np.array([r["leg_index"] for r in all_records], dtype=np.int32),
@@ -591,6 +659,10 @@ def collect_dataset(
             "traj_channels": int(TRAJ_CHANNELS),
             "cost_metrics": list(COST_METRICS),
             "use_astar": bool(use_astar),
+            "traj_format_version": int(TRAJ_FORMAT_VERSION),
+            "traj_resampling": "uniform_time",
+            "traj_velocity_frame": "water",
+            "thrust_recording": "step_hold",
         },
         "summary": {
             "num_legs": int(len(all_records)),
