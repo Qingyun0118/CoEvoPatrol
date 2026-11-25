@@ -16,11 +16,38 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .features import COST_METRICS, GRID_CHANNELS, TERM_DIM, VEC_DIM
+from .features import (
+    COST_METRICS,
+    GRID_CHANNELS,
+    GRID_V2_CHANNELS,
+    GRID_V2_X,
+    GRID_V2_Y,
+    GRID_X,
+    GRID_Y,
+    TERM_DIM,
+    VEC_DIM,
+)
+
+
+class _ResConv2d(nn.Module):
+    """轻量残差 2D 卷积块，增强高分辨率走廊栅格中窄通道与流-障耦合的空间感受野。"""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(4, channels),
+            nn.SiLU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(4, channels),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.silu(x + self.block(x))
 
 
 class CapabilityNet(nn.Module):
-    """单成员航段能力网络：走廊 CNN + 状态 MLP + 多任务预测头。"""
+    """单成员航段能力网络：支持 v1 (3x32x16, vec=23) 与 v2 (6x64x32 CoordConv ResCNN, vec=33)。"""
 
     def __init__(
         self,
@@ -28,55 +55,125 @@ class CapabilityNet(nn.Module):
         grid_channels: int = GRID_CHANNELS,
         hidden_dim: int = 192,
         dropout: float = 0.05,
+        feature_version: int = 1,
     ):
         super().__init__()
         self.vec_dim = int(vec_dim)
         self.grid_channels = int(grid_channels)
         self.hidden_dim = int(hidden_dim)
         self.dropout_rate = float(dropout)
+        self.feature_version = int(feature_version)
 
-        # 输入走廊栅格 (B, 3, 32, 16) -> 3 次 stride=2 卷积后为 (B, 48, 4, 2) = 384 维
-        self.grid_conv = nn.Sequential(
-            nn.Conv2d(self.grid_channels, 16, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.Flatten(),
-            nn.Linear(48 * 4 * 2, 64),
-            nn.LayerNorm(64),
-            nn.SiLU(),
-        )
-        self.vec_mlp = nn.Sequential(
-            nn.Linear(self.vec_dim, 128),
-            nn.LayerNorm(128),
-            nn.SiLU(),
-        )
-        self.fuse = nn.Sequential(
-            nn.Linear(192, self.hidden_dim),
-            nn.LayerNorm(self.hidden_dim),
-            nn.SiLU(),
-            nn.Dropout(self.dropout_rate),
-        )
-        self.res_block = nn.Sequential(
-            nn.Linear(self.hidden_dim, self.hidden_dim),
-            nn.LayerNorm(self.hidden_dim),
-            nn.SiLU(),
-            nn.Dropout(self.dropout_rate),
-            nn.Linear(self.hidden_dim, self.hidden_dim),
-        )
-        self.res_norm = nn.LayerNorm(self.hidden_dim)
+        if self.feature_version == 1:
+            # 输入走廊栅格 (B, 3, 32, 16) -> 3 次 stride=2 卷积后为 (B, 48, 4, 2) = 384 维
+            self.grid_conv = nn.Sequential(
+                nn.Conv2d(self.grid_channels, 16, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.Flatten(),
+                nn.Linear(48 * 4 * 2, 64),
+                nn.LayerNorm(64),
+                nn.SiLU(),
+            )
+            self.vec_mlp = nn.Sequential(
+                nn.Linear(self.vec_dim, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+            )
+            self.fuse = nn.Sequential(
+                nn.Linear(192, self.hidden_dim),
+                nn.LayerNorm(self.hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(self.dropout_rate),
+            )
+            self.res_block = nn.Sequential(
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+                nn.LayerNorm(self.hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(self.dropout_rate),
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+            )
+            self.res_norm = nn.LayerNorm(self.hidden_dim)
+            self.res_block2 = None
+            self.res_norm2 = None
+        elif self.feature_version == 2:
+            # 固定 CoordConv 局部坐标缓冲 (1, 2, 64, 32)，显式注入轴向/横向位置先验
+            sx = torch.linspace(-1.0, 1.0, GRID_V2_X).view(1, 1, GRID_V2_X, 1).expand(1, 1, GRID_V2_X, GRID_V2_Y)
+            sy = torch.linspace(-1.0, 1.0, GRID_V2_Y).view(1, 1, 1, GRID_V2_Y).expand(1, 1, GRID_V2_X, GRID_V2_Y)
+            self.register_buffer("_coord_grid", torch.cat([sx, sy], dim=1), persistent=False)
+
+            # (B, 6+2, 64, 32) -> 4 次 stride=2 下采样至 (B, 64, 4, 2) = 512 -> 128 维
+            self.grid_conv = nn.Sequential(
+                nn.Conv2d(self.grid_channels + 2, 24, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(4, 24),
+                nn.SiLU(),
+                nn.Conv2d(24, 48, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(4, 48),
+                nn.SiLU(),
+                _ResConv2d(48),
+                nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(4, 64),
+                nn.SiLU(),
+                _ResConv2d(64),
+                nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(4, 64),
+                nn.SiLU(),
+                nn.Flatten(),
+                nn.Linear(64 * 4 * 2, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+            )
+            self.vec_mlp = nn.Sequential(
+                nn.Linear(self.vec_dim, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+                nn.Linear(128, 128),
+                nn.LayerNorm(128),
+                nn.SiLU(),
+            )
+            self.fuse = nn.Sequential(
+                nn.Linear(256, self.hidden_dim),
+                nn.LayerNorm(self.hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(self.dropout_rate),
+            )
+            self.res_block = nn.Sequential(
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+                nn.LayerNorm(self.hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(self.dropout_rate),
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+            )
+            self.res_norm = nn.LayerNorm(self.hidden_dim)
+            self.res_block2 = nn.Sequential(
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+                nn.LayerNorm(self.hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(self.dropout_rate),
+                nn.Linear(self.hidden_dim, self.hidden_dim),
+            )
+            self.res_norm2 = nn.LayerNorm(self.hidden_dim)
+        else:
+            raise ValueError(f"不支持的 CapabilityNet feature_version：{self.feature_version}")
 
         self.cost_head = nn.Linear(self.hidden_dim, len(COST_METRICS))
         self.risk_head = nn.Linear(self.hidden_dim, 3)  # [coll_logit, reach_logit, min_clear/10]
         self.term_head = nn.Linear(self.hidden_dim, TERM_DIM)
 
     def forward(self, vec: torch.Tensor, grid: torch.Tensor) -> dict[str, torch.Tensor]:
-        g = self.grid_conv(grid)
+        if self.feature_version == 2:
+            coords = self._coord_grid.expand(grid.shape[0], -1, -1, -1)
+            g = self.grid_conv(torch.cat([grid, coords], dim=1))
+        else:
+            g = self.grid_conv(grid)
         v = self.vec_mlp(vec)
         h = self.fuse(torch.cat([v, g], dim=-1))
         h = F.silu(self.res_norm(h + self.res_block(h)))
+        if self.res_block2 is not None and self.res_norm2 is not None:
+            h = F.silu(self.res_norm2(h + self.res_block2(h)))
 
         cost_log = self.cost_head(h)
         risk = self.risk_head(h)
@@ -112,8 +209,16 @@ class CapabilityEnsemble:
             raise ValueError("集成成员列表不能为空")
         self.device = torch.device(device)
         self.members = [m.to(self.device).eval() for m in members]
-        self.vec_mean = np.asarray(vec_mean, dtype=np.float32).reshape(VEC_DIM)
-        self.vec_std = np.maximum(np.asarray(vec_std, dtype=np.float32).reshape(VEC_DIM), 1e-4)
+        self.feature_version = int(getattr(self.members[0], "feature_version", 1))
+        self.vec_dim = int(self.members[0].vec_dim)
+        self.grid_channels = int(self.members[0].grid_channels)
+        self.grid_shape = (
+            (self.grid_channels, GRID_V2_X, GRID_V2_Y)
+            if self.feature_version == 2
+            else (self.grid_channels, GRID_X, GRID_Y)
+        )
+        self.vec_mean = np.asarray(vec_mean, dtype=np.float32).reshape(self.vec_dim)
+        self.vec_std = np.maximum(np.asarray(vec_std, dtype=np.float32).reshape(self.vec_dim), 1e-4)
         self.cost_scales = np.maximum(
             np.asarray(cost_scales, dtype=np.float32).reshape(len(COST_METRICS)), 1e-6
         )
@@ -153,8 +258,8 @@ class CapabilityEnsemble:
         batch_size: int = 1024,
     ) -> dict[str, np.ndarray]:
         """批量预测航段代价、风险与到达状态（均值及集成标准差）。"""
-        vec_np = np.asarray(vec_batch, dtype=np.float32).reshape(-1, VEC_DIM)
-        grid_np = np.asarray(grid_batch, dtype=np.float32).reshape(-1, GRID_CHANNELS, 32, 16)
+        vec_np = np.asarray(vec_batch, dtype=np.float32).reshape(-1, self.vec_dim)
+        grid_np = np.asarray(grid_batch, dtype=np.float32).reshape(-1, *self.grid_shape)
         n = len(vec_np)
         if n == 0:
             return {
@@ -201,11 +306,14 @@ class CapabilityEnsemble:
             min_clear_list = []
             term_list = []
 
+            coll_temp = max(float(self.safety_calibration.get("coll_temperature", 1.0)), 1e-3)
+            coll_a = float(self.safety_calibration.get("coll_platt_a", 1.0 / coll_temp))
+            coll_b = float(self.safety_calibration.get("coll_platt_b", 0.0))
             for member in self.members:
                 out = member(v_t, g_t)
                 c_norm = torch.expm1(torch.clamp(out["cost_log"], 0.0, 10.0))
                 costs_norm_list.append(c_norm)
-                p_coll_list.append(torch.sigmoid(out["coll_logit"]))
+                p_coll_list.append(torch.sigmoid(coll_a * out["coll_logit"] + coll_b))
                 p_reach_list.append(torch.sigmoid(out["reach_logit"]))
                 min_clear_list.append(out["min_clear_scaled"] * 10.0)
                 term_list.append(out["term"])
@@ -256,6 +364,7 @@ class CapabilityEnsemble:
                 "grid_channels": self.members[0].grid_channels,
                 "hidden_dim": self.members[0].hidden_dim,
                 "dropout": self.members[0].dropout_rate,
+                "feature_version": self.feature_version,
                 "num_members": len(self.members),
             },
             "vec_mean": [float(x) for x in self.vec_mean],
@@ -286,6 +395,7 @@ class CapabilityEnsemble:
                 grid_channels=int(arch["grid_channels"]),
                 hidden_dim=int(arch["hidden_dim"]),
                 dropout=float(arch.get("dropout", 0.05)),
+                feature_version=int(arch.get("feature_version", 1)),
             )
             net.load_state_dict(state_dict)
             members.append(net)

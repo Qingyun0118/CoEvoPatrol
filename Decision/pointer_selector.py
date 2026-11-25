@@ -19,8 +19,11 @@ import numpy as np
 from Decision.capability.features import (
     COST_METRICS,
     DEFAULT_OMEGA,
+    attach_flow_memory_channels,
     build_corridor_grid,
+    build_static_corridor_grid_v2,
     extract_leg_vector,
+    extract_leg_vector_v2,
     resolve_omega,
 )
 from Decision.capability.model import CapabilityEnsemble
@@ -180,7 +183,8 @@ class PointerTourSelector:
 
         raw_mw = self.config.get("metric_weights")
         self.metric_weights = None if raw_mw is None else np.asarray(raw_mw, dtype=np.float64)
-        self.use_astar = bool(self.ensemble.metadata.get("use_astar", True))
+        self.feature_version = int(getattr(self.ensemble, "feature_version", 1))
+        self.use_astar = False if self.feature_version == 2 else bool(self.ensemble.metadata.get("use_astar", True))
         self.reset()
 
     def reset(self):
@@ -230,6 +234,10 @@ class PointerTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if self.feature_version == 2:
+            grid = build_static_corridor_grid_v2(a, b, obstacles, map_size, boat_radius)
+            self._geom_cache[key] = (None, grid)
+            return None, grid
         if not self.use_astar:
             grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
             self._geom_cache[key] = (None, grid)
@@ -266,7 +274,12 @@ class PointerTourSelector:
         m = len(remaining)
         if m == 0:
             ref_path, grid = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path, use_astar=self.use_astar)
+            if self.feature_version == 2:
+                flow_hist = context.get("flow_history")
+                grid = attach_flow_memory_channels(grid, pos0, goal_pos, current, flow_history=flow_hist)
+                vec = extract_leg_vector_v2(context, goal_pos, obstacles, map_size, boat_r, flow_history=flow_hist)
+            else:
+                vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path, use_astar=self.use_astar)
             pred = self.ensemble.predict(vec[None, :], grid[None, :], kappa=self.kappa)
             viol = int(
                 (self.use_astar and ref_path is None)

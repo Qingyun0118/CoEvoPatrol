@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 import time
@@ -22,9 +23,12 @@ import torch.nn.functional as F
 
 from Decision.capability.features import (
     COST_METRICS,
+    attach_flow_memory_channels,
     build_corridor_grid,
+    build_static_corridor_grid_v2,
     decode_terminal_state,
     extract_leg_vector,
+    extract_leg_vector_v2,
     resolve_omega,
 )
 from Decision.capability.model import CapabilityEnsemble
@@ -73,12 +77,16 @@ def collect_dream_dataset(
     scenes_per_scale: int = 110,
     start_seed: int = 90000,
     device: str = "cuda",
+    safety_first: bool = False,
+    collision_threshold: float = 0.15,
+    collision_penalty_weight: float = 1.0,
 ) -> Path:
     """在冻结能力模型 C^(2) 的梦境超图上采集多尺度二阶专家巡回样本（零物理步仿真）。"""
     t0 = time.perf_counter()
     cap_path = project_path(capability_model_path).resolve()
     cal_data = json.loads(project_path(calibration_path).read_text(encoding="utf-8"))
     ensemble = CapabilityEnsemble.load(cap_path, device=device)
+    feature_version = int(getattr(ensemble, "feature_version", 1))
     cost_means = list(ensemble.metadata.get("cost_means", [103.79, 35.22, 61092.52, 1.106, 225.27]))
     j_scales = list(cal_data["scales"]) + [float(cost_means[4])]
 
@@ -102,23 +110,41 @@ def collect_dream_dataset(
     total_scenes = 0
 
     for s_idx, n_wp in enumerate(scales_n):
-        env = USVEnv(
+        env_std = USVEnv(
             num_waypoints=int(n_wp),
             num_obstacles=20,
             num_vortices=8,
             closed_loop=True,
             target_selection="nearest_on_reach",
         )
+        env_dense = (
+            USVEnv(
+                num_waypoints=int(n_wp),
+                num_obstacles=32,
+                num_vortices=12,
+                obstacle_radius=4.3,
+                clearance=7.5,
+                vortex_core_radius_range=[5.5, 8.5],
+                vortex_edge_speed_range=[1.3, 1.9],
+                background_current=[0.30, 0.18],
+                closed_loop=True,
+                target_selection="nearest_on_reach",
+                max_sampling_attempts=10000,
+            )
+            if safety_first
+            else None
+        )
         try:
             for ep in range(scenes_per_scale):
                 scene_seed = int(start_seed + s_idx * 2000 + ep)
+                env = env_dense if (env_dense is not None and (ep % 2 == 1)) else env_std
                 env.reset(seed=scene_seed)
                 total_scenes += 1
                 # 按场景种子严格划分 train (85%) / val (15%)
                 split = 1 if (ep % 20 >= 17) else 0
 
                 base_ctx = env.decision_context()
-                use_astar = bool(ensemble.metadata.get("use_astar", True))
+                use_astar = False if feature_version == 2 else bool(ensemble.metadata.get("use_astar", True))
                 planner = ReferencePlanner(base_ctx, 2.0, 1.0) if use_astar else None
                 obstacles = base_ctx["obstacles"]
                 map_size = np.asarray(base_ctx["map_size"], dtype=np.float64)
@@ -132,6 +158,10 @@ def collect_dream_dataset(
                     cached = geom_cache.get(key)
                     if cached is not None:
                         return cached
+                    if feature_version == 2:
+                        gr = build_static_corridor_grid_v2(a, b, obstacles, map_size, boat_r)
+                        geom_cache[key] = (None, gr)
+                        return None, gr
                     if not use_astar:
                         gr = build_corridor_grid(a, b, obstacles, map_size, boat_r, None, use_astar=False)
                         geom_cache[key] = (None, gr)
@@ -146,7 +176,22 @@ def collect_dream_dataset(
                     geom_cache[key] = (rp, gr)
                     return rp, gr
 
-                omega, mw, sc = _sample_preference(rng, cost_means, j_scales)
+                if safety_first:
+                    u_pref = float(rng.random())
+                    if u_pref < 0.55:
+                        omega = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+                        mw = np.array([0.225, 0.225, 0.225, 0.225, 0.10], dtype=np.float64)
+                        sc = np.asarray(j_scales, dtype=np.float64)
+                    elif u_pref < 0.80:
+                        omega = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+                        mw = np.array([0.25, 0.25, 0.25, 0.25, 0.0], dtype=np.float64)
+                        sc = np.asarray(j_scales, dtype=np.float64)
+                    else:
+                        omega = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+                        mw = None
+                        sc = np.asarray(cost_means, dtype=np.float64)
+                else:
+                    omega, mw, sc = _sample_preference(rng, cost_means, j_scales)
                 graph0 = build_capability_graph(
                     base_ctx,
                     ensemble,
@@ -154,6 +199,8 @@ def collect_dream_dataset(
                     omega=omega,
                     score_scales=sc,
                     metric_weights=mw,
+                    collision_threshold=collision_threshold,
+                    collision_penalty_weight=collision_penalty_weight,
                     include_second_order=True,
                 )
                 best_first, planned, _, best_by_first = solve_expert_on_graph(
@@ -214,16 +261,32 @@ def collect_dream_dataset(
                     points_all = np.asarray(base_ctx["waypoints"], dtype=np.float64)
                     current_loc = np.asarray(base_ctx["current"], dtype=np.float64)
                     st_roll = copy.deepcopy(base_ctx)
+                    dream_flow_hist = list(base_ctx["flow_history"]) if "flow_history" in base_ctx else []
                     for k_step in range(1, max_k + 1):
                         prev_pos = np.asarray(st_roll["position"], dtype=np.float64)
                         curr_wp = seq_wp[k_step - 1]
                         curr_pos = points_all[curr_wp]
                         rp_prev, gr_prev = pair_geom(prev_pos, curr_pos)
-                        vec_prev = extract_leg_vector(
-                            st_roll, curr_pos, obstacles, map_size, boat_r, rp_prev, use_astar=use_astar
-                        )
-                        pred_prev = ensemble.predict(vec_prev[None, :], gr_prev[None, :], kappa=1.0)
-                        st_roll = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], current_loc)
+                        if feature_version == 2:
+                            fh_arr = np.asarray(dream_flow_hist, dtype=np.float32) if dream_flow_hist else None
+                            gr_in = attach_flow_memory_channels(gr_prev, prev_pos, curr_pos, st_roll["current"], flow_history=fh_arr)
+                            vec_prev = extract_leg_vector_v2(st_roll, curr_pos, obstacles, map_size, boat_r, flow_history=fh_arr)
+                        else:
+                            gr_in = gr_prev
+                            vec_prev = extract_leg_vector(
+                                st_roll, curr_pos, obstacles, map_size, boat_r, rp_prev, use_astar=use_astar
+                            )
+                        pred_prev = ensemble.predict(vec_prev[None, :], gr_in[None, :], kappa=1.0)
+                        # 沿已访问梦境航段采沿途真实当地流速，模拟真实巡航的因果流场记忆积累
+                        if feature_version == 2:
+                            for alpha_s in np.linspace(0.2, 1.0, 5):
+                                pt_s = prev_pos + float(alpha_s) * (curr_pos - prev_pos)
+                                c_s = env.get_current_velocity(float(pt_s[0]), float(pt_s[1]))
+                                dream_flow_hist.append(np.array([pt_s[0], pt_s[1], c_s[0], c_s[1]], dtype=np.float32))
+                            cur_at_curr = env.get_current_velocity(float(curr_pos[0]), float(curr_pos[1]))
+                        else:
+                            cur_at_curr = current_loc
+                        st_roll = decode_terminal_state(prev_pos, curr_pos, pred_prev["term_mean"][0], cur_at_curr)
                         if k_step not in step_choices:
                             continue
 
@@ -236,7 +299,12 @@ def collect_dream_dataset(
                             "visited": visited_mid,
                             "step_count": int(k_step * 70),
                         }
-                        omega_m, mw_m, sc_m = _sample_preference(rng, cost_means, j_scales)
+                        if feature_version == 2:
+                            ctx_mid["flow_history"] = np.asarray(dream_flow_hist, dtype=np.float32)
+                        if safety_first:
+                            omega_m, mw_m, sc_m = omega, mw, sc
+                        else:
+                            omega_m, mw_m, sc_m = _sample_preference(rng, cost_means, j_scales)
                         g_mid = build_capability_graph(
                             ctx_mid,
                             ensemble,
@@ -244,6 +312,8 @@ def collect_dream_dataset(
                             omega=omega_m,
                             score_scales=sc_m,
                             metric_weights=mw_m,
+                            collision_threshold=collision_threshold,
+                            collision_penalty_weight=collision_penalty_weight,
                             include_second_order=True,
                         )
                         if g_mid.m >= 2:
@@ -252,7 +322,9 @@ def collect_dream_dataset(
                             )
                             record_sample(g_mid, ctx_mid, bf_m, bbf_m)
         finally:
-            env.close()
+            env_std.close()
+            if env_dense is not None:
+                env_dense.close()
         print(
             f"[DreamCollect] N={n_wp:2d} 完成 {scenes_per_scale} 场景，累计梦境状态样本：{len(node_list)}",
             flush=True,

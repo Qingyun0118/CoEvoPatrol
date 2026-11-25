@@ -23,9 +23,12 @@ from .capability.features import (
     COST_METRICS,
     DEFAULT_OMEGA,
     OMEGA_INDICES,
+    attach_flow_memory_channels,
     build_corridor_grid,
+    build_static_corridor_grid_v2,
     decode_terminal_state,
     extract_leg_vector,
+    extract_leg_vector_v2,
     resolve_omega,
 )
 from .capability.model import CapabilityEnsemble
@@ -261,7 +264,8 @@ class CapabilityTourSelector:
             self.score_scales = np.asarray(self.ensemble.cost_scales, dtype=np.float64)
         raw_mw = self.config.get("metric_weights")
         self.metric_weights = None if raw_mw is None else np.asarray(raw_mw, dtype=np.float64)
-        self.use_astar = bool(self.ensemble.metadata.get("use_astar", True))
+        self.feature_version = int(getattr(self.ensemble, "feature_version", 1))
+        self.use_astar = False if self.feature_version == 2 else bool(self.ensemble.metadata.get("use_astar", True))
         self.reset()
 
     def reset(self):
@@ -312,6 +316,10 @@ class CapabilityTourSelector:
         cached = self._geom_cache.get(key)
         if cached is not None:
             return cached
+        if self.feature_version == 2:
+            grid = build_static_corridor_grid_v2(a, b, obstacles, map_size, boat_radius)
+            self._geom_cache[key] = (None, grid)
+            return None, grid
         if not self.use_astar:
             grid = build_corridor_grid(a, b, obstacles, map_size, boat_radius, None, use_astar=False)
             self._geom_cache[key] = (None, grid)
@@ -378,9 +386,28 @@ class CapabilityTourSelector:
         goal_pos = np.asarray(context["goal"], dtype=np.float64).reshape(2)
 
         m = len(remaining)
+        flow_history = context.get("flow_history")
+        step_flow_grids: dict[tuple[tuple[float, float], tuple[float, float]], np.ndarray] = {}
+
+        def _grid_for(a: np.ndarray, b: np.ndarray, is_ego: bool = False) -> tuple[np.ndarray | None, np.ndarray]:
+            rp, gr = self._pair_geom(a, b, obstacles, map_size, boat_r)
+            if self.feature_version != 2:
+                return rp, gr
+            key = ((round(float(a[0]), 4), round(float(a[1]), 4)), (round(float(b[0]), 4), round(float(b[1]), 4)), bool(is_ego))
+            g6 = step_flow_grids.get(key)
+            if g6 is None:
+                g6 = attach_flow_memory_channels(gr, a, b, current, flow_history=flow_history, is_ego_start=is_ego)
+                step_flow_grids[key] = g6
+            return None, g6
+
+        def _vec_for(st: dict, tgt: np.ndarray, rp: np.ndarray | None, is_ego: bool = False) -> np.ndarray:
+            if self.feature_version == 2:
+                return extract_leg_vector_v2(st, tgt, obstacles, map_size, boat_r, flow_history=flow_history, is_ego_start=is_ego)
+            return extract_leg_vector(st, tgt, obstacles, map_size, boat_r, rp, use_astar=self.use_astar)
+
         if m == 0:
-            ref_path, grid = self._pair_geom(pos0, goal_pos, obstacles, map_size, boat_r)
-            vec = extract_leg_vector(context, goal_pos, obstacles, map_size, boat_r, ref_path, use_astar=self.use_astar)
+            ref_path, grid = _grid_for(pos0, goal_pos, is_ego=True)
+            vec = _vec_for(context, goal_pos, ref_path, is_ego=True)
             pred = self.ensemble.predict(vec[None, :], grid[None, :], kappa=self.kappa)
             viol, score = self._score_predictions(pred, np.array([1.0 if (not self.use_astar or ref_path is not None) else 0.0]))
             elapsed = perf_counter() - started
@@ -424,8 +451,8 @@ class CapabilityTourSelector:
         p1_vecs, p1_grids, p1_feas = [], [], []
         # 索引 0..m-1 为首段 (START -> j)
         for j in range(m):
-            rp, gr = self._pair_geom(pos0, rem_pts[j], obstacles, map_size, boat_r)
-            p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
+            rp, gr = _grid_for(pos0, rem_pts[j], is_ego=True)
+            p1_vecs.append(_vec_for(context, rem_pts[j], rp, is_ego=True))
             p1_grids.append(gr)
             p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
 
@@ -435,9 +462,9 @@ class CapabilityTourSelector:
                 for j in range(m):
                     if i == j:
                         continue
-                    rp, gr = self._pair_geom(rem_pts[i], rem_pts[j], obstacles, map_size, boat_r)
+                    rp, gr = _grid_for(rem_pts[i], rem_pts[j])
                     st_i = _canonical_state(rem_pts[i], rp, rem_pts[j], current)
-                    p1_vecs.append(extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
+                    p1_vecs.append(_vec_for(st_i, rem_pts[j], rp))
                     p1_grids.append(gr)
                     p1_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     pair_indices.append((i, j))
@@ -497,14 +524,14 @@ class CapabilityTourSelector:
                 for nxt in range(m):
                     if nxt == curr or nxt == prev:
                         continue
-                    rp, gr = self._pair_geom(pos_c, rem_pts[nxt], obstacles, map_size, boat_r)
-                    p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=self.use_astar))
+                    rp, gr = _grid_for(pos_c, rem_pts[nxt])
+                    p2_vecs.append(_vec_for(st_curr, rem_pts[nxt], rp))
                     p2_grids.append(gr)
                     p2_feas.append(1.0 if (not self.use_astar or rp is not None) else 0.0)
                     p2_keys.append((prev, curr, nxt))
                 # 转移到最终终点 GOAL (sentinel)
-                rp_g, gr_g = self._pair_geom(pos_c, goal_pos, obstacles, map_size, boat_r)
-                p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=self.use_astar))
+                rp_g, gr_g = _grid_for(pos_c, goal_pos)
+                p2_vecs.append(_vec_for(st_curr, goal_pos, rp_g))
                 p2_grids.append(gr_g)
                 p2_feas.append(1.0 if (not self.use_astar or rp_g is not None) else 0.0)
                 p2_keys.append((prev, curr, sentinel))

@@ -53,20 +53,32 @@ def _output_path(output_dir, save_trajectories):
 
 
 def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectories, case_id=None,
-                 cost_reference=None):
+                 cost_reference=None, keep_online_state=False):
     """训练验证、固定套件及独立比较共用的唯一回合执行循环。"""
     from runtime import write_json
 
+    has_online_hooks = hasattr(agent, "on_episode_start") and hasattr(agent, "on_step_end")
+    # 必须在 env.reset() 之前重置控制适配器，确保首轮选点不会读取上一回合的控制遥测。
+    if hasattr(agent, "prepare_episode"):
+        agent.prepare_episode(keep_state=bool(keep_online_state))
     observation, _ = env.reset(seed=int(seed))
+    if has_online_hooks:
+        agent.on_episode_start(observation, keep_state=bool(keep_online_state))
     scene = _plain(env.get_scene())
     if hasattr(env, "robot"):
         scene["initial_heading"] = float(env.robot.theta)
     episode_return, actions, rewards = 0.0, [], []
     terminated = truncated = False
     while not (terminated or truncated):
-        state = encoder(observation)
-        action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
+        prev_obs = observation
+        state = encoder(prev_obs)
+        if has_online_hooks:
+            action = np.asarray(agent.act(state, deterministic=True, obs=prev_obs), dtype=np.float32)
+        else:
+            action = np.asarray(agent.act(state, deterministic=True), dtype=np.float32)
         observation, reward, terminated, truncated, info = env.step(action)
+        if has_online_hooks:
+            agent.on_step_end(prev_obs, action, observation, info)
         episode_return += float(reward)
         if save_trajectories:
             actions.append(action.copy())
@@ -76,6 +88,8 @@ def _run_episode(agent, env, encoder, seed, episode, output_dir, save_trajectori
     record = _plain(info)
     record.update(seed=int(seed), episode_return=episode_return, scene=scene,
                   terminated=bool(terminated), truncated=bool(truncated))
+    if has_online_hooks and hasattr(agent, "summary"):
+        record["online_control"] = _plain(agent.summary())
     selector = getattr(env, "target_selector", None)
     if selector is not None:
         settings = getattr(selector, "config", {})
@@ -177,7 +191,8 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
 
 
 def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=False,
-                   decision_config=None, cost_reference=None, prepare_env=None):
+                   decision_config=None, cost_reference=None, prepare_env=None,
+                   keep_online_state=False):
     """重放共享布局与初始艏向，保证不同策略接受相同的完整任务。"""
     from runtime import build_env, write_json
 
@@ -191,13 +206,22 @@ def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=
         task_config["decision"] = decision_config
     records = []
     for episode, case in enumerate(suite["cases"]):
-        env = build_env(task_config, suite["task"], scene=case["scene"])
+        case_task_config = task_config
+        overrides = case.get("env_overrides")
+        if overrides:
+            case_task_config = {
+                **task_config,
+                "env": {**task_config["env"], **overrides},
+            }
+        env = build_env(case_task_config, suite["task"], scene=case["scene"])
         try:
             _check_encoder(encoder, env)
             if prepare_env is not None:
                 prepare_env(env)
+            keep_flag = bool(keep_online_state) and episode > 0
             records.append(_run_episode(agent, env, encoder, case["seed"], episode,
-                                        output_dir, save_trajectories, case["case_id"], **cost_kwargs))
+                                        output_dir, save_trajectories, case["case_id"],
+                                        keep_online_state=keep_flag, **cost_kwargs))
         finally:
             env.close()
     if output_dir is not None:

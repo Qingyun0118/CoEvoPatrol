@@ -18,9 +18,11 @@ import numpy as np
 from Decision.capability.features import (
     COST_METRICS,
     OMEGA_INDICES,
+    attach_flow_memory_channels,
     build_corridor_grid,
     decode_terminal_state,
     extract_leg_vector,
+    extract_leg_vector_v2,
     resolve_omega,
     wrap_angle,
 )
@@ -169,13 +171,33 @@ def build_capability_graph(
         )
 
     # ---- Pass 1: 首段 (0..m-1) + 规范内段 (m..m+m(m-1)-1) + 规范返航段 (..m+m^2-1) ----
-    use_astar = bool(ensemble.metadata.get("use_astar", True))
+    feature_version = int(getattr(ensemble, "feature_version", 1))
+    use_astar = False if feature_version == 2 else bool(ensemble.metadata.get("use_astar", True))
+    flow_history = context.get("flow_history")
+    step_flow_grids: dict[tuple[tuple[float, float], tuple[float, float]], np.ndarray] = {}
+
+    def _pair_grid(a: np.ndarray, b: np.ndarray, is_ego: bool = False) -> tuple[np.ndarray | None, np.ndarray]:
+        rp, gr = pair_geom_fn(a, b)
+        if feature_version != 2:
+            return rp, gr
+        key = ((round(float(a[0]), 4), round(float(a[1]), 4)), (round(float(b[0]), 4), round(float(b[1]), 4)), bool(is_ego))
+        g6 = step_flow_grids.get(key)
+        if g6 is None:
+            g6 = attach_flow_memory_channels(gr, a, b, current, flow_history=flow_history, is_ego_start=is_ego)
+            step_flow_grids[key] = g6
+        return None, g6
+
+    def _leg_vec(st: dict, tgt: np.ndarray, rp: np.ndarray | None, is_ego: bool = False) -> np.ndarray:
+        if feature_version == 2:
+            return extract_leg_vector_v2(st, tgt, obstacles, map_size, boat_r, flow_history=flow_history, is_ego_start=is_ego)
+        return extract_leg_vector(st, tgt, obstacles, map_size, boat_r, rp, use_astar=use_astar)
+
     p1_vecs, p1_grids, p1_feas = [], [], []
     first_ref_paths: list[np.ndarray | None] = []
     for j in range(m):
-        rp, gr = pair_geom_fn(pos0, rem_pts[j])
+        rp, gr = _pair_grid(pos0, rem_pts[j], is_ego=True)
         first_ref_paths.append(rp)
-        p1_vecs.append(extract_leg_vector(context, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=use_astar))
+        p1_vecs.append(_leg_vec(context, rem_pts[j], rp, is_ego=True))
         p1_grids.append(gr)
         p1_feas.append(1.0 if (not use_astar or rp is not None) else 0.0)
 
@@ -186,10 +208,10 @@ def build_capability_graph(
         for j in range(m):
             if i == j:
                 continue
-            rp, gr = pair_geom_fn(rem_pts[i], rem_pts[j])
+            rp, gr = _pair_grid(rem_pts[i], rem_pts[j])
             pair_ref_paths[(i, j)] = rp
             st_i = _canonical_state(rem_pts[i], rp, rem_pts[j], current)
-            v_ij = extract_leg_vector(st_i, rem_pts[j], obstacles, map_size, boat_r, rp, use_astar=use_astar)
+            v_ij = _leg_vec(st_i, rem_pts[j], rp)
             p1_vecs.append(v_ij)
             pair_analytic_detour[(i, j)] = float(v_ij[16])
             p1_grids.append(gr)
@@ -198,10 +220,10 @@ def build_capability_graph(
 
     goal_ref_paths: list[np.ndarray | None] = []
     for i in range(m):
-        rp_g, gr_g = pair_geom_fn(rem_pts[i], goal_pos)
+        rp_g, gr_g = _pair_grid(rem_pts[i], goal_pos)
         goal_ref_paths.append(rp_g)
         st_ig = _canonical_state(rem_pts[i], rp_g, goal_pos, current)
-        p1_vecs.append(extract_leg_vector(st_ig, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=use_astar))
+        p1_vecs.append(_leg_vec(st_ig, goal_pos, rp_g))
         p1_grids.append(gr_g)
         p1_feas.append(1.0 if (not use_astar or rp_g is not None) else 0.0)
 
@@ -290,14 +312,14 @@ def build_capability_graph(
                 if m > 8 and prev != sentinel and nxt not in allowed_out[curr]:
                     continue
                 rp = pair_ref_paths[(curr, nxt)]
-                _, gr = pair_geom_fn(pos_c, rem_pts[nxt])
-                p2_vecs.append(extract_leg_vector(st_curr, rem_pts[nxt], obstacles, map_size, boat_r, rp, use_astar=use_astar))
+                _, gr = _pair_grid(pos_c, rem_pts[nxt])
+                p2_vecs.append(_leg_vec(st_curr, rem_pts[nxt], rp))
                 p2_grids.append(gr)
                 p2_feas.append(1.0 if (not use_astar or rp is not None) else 0.0)
                 p2_keys.append((prev, curr, nxt))
             rp_g = goal_ref_paths[curr]
-            _, gr_g = pair_geom_fn(pos_c, goal_pos)
-            p2_vecs.append(extract_leg_vector(st_curr, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=use_astar))
+            _, gr_g = _pair_grid(pos_c, goal_pos)
+            p2_vecs.append(_leg_vec(st_curr, goal_pos, rp_g))
             p2_grids.append(gr_g)
             p2_feas.append(1.0 if (not use_astar or rp_g is not None) else 0.0)
             p2_keys.append((prev, curr, sentinel))
@@ -309,8 +331,8 @@ def build_capability_graph(
             trans_score[prev, curr, nxt] = float(p2_score[idx])
     elif m == 1:
         st_0 = decode_terminal_state(pos0, rem_pts[0], p1_pred["term_mean"][0], current)
-        rp_g, gr_g = pair_geom_fn(rem_pts[0], goal_pos)
-        v_g = extract_leg_vector(st_0, goal_pos, obstacles, map_size, boat_r, rp_g, use_astar=use_astar)
+        rp_g, gr_g = _pair_grid(rem_pts[0], goal_pos)
+        v_g = _leg_vec(st_0, goal_pos, rp_g)
         p_g = ensemble.predict(v_g[None, :], gr_g[None, :], kappa=kappa)
         vg, sg, _ = score_preds(p_g, np.array([1.0 if (not use_astar or rp_g is not None) else 0.0], dtype=np.float32))
         trans_viol[sentinel, 0, sentinel] = int(vg[0])

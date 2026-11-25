@@ -79,7 +79,12 @@ def _compute_train_stats(vec_train: np.ndarray, costs_train: np.ndarray, reached
     return vec_mean, vec_std, scales, cost_means
 
 
-def _batch_loss(out: dict[str, torch.Tensor], batch: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, dict[str, float]]:
+def _batch_loss(
+    out: dict[str, torch.Tensor],
+    batch: tuple[torch.Tensor, ...],
+    *,
+    feature_version: int = 1,
+) -> tuple[torch.Tensor, dict[str, float]]:
     _, _, cost_log_t, min_clear_t, coll_t, reach_t, valid_reach_t, term_t = batch
 
     reached_mask = (reach_t > 0.5).float()
@@ -87,25 +92,52 @@ def _batch_loss(out: dict[str, torch.Tensor], batch: tuple[torch.Tensor, ...]) -
     valid_mask = (valid_reach_t > 0.5).float()
     n_valid = valid_mask.sum().clamp_min(1.0)
 
-    # 1. 代价对数回归（仅在真实到达的航段上计算，避免截断失真）
-    cost_err = F.huber_loss(out["cost_log"], cost_log_t, delta=0.5, reduction="none").mean(dim=-1)
-    loss_cost = (cost_err * reached_mask).sum() / n_reached
+    if int(feature_version) == 2:
+        # v2 安全优先 + 长尾平滑度增强损失：
+        # 1. 代价对数回归：加重平滑度 (idx 3) 与安全裕度 (idx 4) 权重，改善长尾急转与近障预测
+        metric_w = torch.tensor([1.0, 1.0, 1.0, 1.6, 1.4], device=cost_log_t.device, dtype=cost_log_t.dtype)
+        metric_w = metric_w / metric_w.mean()
+        cost_err = (F.huber_loss(out["cost_log"], cost_log_t, delta=0.35, reduction="none") * metric_w[None, :]).mean(dim=-1)
+        loss_cost = (cost_err * reached_mask).sum() / n_reached
 
-    # 2. 碰撞二分类（全航段）
-    loss_coll = F.binary_cross_entropy_with_logits(out["coll_logit"], coll_t)
+        # 2. 非对称 Focal 碰撞损失：对真实碰撞样本赋予 2.5 倍漏报惩罚 + focal 难例聚焦
+        bce_raw = F.binary_cross_entropy_with_logits(out["coll_logit"], coll_t, reduction="none")
+        pt = torch.exp(-bce_raw)
+        alpha = torch.where(coll_t > 0.5, torch.full_like(coll_t, 2.5), torch.ones_like(coll_t))
+        loss_coll = (alpha * ((1.0 - pt) ** 1.5) * bce_raw).mean()
 
-    # 3. 可达二分类（全部有效可达标签航段）
-    reach_bce = F.binary_cross_entropy_with_logits(out["reach_logit"], reach_t, reduction="none")
-    loss_reach = (reach_bce * valid_mask).sum() / n_valid
+        # 3. 可达二分类
+        reach_bce = F.binary_cross_entropy_with_logits(out["reach_logit"], reach_t, reduction="none")
+        loss_reach = (reach_bce * valid_mask).sum() / n_valid
 
-    # 4. 最小净空回归（全航段）
-    loss_mc = F.huber_loss(out["min_clear_scaled"], min_clear_t, delta=0.5)
+        # 4. 最小净空回归（加倍权以精细分辨窄通道净空）
+        loss_mc = F.huber_loss(out["min_clear_scaled"], min_clear_t, delta=0.35)
 
-    # 5. 到达状态回归（仅到达航段）
-    term_err = F.mse_loss(out["term"], term_t, reduction="none").mean(dim=-1)
-    loss_term = (term_err * reached_mask).sum() / n_reached
+        # 5. 到达状态回归
+        term_err = F.mse_loss(out["term"], term_t, reduction="none").mean(dim=-1)
+        loss_term = (term_err * reached_mask).sum() / n_reached
 
-    total = 1.5 * loss_cost + 1.0 * loss_coll + 1.0 * loss_reach + 0.5 * loss_mc + 0.5 * loss_term
+        total = 1.5 * loss_cost + 2.5 * loss_coll + 1.0 * loss_reach + 1.0 * loss_mc + 0.5 * loss_term
+    else:
+        # 1. 代价对数回归（仅在真实到达的航段上计算，避免截断失真）
+        cost_err = F.huber_loss(out["cost_log"], cost_log_t, delta=0.5, reduction="none").mean(dim=-1)
+        loss_cost = (cost_err * reached_mask).sum() / n_reached
+
+        # 2. 碰撞二分类（全航段）
+        loss_coll = F.binary_cross_entropy_with_logits(out["coll_logit"], coll_t)
+
+        # 3. 可达二分类（全部有效可达标签航段）
+        reach_bce = F.binary_cross_entropy_with_logits(out["reach_logit"], reach_t, reduction="none")
+        loss_reach = (reach_bce * valid_mask).sum() / n_valid
+
+        # 4. 最小净空回归（全航段）
+        loss_mc = F.huber_loss(out["min_clear_scaled"], min_clear_t, delta=0.5)
+
+        # 5. 到达状态回归（仅到达航段）
+        term_err = F.mse_loss(out["term"], term_t, reduction="none").mean(dim=-1)
+        loss_term = (term_err * reached_mask).sum() / n_reached
+
+        total = 1.5 * loss_cost + 1.0 * loss_coll + 1.0 * loss_reach + 0.5 * loss_mc + 0.5 * loss_term
     return total, {
         "total": float(total.detach().cpu()),
         "cost": float(loss_cost.detach().cpu()),
@@ -166,13 +198,14 @@ def _train_single_member(
     dropout: float,
     bootstrap: bool,
     device: torch.device,
+    feature_version: int = 1,
 ) -> tuple[CapabilityNet, float]:
     torch.manual_seed(member_seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(member_seed)
     rng = np.random.default_rng(member_seed)
     if bootstrap:
-        # 保留 90% 独立重采样以增强集成不确定性估计
+        # 保留独立重采样以增强集成不确定性估计
         sampled_idx = rng.choice(train_idx, size=len(train_idx), replace=True)
     else:
         sampled_idx = train_idx
@@ -184,11 +217,14 @@ def _train_single_member(
         data, val_idx, vec_mean, vec_std, cost_scales, batch_size * 2, False, member_seed
     )
 
+    vec_dim = int(data["vec"].shape[1])
+    grid_channels = int(data["grid"].shape[1])
     net = CapabilityNet(
-        vec_dim=VEC_DIM,
-        grid_channels=GRID_CHANNELS,
+        vec_dim=vec_dim,
+        grid_channels=grid_channels,
         hidden_dim=hidden_dim,
         dropout=dropout,
+        feature_version=int(feature_version),
     ).to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1))
@@ -202,9 +238,16 @@ def _train_single_member(
         net.train()
         for batch in train_loader:
             batch = tuple(t.to(device) for t in batch)
+            vec_in, grid_in = batch[0], batch[1]
+            # v2 训练期随机丢弃流场记忆通道（25% 样本），确保回合起点空记忆与中后段稠密记忆同样稳健
+            if int(feature_version) == 2 and grid_in.shape[1] >= 6:
+                drop_mask = torch.rand(grid_in.shape[0], device=device) < 0.25
+                if torch.any(drop_mask):
+                    grid_in = grid_in.clone()
+                    grid_in[drop_mask, 3:6] = 0.0
             optimizer.zero_grad(set_to_none=True)
-            out = net(batch[0], batch[1])
-            loss, _ = _batch_loss(out, batch)
+            out = net(vec_in, grid_in)
+            loss, _ = _batch_loss(out, batch, feature_version=int(feature_version))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
             optimizer.step()
@@ -216,7 +259,7 @@ def _train_single_member(
             for batch in val_loader:
                 batch = tuple(t.to(device) for t in batch)
                 out = net(batch[0], batch[1])
-                loss, _ = _batch_loss(out, batch)
+                loss, _ = _batch_loss(out, batch, feature_version=int(feature_version))
                 val_losses.append(float(loss.cpu()) * len(batch[0]))
         val_mean = sum(val_losses) / max(len(val_idx), 1)
         if val_mean < best_val - 1e-5:
@@ -231,6 +274,44 @@ def _train_single_member(
     if best_state is not None:
         net.load_state_dict(best_state)
     return net.eval(), best_val
+
+
+def _fit_collision_platt(
+    ensemble: CapabilityEnsemble,
+    vec_cal: np.ndarray,
+    grid_cal: np.ndarray,
+    true_coll: np.ndarray,
+) -> tuple[float, float]:
+    """在校准集上拟合 Platt 缩放参数 (a, b)，彻底消除非对称 Focal 损失带来的碰撞概率系统偏置。"""
+    y = np.asarray(true_coll, dtype=np.float64)
+    if len(y) < 10 or np.all(y == y[0]):
+        return 1.0, 0.0
+    logits_all = []
+    with torch.no_grad():
+        for start in range(0, len(y), 512):
+            end = min(start + 512, len(y))
+            v_t = (torch.as_tensor(vec_cal[start:end], dtype=torch.float32, device=ensemble.device) - ensemble._vec_mean_t) / ensemble._vec_std_t
+            g_t = torch.as_tensor(grid_cal[start:end], dtype=torch.float32, device=ensemble.device)
+            mem_logits = torch.stack([m(v_t, g_t)["coll_logit"] for m in ensemble.members], dim=0)
+            logits_all.append(mem_logits.mean(dim=0).cpu().numpy())
+    mean_logits = np.concatenate(logits_all, axis=0).astype(np.float64)
+
+    a = torch.tensor(1.0, dtype=torch.float32, requires_grad=True)
+    b = torch.tensor(0.0, dtype=torch.float32, requires_grad=True)
+    lt = torch.as_tensor(mean_logits, dtype=torch.float32)
+    yt = torch.as_tensor(y, dtype=torch.float32)
+    opt = torch.optim.LBFGS([a, b], lr=0.5, max_iter=100)
+
+    def closure():
+        opt.zero_grad()
+        loss = F.binary_cross_entropy_with_logits(a * lt + b, yt)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    a_val = float(np.clip(a.detach().item(), 0.25, 4.0))
+    b_val = float(np.clip(b.detach().item(), -4.0, 4.0))
+    return a_val, b_val
 
 
 def _calibrate_and_evaluate(
@@ -395,6 +476,12 @@ def train_capability_ensemble(
         data["vec"][train_idx], data["costs"][train_idx], data["reached"][train_idx]
     )
     resolved_dev = resolve_device(device)
+    feature_version = int(
+        manifest.get("config", {}).get(
+            "feature_version",
+            2 if int(data["grid"].shape[1]) == 6 else 1,
+        )
+    )
 
     members = []
     member_val_losses = []
@@ -414,6 +501,7 @@ def train_capability_ensemble(
             dropout=float(dropout),
             bootstrap=(int(num_members) > 1),
             device=resolved_dev,
+            feature_version=feature_version,
         )
         members.append(net)
         member_val_losses.append(float(best_val))
@@ -422,6 +510,7 @@ def train_capability_ensemble(
         "source_checkpoint": manifest["source_checkpoint"],
         "dataset_dir": str(ds_dir),
         "dataset_summary": manifest["summary"],
+        "feature_version": int(feature_version),
         "train_config": {
             "num_members": int(num_members),
             "epochs": int(epochs),
@@ -432,10 +521,12 @@ def train_capability_ensemble(
             "kappa": float(kappa),
             "seed": int(seed),
             "device": str(resolved_dev),
+            "feature_version": int(feature_version),
         },
         "member_val_losses": member_val_losses,
         "cost_means": [float(x) for x in cost_means],
-        "use_astar": bool(manifest.get("config", {}).get("use_astar", True)),
+        "planning_score_scales": [float(x) for x in cost_means],
+        "use_astar": bool(manifest.get("config", {}).get("use_astar", feature_version == 1)),
     }
     ensemble = CapabilityEnsemble(
         members,
@@ -445,7 +536,18 @@ def train_capability_ensemble(
         metadata=metadata,
         device=resolved_dev,
     )
+    if feature_version == 2:
+        coll_a, coll_b = _fit_collision_platt(ensemble, data["vec"][cal_idx], data["grid"][cal_idx], data["collision"][cal_idx])
+        ensemble.safety_calibration["coll_platt_a"] = float(coll_a)
+        ensemble.safety_calibration["coll_platt_b"] = float(coll_b)
+        ensemble.safety_calibration["coll_temperature"] = float(1.0 / max(coll_a, 1e-3))
+    else:
+        coll_a, coll_b = 1.0, 0.0
     safety_cal, cal_report = _calibrate_and_evaluate(ensemble, data, cal_idx, kappa=float(kappa))
+    if feature_version == 2:
+        safety_cal["coll_platt_a"] = float(coll_a)
+        safety_cal["coll_platt_b"] = float(coll_b)
+        safety_cal["coll_temperature"] = float(1.0 / max(coll_a, 1e-3))
     ensemble.safety_calibration = safety_cal
     ckpt_path = ensemble.save(out_dir / "capability_ensemble.pt")
 

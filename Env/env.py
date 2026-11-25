@@ -57,6 +57,8 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+from Env.domain_evolution import DomainEvolutionRuntime, resolve_evolution_config
+
 
 @dataclass(frozen=True)
 class Obstacle:
@@ -126,7 +128,8 @@ class Robot:
         self.velocity = self.velocity_r.copy()
         self.velocity[:2] += current[:2]
 
-    def update_state(self, action, current_velocity, is_new_action=False):
+    def update_state(self, action, current_velocity, is_new_action=False, *,
+                     thruster_efficiency=(1.0, 1.0), damping_scale=1.0):
         """执行一个物理子步；仅在新控制动作开始时更新左右推进器推力。"""
         # 保留参考实现的顺序：旧速度 → 位姿 → 推力 → 新速度。
         self.update_velocity(current_velocity)
@@ -141,9 +144,9 @@ class Robot:
                                             self.min_thrust, self.max_thrust))
             self.right_thrust = float(np.clip(self.right_thrust + increment[1],
                                              self.min_thrust, self.max_thrust))
-        self.compute_motion()
+        self.compute_motion(thruster_efficiency=thruster_efficiency, damping_scale=damping_scale)
 
-    def compute_motion(self):
+    def compute_motion(self, *, thruster_efficiency=(1.0, 1.0), damping_scale=1.0):
         """在艇体系中计算水动力和推进力，再将更新后的相对速度转回世界系。"""
         rotation = self.rotation()
         u_r, v_r = rotation.T @ self.velocity_r[:2]
@@ -155,12 +158,15 @@ class Robot:
         c_a = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -20.0 * u_r],
                         [0.0, 20.0 * u_r, 0.0]])
         d_n = np.diag([150.0 * abs(u_r), 150.0 * abs(v_r), 950.0 * abs(r)])  # 非线性阻尼。
-        # 同向推力产生纵向力，左右推力差通过半船宽力臂产生偏航力矩。
-        tau = np.array([self.left_thrust + self.right_thrust, 0.0,
-                        (self.left_thrust - self.right_thrust) * self.width / 2])
+        # 同向推力产生纵向力，左右推力差通过半船宽力臂产生偏航力矩；默认效能与阻尼倍率均为 1.0。
+        eff_l, eff_r = float(thruster_efficiency[0]), float(thruster_efficiency[1])
+        f_l = self.left_thrust * eff_l
+        f_r = self.right_thrust * eff_r
+        tau = np.array([f_l + f_r, 0.0, (f_l - f_r) * self.width / 2])
         relative = np.array([u_r, v_r, r])
+        damping = (self.D + d_n) if damping_scale == 1.0 else float(damping_scale) * (self.D + d_n)
         # 求解 M·加速度 = 推进力 - 科氏力 - 阻尼力，并采用显式欧拉积分。
-        rhs = -c_rb @ np.array([u, v, r]) - (c_a + self.D + d_n) @ relative + tau
+        rhs = -c_rb @ np.array([u, v, r]) - (c_a + damping) @ relative + tau
         relative += np.linalg.solve(self.M, rhs) * self.dt
         self.velocity_r = np.concatenate((rotation @ relative[:2], relative[2:]))
 
@@ -252,7 +258,8 @@ class USVEnv(gym.Env):
         max_sampling_attempts=5000, visit_radius=2.0, max_steps=2000,
         sensor_range=20.0, max_objects=5, perception_noise=True,
         timestep_penalty=-0.1, progress_weight=1.0, waypoint_reward=10.0,
-        goal_reward=50.0, collision_penalty=-50.0, boundary_penalty=-1.0, render_mode=None,
+        goal_reward=50.0, collision_penalty=-50.0, boundary_penalty=-1.0,
+        domain_evolution=None, allow_midleg_replan=False, render_mode=None,
     ):
         super().__init__()
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
@@ -345,6 +352,10 @@ class USVEnv(gym.Env):
         # 掩码使用 Box，以支持 MultiBinary 不接受的零长度情形。
         self.waypoints = np.empty((0, 2), dtype=np.float64)
         self.obstacles, self.vortices = [], []
+        self.domain_evolution_config = resolve_evolution_config(domain_evolution)
+        self.allow_midleg_replan = bool(allow_midleg_replan)
+        self._domain_runtime = None
+        self._frozen_domain_time = None
         self._ready = False
         self._figure = None
         self._validate_fixed()
@@ -520,15 +531,27 @@ class USVEnv(gym.Env):
         可通过 USVEnv(**env.get_scene()) 将当前随机布局转为固定布局。
         """
         self._require_reset()
-        return {"map_size": self.map_size.tolist(), "start": self.start.tolist(),
-                "goal": self.goal.tolist(), "closed_loop": self.closed_loop,
-                "target_selection": self.target_selection,
-                "initial_heading": self._initial_heading_actual,
-                "endpoint_sampling": None, "random_initial_heading": False,
-                "background_current": self.background_current.tolist(),
-                "waypoints": self.waypoints.tolist(),
-                "obstacles": [asdict(o) for o in self.obstacles],
-                "vortices": [asdict(v) for v in self.vortices]}
+        scene = {"map_size": self.map_size.tolist(), "start": self.start.tolist(),
+                 "goal": self.goal.tolist(), "closed_loop": self.closed_loop,
+                 "target_selection": self.target_selection,
+                 "initial_heading": self._initial_heading_actual,
+                 "endpoint_sampling": None, "random_initial_heading": False,
+                 "background_current": self.background_current.tolist(),
+                 "waypoints": self.waypoints.tolist(),
+                 "obstacles": [asdict(o) for o in self.obstacles],
+                 "vortices": [asdict(v) for v in self.vortices]}
+        if self._domain_runtime is not None:
+            scene["domain_evolution"] = self._domain_runtime.export_spec()
+        return scene
+
+    def _current_domain_state(self, t=None):
+        """返回当前（或指定）时刻的外生潜在域状态；静态场景返回 None。"""
+        if self._domain_runtime is None:
+            return None
+        eval_t = self._frozen_domain_time if self._frozen_domain_time is not None else (
+            self.elapsed_time if t is None else float(t)
+        )
+        return self._domain_runtime.evaluate(eval_t, self.background_current, self.vortices)
 
     def reset(self, *, seed=None, options=None):
         """开始新回合，返回初始观测和信息；显式种子重现布局及感知噪声。"""
@@ -541,28 +564,44 @@ class USVEnv(gym.Env):
         self._layout_rng = np.random.default_rng(int(layout_seed))
         self._sensor_rng = np.random.default_rng(int(sensor_seed))
         self._ready = False
+        self._frozen_domain_time = None
+        self.step_count = 0
+        self.path_length = self.elapsed_time = self.energy_proxy = self.path_smoothness = 0.0
         self._sample_endpoints()
         self._generate_scene()
+        # 仅在启用非平稳演化时创建外生演化运行时，保证静态场景随机数流逐比特不变。
+        if self.domain_evolution_config is not None:
+            evo_rng = np.random.default_rng(int(self._layout_rng.integers(0, 2**63)))
+            self._domain_runtime = DomainEvolutionRuntime(
+                self.domain_evolution_config, len(self.vortices), self.map_size, rng=evo_rng
+            )
+        else:
+            self._domain_runtime = None
         # 普通任务初始艏向指向终点；闭环起终点重合时保持默认艏向 0 rad。
         theta = 0.0 if self.closed_loop else np.arctan2(*(self.goal - self.start)[::-1])
         if self.initial_heading is not None:
             theta = self.initial_heading
         elif self.random_initial_heading:
             theta = float(self._layout_rng.uniform(0., 2 * np.pi))
-        self.robot.reset(self.start, theta, self.get_current_velocity(*self.start))
+        init_current = self.get_current_velocity(*self.start)
+        self.robot.reset(self.start, theta, init_current)
         self._initial_heading_actual = float(self.robot.theta)
         self.visited = np.zeros(self.num_waypoints, dtype=np.int8)
         self.visit_order = []
         self.trajectory = [np.array([self.robot.x, self.robot.y, self.robot.theta])]
         self.velocity_r_trajectory = [self.robot.velocity_r[:2].copy()]
-        self.step_count = 0
-        self.path_length = self.elapsed_time = self.energy_proxy = self.path_smoothness = 0.0
+        # 严格因果的艇载历史当地流速记忆（仅记录已驶过位置在 obs 中可测的当地流速，不暴露远处流场）
+        self.flow_history = [np.array([self.robot.x, self.robot.y, init_current[0], init_current[1]], dtype=np.float32)]
+        self.flow_history_times = [0.0]
         self._last_path_direction = None
         self._terminated = self._truncated = False
         self._reason = None
         # 碰撞保留回合累计标志；当步标志独立重置，以记录瞬时接触和脱离后的状态。
         self.collision = self.step_collision = self.out_of_bounds = False
         self.collision_steps = 0
+        self._collision_substeps = 0
+        self.step_midleg_replan = False
+        self.midleg_replan_count = 0
         self._next_control_substep = None
         self._ready = True
         if self.target_selector is not None and hasattr(self.target_selector, "reset"):
@@ -576,17 +615,27 @@ class USVEnv(gym.Env):
             self.render()
         return observation, info
 
-    def get_current_velocity(self, x, y):
+    def get_current_velocity(self, x, y, t=None):
         """计算世界系总海流，返回形状 (...,2)，支持单点或可广播的网格数组。"""
         x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
-        velocity = np.broadcast_to(self.background_current, x.shape + (2,)).copy()
-        for vortex in self.vortices:
-            dx, dy = x - vortex.x, y - vortex.y
-            # 核内切向流速为 edge_speed*r/core_radius，核外为 edge_speed*core_radius/r。
-            # 使用向量形式避免涡心除零；涡心处本涡流贡献为零，其他流场仍会叠加。
-            factor = vortex.edge_speed * vortex.core_radius / np.maximum(
-                dx * dx + dy * dy, vortex.core_radius**2)
-            factor = -factor if vortex.clockwise else factor
+        dom = self._current_domain_state(t=t)
+        if dom is None:
+            velocity = np.broadcast_to(self.background_current, x.shape + (2,)).copy()
+            for vortex in self.vortices:
+                dx, dy = x - vortex.x, y - vortex.y
+                # 核内切向流速为 edge_speed*r/core_radius，核外为 edge_speed*core_radius/r。
+                # 使用向量形式避免涡心除零；涡心处本涡流贡献为零，其他流场仍会叠加。
+                factor = vortex.edge_speed * vortex.core_radius / np.maximum(
+                    dx * dx + dy * dy, vortex.core_radius**2)
+                factor = -factor if vortex.clockwise else factor
+                velocity[..., 0] -= factor * dy
+                velocity[..., 1] += factor * dx
+            return velocity
+        velocity = np.broadcast_to(dom["background_current"], x.shape + (2,)).copy()
+        for vx, vy, core_r, edge_sp, clockwise in dom["vortices"]:
+            dx, dy = x - vx, y - vy
+            factor = edge_sp * core_r / np.maximum(dx * dx + dy * dy, core_r**2)
+            factor = -factor if clockwise else factor
             velocity[..., 0] -= factor * dy
             velocity[..., 1] += factor * dx
         return velocity
@@ -618,11 +667,18 @@ class USVEnv(gym.Env):
                 "last_path_direction": self._last_path_direction, "current": current.copy(),
                 "map_size": self.map_size.copy(), "boat_radius": robot.r,
                 "boat_width": robot.width, "dt": robot.dt, "visit_radius": self.visit_radius,
+                "flow_history": np.asarray(self.flow_history, dtype=np.float32),
+                "flow_history_times": np.asarray(self.flow_history_times, dtype=np.float32),
+                "elapsed_time": float(self.elapsed_time),
+                "target_index": int(self._target_index) if hasattr(self, "_target_index") else -1,
                 "waypoints": self.waypoints.copy(), "visited": self.visited.copy(),
                 "goal": self.goal.copy(), "obstacles": [asdict(o) for o in self.obstacles],
                 "metrics": {name: float(getattr(self, name)) for name in
                             ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")},
                 "step_count": self.step_count, "max_steps": self.max_steps,
+                "collision_steps": int(self.collision_steps),
+                "collision_substeps": int(getattr(self, "_collision_substeps", 0)),
+                "step_collision": bool(self.step_collision),
                 "success": self._reason == "success", "termination_reason": self._reason}
 
     @property
@@ -660,8 +716,12 @@ class USVEnv(gym.Env):
         """读取活动目标世界坐标；调用方需要冻结奖励参考时应自行复制。"""
         return self.goal if self._target_index < 0 else self.waypoints[self._target_index]
 
-    def fork_for_rollout(self, target_selector):
-        """从选点回调处创建候选仿真，保留剩余预算和感知随机状态。"""
+    def fork_for_rollout(self, target_selector, *, freeze_domain_at_current_time=False):
+        """从选点回调处创建候选仿真，保留剩余预算和感知随机状态。
+
+        freeze_domain_at_current_time=True 时将非平稳域冻结在当前时刻，
+        用于开环规划器在决策时刻做因果公平仿真重排，避免泄露未来演化信息。
+        """
         self._require_reset()
         fork = copy.copy(self)
         # 场景几何在 step 中只读，回合可变状态及感知随机数单独复制。
@@ -670,13 +730,19 @@ class USVEnv(gym.Env):
         fork.visit_order = self.visit_order.copy()
         fork.trajectory = [self.trajectory[-1].copy()]
         fork.velocity_r_trajectory = [self.velocity_r_trajectory[-1].copy()]
+        fork.flow_history = [row.copy() for row in self.flow_history]
+        fork.flow_history_times = list(self.flow_history_times)
         fork._sensor_rng = copy.deepcopy(self._sensor_rng)
+        if freeze_domain_at_current_time and self._domain_runtime is not None:
+            fork._frozen_domain_time = float(self.elapsed_time)
+        fork.allow_midleg_replan = False
         fork.render_mode = fork._figure = None
         fork.target_selector = target_selector
         fork._target_index = fork._choose_target_index()
         # 候选只对决策点之后的碰撞负责，同一控制步此前的接触已发生。
         fork.collision = fork.step_collision = fork.out_of_bounds = False
         fork.collision_steps = 0
+        fork._collision_substeps = 0
         if self._next_control_substep is None:
             return fork, fork._get_observation(), fork._get_info()
         # 当前推力已在首子步更新，剩余物理子步继续保持该推力。
@@ -689,6 +755,10 @@ class USVEnv(gym.Env):
         rotation = robot.rotation()
         position = robot.position
         ground_body = robot.velocity[:2] @ rotation
+        dom = self._current_domain_state()
+        noise_scale = 1.0 if dom is None else float(dom["sensor_noise_scale"])
+        spike_prob = 0.0 if dom is None else float(dom["sensor_spike_prob"])
+        spike_std = 0.0 if dom is None else float(dom["sensor_spike_std"])
         objects = []
         if self.max_objects:
             for obstacle in self.obstacles:
@@ -696,9 +766,11 @@ class USVEnv(gym.Env):
                 observed_velocity = np.zeros(2)  # 静态障碍对地速度为零，测量值仍可含噪声。
                 radius = obstacle.radius
                 if self.perception_noise:
-                    observed_position += self._sensor_rng.normal(0.0, 0.05, size=2)
-                    observed_velocity += self._sensor_rng.normal(0.0, 0.05, size=2)
+                    observed_position += self._sensor_rng.normal(0.0, 0.05 * noise_scale, size=2)
+                    observed_velocity += self._sensor_rng.normal(0.0, 0.05 * noise_scale, size=2)
                     radius = 0.8 * radius + 0.2 * radius * self._sensor_rng.vonmises(0.0, 1.0) / np.pi
+                    if spike_prob > 0.0 and float(self._sensor_rng.random()) < spike_prob:
+                        observed_position += self._sensor_rng.normal(0.0, spike_std, size=2)
                 relative = (observed_position - position) @ rotation
                 if np.linalg.norm(relative) <= self.sensor_range + radius:
                     objects.append([*relative, *(observed_velocity @ rotation), radius])
@@ -724,6 +796,7 @@ class USVEnv(gym.Env):
 
     def _get_info(self, newly_visited=()):
         """返回访问记录、终止原因和碰撞指标；累计标志在脱离障碍后仍保留。"""
+        dom = self._current_domain_state()
         return {"success": self._reason == "success", "collision": self.collision,
                 "step_collision": self.step_collision, "collision_steps": self.collision_steps,
                 "closed_loop": self.closed_loop,
@@ -733,7 +806,10 @@ class USVEnv(gym.Env):
                 "new_waypoints": list(newly_visited), "num_visited": int(self.visited.sum()),
                 "step_count": self.step_count, "path_length": float(self.path_length),
                 "elapsed_time": float(self.elapsed_time), "energy_proxy": float(self.energy_proxy),
-                "path_smoothness": float(self.path_smoothness)}
+                "path_smoothness": float(self.path_smoothness),
+                "domain_severity": 0.0 if dom is None else float(dom["severity"]),
+                "midleg_replan": bool(getattr(self, "step_midleg_replan", False)),
+                "midleg_replan_count": int(getattr(self, "midleg_replan_count", 0))}
 
     def step(self, action):
         """执行一个控制动作，返回观测、奖励、任务终止、时间截断和诊断信息。"""
@@ -754,11 +830,20 @@ class USVEnv(gym.Env):
         distance_before = np.linalg.norm(target - self.robot.position)
         newly_visited = []
         self.step_collision = self.out_of_bounds = False
+        self.step_midleg_replan = False
 
         for substep in range(first_substep, self.robot.N):
             previous = self.robot.position
+            dom = self._current_domain_state()
             current = self.get_current_velocity(*previous)
-            self.robot.update_state(action, current, is_new_action=substep == 0)
+            if dom is None:
+                self.robot.update_state(action, current, is_new_action=substep == 0)
+            else:
+                self.robot.update_state(
+                    action, current, is_new_action=substep == 0,
+                    thruster_efficiency=dom["thruster_efficiency"],
+                    damping_scale=dom["damping_scale"],
+                )
             position = self.robot.position
             # 先约束实际位置，再统计航程、轨迹和到达；不反弹，也不清零速度或推力。
             constrained = np.clip(position, self.robot.r, self.map_size - self.robot.r)
@@ -786,6 +871,7 @@ class USVEnv(gym.Env):
             if any(np.linalg.norm(position - self._center(o)) <= self.robot.r + o.radius
                    for o in self.obstacles):
                 self.step_collision = True
+                self._collision_substeps += 1
             # 途径点自由访问，首次进入到达半径时标记，重复经过不会再次奖励。
             reached = np.flatnonzero((self.visited == 0) &
                                      (np.linalg.norm(self.waypoints - position, axis=1) <= self.visit_radius))
@@ -805,10 +891,30 @@ class USVEnv(gym.Env):
 
         # 同步最终位置处的对地速度，修正原观测滞后一个子步的问题。
         # 此处不修改积分次序，也不改变后续动力学轨迹。
-        self.robot.update_velocity(self.get_current_velocity(*self.robot.position))
+        final_current = self.get_current_velocity(*self.robot.position)
+        self.robot.update_velocity(final_current)
+        # 按 5m 航距下采样追加本步实测当地流速（严格因果，供决策层时空流场记忆使用）
+        last_xy = self.flow_history[-1][:2]
+        if float(np.hypot(self.robot.x - last_xy[0], self.robot.y - last_xy[1])) >= 5.0:
+            self.flow_history.append(
+                np.array([self.robot.x, self.robot.y, final_current[0], final_current[1]], dtype=np.float32)
+            )
+            self.flow_history_times.append(float(self.elapsed_time))
+            if len(self.flow_history) > 256:
+                self.flow_history = self.flow_history[-256:]
+                self.flow_history_times = self.flow_history_times[-256:]
         # 返回的新观测与下一动作目标同步，包括超时前最后一步发生的目标切换。
         self._next_control_substep = self.robot.N
         self._update_target()
+        # 可选的漂移触发中途重规划开关（默认关闭；仅在未到达新点且未结束时检查）
+        if (self.allow_midleg_replan and not self._terminated and not newly_visited
+                and self.target_selector is not None
+                and hasattr(self.target_selector, "should_replan")
+                and int(np.sum(self.visited == 0)) >= 2):
+            if bool(self.target_selector.should_replan(self.decision_context())):
+                self._target_index = self._choose_target_index()
+                self.step_midleg_replan = True
+                self.midleg_replan_count += 1
         self._next_control_substep = None
         self.step_count += 1
         self.collision = self.collision or self.step_collision

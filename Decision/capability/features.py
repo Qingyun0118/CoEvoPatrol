@@ -37,6 +37,15 @@ GRID_CHANNELS = 3
 GRID_X = 32
 GRID_Y = 16
 GRID_SHAPE = (GRID_CHANNELS, GRID_X, GRID_Y)
+
+# v2 高分辨率 6 通道流-障联合走廊栅格 + 连续窄道几何/流场记忆特征（100% 纯神经免 A*、SE(2) 不变）
+VEC_V2_DIM = 33
+GRID_V2_CHANNELS = 6
+GRID_V2_X = 64
+GRID_V2_Y = 32
+GRID_V2_SHAPE = (GRID_V2_CHANNELS, GRID_V2_X, GRID_V2_Y)
+FLOW_MEMORY_SIGMA = 14.0  # 实测流场高斯空间核尺度（m），匹配涡旋影响半径
+
 TERM_DIM = 7  # [cos_dh, sin_dh, vr_x/5, vr_y/5, yaw_rate, tl/1000, tr/1000]
 
 _SPEED_SCALE = 5.0
@@ -333,6 +342,274 @@ def build_corridor_grid(
         grid[2] = np.clip(1.0 - chord_dist / 8.0, 0.0, 1.0).astype(np.float32)
 
     return grid
+
+
+def build_static_corridor_grid_v2(
+    start,
+    target,
+    obstacles,
+    map_size,
+    boat_radius: float,
+) -> np.ndarray:
+    """构建 v2 高分辨率静态障碍/边界/直连中轴 3 通道走廊栅格 (3, 64, 32)，可在同回合缓存复用。"""
+    start_arr = np.asarray(start, dtype=np.float64).reshape(2)
+    goal_arr = np.asarray(target, dtype=np.float64).reshape(2)
+    map_wh = np.asarray(map_size, dtype=np.float64).reshape(2)
+    boat_r = float(boat_radius)
+    obs = obstacle_array(obstacles, boat_r)
+    length, _, ex, ey = _leg_frame(start_arr, goal_arr)
+
+    l_eff = max(length, 20.0)
+    u_coords = np.linspace(-0.15 * l_eff, 1.15 * l_eff, GRID_V2_X, dtype=np.float64)
+    v_coords = np.linspace(-40.0, 40.0, GRID_V2_Y, dtype=np.float64)
+    world_pts = (
+        start_arr[None, None, :]
+        + u_coords[:, None, None] * ex[None, None, :]
+        + v_coords[None, :, None] * ey[None, None, :]
+    )
+
+    grid = np.zeros((3, GRID_V2_X, GRID_V2_Y), dtype=np.float32)
+
+    # 通道 0：障碍接近度 [0, 1]（2.5m 横向高分辨，准确分辨 7m 窄通道与半径 4.5m 障碍）
+    if len(obs):
+        flat_pts = world_pts.reshape(-1, 2)
+        diff = flat_pts[:, None, :] - obs[None, :, :2]
+        clears = np.hypot(diff[..., 0], diff[..., 1]) - obs[None, :, 2]
+        min_clear_grid = np.min(clears, axis=1).reshape(GRID_V2_X, GRID_V2_Y)
+        grid[0] = np.clip(1.0 - min_clear_grid / 15.0, 0.0, 1.0).astype(np.float32)
+
+    # 通道 1：地图边界接近度 [0, 1]
+    wall_clear = np.minimum(
+        np.minimum(world_pts[..., 0] - boat_r, map_wh[0] - boat_r - world_pts[..., 0]),
+        np.minimum(world_pts[..., 1] - boat_r, map_wh[1] - boat_r - world_pts[..., 1]),
+    )
+    grid[1] = np.clip(1.0 - wall_clear / 10.0, 0.0, 1.0).astype(np.float32)
+
+    # 通道 2：直连中轴线脊背接近度（纯神经免 A*）
+    u_excess = np.maximum(0.0, np.maximum(-u_coords, u_coords - length))[:, None]
+    v_abs = np.abs(v_coords)[None, :]
+    chord_dist = np.hypot(u_excess, v_abs)
+    grid[2] = np.clip(1.0 - chord_dist / 8.0, 0.0, 1.0).astype(np.float32)
+    return grid
+
+
+def _prepare_flow_memory(
+    start_arr: np.ndarray,
+    current: np.ndarray,
+    flow_history: np.ndarray | None,
+    *,
+    is_ego_start: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """将本回合因果历史流速整理为 (K, 4) float64 数组 [x, y, vx, vy] 及对应时间权重 (K,)。
+
+    兼容原 4 列格式（默认权重全 1.0）与扩展 5 列格式 [x, y, vx, vy, temporal_weight]。
+    注意：只有当航段起点确实为当前艇位置 (is_ego_start=True) 或历史为空时，
+    才把 current 追加到 start_arr；评估远端未访内点 i->j 时绝不把艇当前位置的流速
+    错误盖章到未访问点 rem_pts[i] 上。
+    """
+    cur_row = np.array([[start_arr[0], start_arr[1], current[0], current[1]]], dtype=np.float64)
+    cur_w = np.array([1.0], dtype=np.float64)
+    if flow_history is None:
+        return (cur_row, cur_w) if is_ego_start else (np.zeros((0, 4), dtype=np.float64), np.zeros((0,), dtype=np.float64))
+    raw = np.asarray(flow_history, dtype=np.float64)
+    if raw.size == 0:
+        return (cur_row, cur_w) if is_ego_start else (np.zeros((0, 4), dtype=np.float64), np.zeros((0,), dtype=np.float64))
+    if raw.ndim == 2 and raw.shape[1] == 5:
+        hist = raw[:, :4]
+        weights = np.clip(raw[:, 4], 0.0, 1.0)
+    else:
+        hist = raw.reshape(-1, 4)
+        weights = np.ones((len(hist),), dtype=np.float64)
+    if len(hist) == 0:
+        return (cur_row, cur_w) if is_ego_start else (np.zeros((0, 4), dtype=np.float64), np.zeros((0,), dtype=np.float64))
+    if is_ego_start:
+        if float(np.hypot(hist[-1, 0] - start_arr[0], hist[-1, 1] - start_arr[1])) > 1.0:
+            return np.vstack([hist, cur_row]), np.concatenate([weights, cur_w])
+        # 同位置（<=1m）时用当前最新实测流速原地刷新末条记录，避免静止或慢速点位海流突变被旧历史覆盖
+        hist_updated = hist.copy()
+        weights_updated = weights.copy()
+        hist_updated[-1] = cur_row[0]
+        weights_updated[-1] = 1.0
+        return hist_updated, weights_updated
+    return hist, weights
+
+
+def attach_flow_memory_channels(
+    static_grid: np.ndarray,
+    start,
+    target,
+    current,
+    flow_history: np.ndarray | None = None,
+    *,
+    sigma: float = FLOW_MEMORY_SIGMA,
+    is_ego_start: bool = True,
+) -> np.ndarray:
+    """将本回合因果实测流场投影至 v2 走廊栅格，拼接为 6 通道 (6, 64, 32) 流-障联合栅格。"""
+    start_arr = np.asarray(start, dtype=np.float64).reshape(2)
+    goal_arr = np.asarray(target, dtype=np.float64).reshape(2)
+    cur_arr = np.asarray(current, dtype=np.float64).reshape(2)
+    length, _, ex, ey = _leg_frame(start_arr, goal_arr)
+
+    l_eff = max(length, 20.0)
+    u_coords = np.linspace(-0.15 * l_eff, 1.15 * l_eff, GRID_V2_X, dtype=np.float64)
+    v_coords = np.linspace(-40.0, 40.0, GRID_V2_Y, dtype=np.float64)
+    world_pts = (
+        start_arr[None, None, :]
+        + u_coords[:, None, None] * ex[None, None, :]
+        + v_coords[None, :, None] * ey[None, None, :]
+    )
+
+    mem, mem_w = _prepare_flow_memory(start_arr, cur_arr, flow_history, is_ego_start=is_ego_start)
+    if len(mem) == 0:
+        flow_grid = np.zeros((3, GRID_V2_X, GRID_V2_Y), dtype=np.float32)
+        return np.concatenate([static_grid, flow_grid], axis=0)
+    flat_pts = world_pts.reshape(-1, 2)  # (2048, 2)
+    dx = flat_pts[:, None, 0] - mem[None, :, 0]
+    dy = flat_pts[:, None, 1] - mem[None, :, 1]
+    inv_2s2 = 0.5 / (float(sigma) ** 2)
+    w = np.exp(-(dx * dx + dy * dy) * inv_2s2) * mem_w[None, :]  # (2048, K)
+    w_sum = np.sum(w, axis=1)
+    conf = 1.0 - np.exp(-w_sum)  # [0, 1]
+    denom = w_sum + 1e-8
+    vx_w = (w @ mem[:, 2]) / denom
+    vy_w = (w @ mem[:, 3]) / denom
+
+    u_loc = (vx_w * ex[0] + vy_w * ex[1]) * conf / 3.0
+    v_loc = (vx_w * ey[0] + vy_w * ey[1]) * conf / 3.0
+
+    flow_grid = np.empty((3, GRID_V2_X, GRID_V2_Y), dtype=np.float32)
+    flow_grid[0] = np.clip(u_loc, -2.0, 2.0).reshape(GRID_V2_X, GRID_V2_Y).astype(np.float32)
+    flow_grid[1] = np.clip(v_loc, -2.0, 2.0).reshape(GRID_V2_X, GRID_V2_Y).astype(np.float32)
+    flow_grid[2] = conf.reshape(GRID_V2_X, GRID_V2_Y).astype(np.float32)
+    return np.concatenate([static_grid, flow_grid], axis=0)
+
+
+def extract_leg_vector_v2(
+    state: dict,
+    target,
+    obstacles,
+    map_size,
+    boat_radius: float,
+    flow_history: np.ndarray | None = None,
+    *,
+    sigma: float = FLOW_MEMORY_SIGMA,
+    is_ego_start: bool = True,
+) -> np.ndarray:
+    """提取 v2 33 维航段向量特征：原 23 维无 A* 特征 + 10 维连续障碍窄道几何与因果流场记忆特征。"""
+    base23 = extract_leg_vector(state, target, obstacles, map_size, boat_radius, ref_path=None, use_astar=False)
+    start = np.asarray(state["position"], dtype=np.float64).reshape(2)
+    goal = np.asarray(target, dtype=np.float64).reshape(2)
+    boat_r = float(boat_radius)
+    obs = obstacle_array(obstacles, boat_r)  # [x, y, obs_r + boat_r]
+    length, _, ex, ey = _leg_frame(start, goal)
+    current = np.asarray(state["current"], dtype=np.float64).reshape(2)
+
+    if len(obs) > 0:
+        rel = obs[:, :2] - start[None, :]
+        u = rel @ ex
+        v = rel @ ey
+        r_eff = obs[:, 2]
+        straight_clears = _segment_point_distances(obs[:, :2], start, goal) - r_eff
+        exact_chord_clear = float(np.min(straight_clears))
+        n_direct_hit = float(np.sum(straight_clears <= 0.0))
+        narrow_mask = (u >= -5.0) & (u <= length + 5.0) & (np.abs(v) <= r_eff + 8.0)
+        n_narrow_band = float(np.sum(narrow_mask))
+
+        # 走廊内（|v| <= 24m）障碍对之间的最窄净通过缝隙（已扣除整艘船体直径 2*boat_r）
+        corr_mask = (u >= -10.0) & (u <= length + 10.0) & (np.abs(v) <= 24.0)
+        corr_obs = obs[corr_mask]
+        if len(corr_obs) >= 2:
+            # obs[:, 2] = obs_r + boat_r，故两圆心距 - (r_eff_i + r_eff_j) = 表面净缝隙 - 2*boat_r
+            cdiff = corr_obs[:, None, :2] - corr_obs[None, :, :2]
+            cdist = np.hypot(cdiff[..., 0], cdiff[..., 1])
+            gaps = cdist - (corr_obs[:, None, 2] + corr_obs[None, :, 2])
+            np.fill_diagonal(gaps, np.inf)
+            min_pair_margin = float(np.min(gaps))
+        else:
+            min_pair_margin = 30.0
+
+        start_min_clear = float(np.min(np.hypot(obs[:, 0] - start[0], obs[:, 1] - start[1]) - r_eff))
+        goal_min_clear = float(np.min(np.hypot(obs[:, 0] - goal[0], obs[:, 1] - goal[1]) - r_eff))
+
+        # 5 条平行走廊弦（偏移 -24, -12, 0, +12, +24 m）的最大最小净空，判断是否存在宽敞绕行通道
+        best_lane_clear = exact_chord_clear
+        for off in (-24.0, -12.0, 12.0, 24.0):
+            lc = float(np.min(_segment_point_distances(obs[:, :2], start + off * ey, goal + off * ey) - r_eff))
+            if lc > best_lane_clear:
+                best_lane_clear = lc
+    else:
+        exact_chord_clear = 30.0
+        n_direct_hit = 0.0
+        n_narrow_band = 0.0
+        min_pair_margin = 30.0
+        start_min_clear = 30.0
+        goal_min_clear = 30.0
+        best_lane_clear = 30.0
+
+    # 沿直连弦 16 个采样点查询因果流场记忆（沿程顺逆流、横流强度与观测覆盖率）
+    mem, mem_w = _prepare_flow_memory(start, current, flow_history, is_ego_start=is_ego_start)
+    if len(mem) > 0:
+        ts = np.linspace(0.0, 1.0, 16, dtype=np.float64)
+        chord_pts = start[None, :] + ts[:, None] * (goal - start)[None, :]
+        dx = chord_pts[:, None, 0] - mem[None, :, 0]
+        dy = chord_pts[:, None, 1] - mem[None, :, 1]
+        w = np.exp(-(dx * dx + dy * dy) * (0.5 / (float(sigma) ** 2))) * mem_w[None, :]
+        w_sum = np.sum(w, axis=1)
+        conf = 1.0 - np.exp(-w_sum)
+        denom = w_sum + 1e-8
+        vx_c = (w @ mem[:, 2]) / denom
+        vy_c = (w @ mem[:, 3]) / denom
+        u_c = vx_c * ex[0] + vy_c * ex[1]
+        v_c = vx_c * ey[0] + vy_c * ey[1]
+        conf_sum = float(np.sum(conf))
+        if conf_sum > 1e-6:
+            mean_u = float(np.sum(u_c * conf) / conf_sum)
+            mean_abs_v = float(np.sum(np.abs(v_c) * conf) / conf_sum)
+        else:
+            mean_u = float(current @ ex)
+            mean_abs_v = float(abs(current @ ey))
+        mean_conf = float(np.mean(conf))
+    else:
+        mean_u = float(current @ ex)
+        mean_abs_v = float(abs(current @ ey))
+        mean_conf = 0.0
+
+    extra10 = np.array(
+        [
+            float(np.clip(exact_chord_clear / 15.0, -1.0, 2.0)),
+            float(np.clip(n_direct_hit / 5.0, 0.0, 2.0)),
+            float(np.clip(n_narrow_band / 8.0, 0.0, 2.0)),
+            float(np.clip(min_pair_margin / 15.0, -0.5, 2.0)),
+            float(np.clip(start_min_clear / 15.0, -0.5, 2.0)),
+            float(np.clip(goal_min_clear / 15.0, -0.5, 2.0)),
+            float(np.clip(best_lane_clear / 15.0, -1.0, 2.0)),
+            float(np.clip(mean_u / 3.0, -2.0, 2.0)),
+            float(np.clip(mean_abs_v / 3.0, 0.0, 2.0)),
+            float(np.clip(mean_conf, 0.0, 1.0)),
+        ],
+        dtype=np.float32,
+    )
+    vec = np.concatenate([base23, extra10], axis=0)
+    assert vec.shape == (VEC_V2_DIM,)
+    return vec
+
+
+def extract_leg_features_v2(
+    state: dict,
+    target,
+    obstacles,
+    map_size,
+    boat_radius: float,
+    flow_history: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """提取 v2 33 维向量与 6 通道高分辨率 (6, 64, 32) 流-障联合走廊栅格。"""
+    start = np.asarray(state["position"], dtype=np.float64).reshape(2)
+    goal = np.asarray(target, dtype=np.float64).reshape(2)
+    current = np.asarray(state["current"], dtype=np.float64).reshape(2)
+    static_grid = build_static_corridor_grid_v2(start, goal, obstacles, map_size, boat_radius)
+    grid = attach_flow_memory_channels(static_grid, start, goal, current, flow_history=flow_history)
+    vec = extract_leg_vector_v2(state, goal, obstacles, map_size, boat_radius, flow_history=flow_history)
+    return vec, grid
 
 
 def extract_leg_vector(
