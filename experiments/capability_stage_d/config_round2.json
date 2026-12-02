@@ -45,7 +45,7 @@
     "name": "pi1_capability_tour_coevo",
     "transfer_mode": "actor_critic"
   },
-  "task_config": "experiments/decision_pipeline/tasks/patrol8.json",
+  "task_config": "experiments/dynamic_benchmark/configs/dynamic_patrol8.json",
   "observation": {
     "profile": "local_goal"
   },

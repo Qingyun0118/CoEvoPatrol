@@ -162,3 +162,12 @@ smoke 使用单独标记和缩小预算，正式配置默认每任务每种子 1
 新配置显式使用evaluation.selection_profile：single_leg按单航段成功率、无碰撞成功率、成功PL选来源；task_cost对四组统一按成功率、无碰撞成功率、访问比例、真实J选模。evaluation.cost_reference保存共享权重/尺度及来源、标定SHA，与动作决策配置分离。未指定profile的旧实验行为保持不变。
 
 三十个固定诊断场景位于decision_pipeline/scenarios，order/turn/detour各10例，种子40000–40029；只用于模型完成后的独立轨迹评估，不进入训练、标定或选模。复合岛只在固定绕行场景允许放松障碍额外净空，物理圆不重叠并保留至少30m膨胀后外绕净宽；随机训练采样规则不变。场景设计仅用几何筛选，不根据任何策略胜负更换病例。
+
+## 全动态海洋基准与外部基线评估约定
+
+- 全动态基准统一采用 `selection_profile="collision_free_success"`（无碰撞成功率 CF-SR 优先），不使用与底层控制器耦合的综合代价 $J$ 或标定尺子，所有评估表直接报告原始多目标物理指标（`SR / CF-SR / CR / TSR / PL / PT / EC / Sm / MinClear / IT`）。
+- **GRL-EF（`ext_liu_gat_pomo_rollout`）推理耗时口径**：`planning_seconds`（及报表中的 `IT/ep`、`IT/dec`）**只计算高层决策规划耗时**（三点 Simpson 边矩阵构建 + GAT-POMO 神经网络前向解码与候选提取），**不计入底层控制器仿真重排运行时间**（`rollout_ranker` 执行耗时另行单独记录在 `rollout_seconds` 字段），以确保与 GA、LKH-3、SFF*、POMO、AM、NAR4TSP 等基线公平对比高层决策规划耗时。
+- **刚体弹性碰撞、损耗性能衰减与瘫痪机制（`USVEnv` 全局默认开启）**：
+  - 外生动态漂移障碍在 `Env/domain_evolution.py` 中与地图边界、静态岛礁及其他漂移障碍按二维刚体弹性碰撞（恢复系数 `obstacle_restitution=0.6`、水动力阻尼弛豫 `obstacle_drag_tau=2.0 s`）解算，保持跨算法 CRN 严格一致且避免沿墙堆积。
+  - `USVEnv` 默认开启 `rigid_body_collision=True` 与 `collision_damage_enabled=True`：USV 撞击边界或静/动态障碍时执行位置分离与法向弹性反弹（`collision_restitution=0.6` + 切向轻阻尼与斜碰偏航扰动）；仅与静态/动态障碍物碰撞按法向相对撞击速率累计损耗 $\Delta D = 0.08 + 0.06 v_{\text{imp}}^2$（障碍权重 `1.0`、默认边界权重 `wall_damage_weight=0.0` 即碰边界不产生损耗、同源冷却窗 `1.0 s`）；损耗降低推进器效能 $\eta_{\text{dmg}}=\max(0,1-D)$ 并增大阻尼 $1+0.5D$；当 $D \ge 1.0$ 时推进与制动能力归零并立即以 `termination_reason="paralyzed"` 终止回合（`terminated=True`）。底层 45 维 `local_goal` 观测保持兼容不变，损耗/健康度/瘫痪明细写入 `info` 与 `decision_context`。
+- **WAM-V 16 双体艇外形渲染约定**：轨迹静态图与 HTML5 交互式动画统一通过 `Visualization/wamv_geometry.py` 绘制参考仓库同款 WAM-V 16 双体艇（双片体尖艏/中段/尾段 + 双横梁与底座 + 中央载荷平台 + 双尾推），并随损耗/瘫痪状态着色与展示健康度。

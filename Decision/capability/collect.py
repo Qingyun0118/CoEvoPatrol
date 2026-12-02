@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from Decision.distance import DistanceTourSelector
-from Decision.geometry import ReferencePlanner
+from Decision.geometry import ReferencePlanner, obstacles_signature
 from Decision.heuristic import _estimate_resolved, resolve_config as resolve_heuristic_config
 from runtime import build_env, json_value, load_checkpoint, project_path, write_json
 
@@ -34,13 +34,16 @@ from .features import (
     TRAJ_FORMAT_VERSION,
     VEC_DIM,
     compute_leg_safety,
+    compute_leg_safety_from_runtime,
     encode_terminal_state,
     extract_leg_features,
     resample_trajectory,
 )
 
-DEFAULT_PATROL_TASK = "experiments/decision_pipeline/tasks/patrol8.json"
-DEFAULT_SINGLE_LEG_TASK = "experiments/decision_pipeline/tasks/single_leg.json"
+from experiments.dynamic_benchmark.seed_registry import get_protected_seeds as _dynamic_protected_seeds
+
+DEFAULT_PATROL_TASK = "experiments/dynamic_benchmark/configs/dynamic_patrol8.json"
+DEFAULT_SINGLE_LEG_TASK = "experiments/dynamic_benchmark/configs/dynamic_single_leg.json"
 PROTECTED_SEEDS = (
     set(range(10000, 10010))
     | set(range(20000, 20100))
@@ -49,6 +52,7 @@ PROTECTED_SEEDS = (
     | set(range(60000, 60030))
     | set(range(61000, 61030))
     | set(range(62000, 62030))
+    | _dynamic_protected_seeds()
 )
 
 
@@ -157,6 +161,7 @@ def _build_leg_record(
     valid_reach: bool,
     leg_steps: int,
     use_astar: bool = True,
+    domain_runtime=None,
 ) -> dict:
     """将单段真实执行轨迹打包为统一训练样本。"""
     vec, grid, ref_path = extract_leg_features(
@@ -170,9 +175,22 @@ def _build_leg_record(
     )
     dt = float(start_ctx["dt"])
     boat_r = float(start_ctx["boat_radius"])
-    s_hinge, min_clear, collision = compute_leg_safety(
-        traj_slice[:, :2], start_ctx["obstacles"], boat_r, dt=dt, d0=SAFETY_MARGIN_D0
+    t_start = float(start_ctx.get("metrics", {}).get("elapsed_time", 0.0))
+    s_hinge, min_clear, collision = compute_leg_safety_from_runtime(
+        traj_slice[:, :2],
+        domain_runtime,
+        start_ctx["obstacles"],
+        boat_r,
+        t_start=t_start,
+        dt=dt,
+        d0=SAFETY_MARGIN_D0,
     )
+    # 刚体弹性碰撞会执行位置分离（轨迹位于障碍表面外侧 ~1e-3 m），必须结合真实 collision_substeps 首尾差判定碰撞
+    coll_sub_delta = int(end_ctx.get("collision_substeps", 0)) - int(start_ctx.get("collision_substeps", 0))
+    if coll_sub_delta > 0:
+        collision = True
+        min_clear = min(float(min_clear), 0.0)
+        s_hinge = max(float(s_hinge), float(coll_sub_delta) * dt)
 
     m0, m1 = start_ctx["metrics"], end_ctx["metrics"]
     costs = np.array(
@@ -291,13 +309,20 @@ def _run_patrol_episode(
         if len(thrust_all) != len(traj_all):
             thrust_all = np.resize(thrust_all, (len(traj_all), 2))
 
-        planner = ReferencePlanner(end_ctx, resolution=2.0, safety_margin=1.0) if use_astar else None
+        # 按每航段起点的真实因果障碍地图按需构造/复用 A* 规划器，严禁使用回合结束时的未来障碍地图
+        planner: ReferencePlanner | None = None
+        planner_obs_sig = None
         events = selector.events
         waypoints = np.asarray(end_ctx["waypoints"], dtype=np.float64).reshape(-1, 2)
         goal_pos = np.asarray(end_ctx["goal"], dtype=np.float64).reshape(2)
 
         for idx, ev in enumerate(events):
             start_ctx = ev["context"]
+            if use_astar:
+                obs_sig = obstacles_signature(start_ctx["obstacles"])
+                if planner is None or obs_sig != planner_obs_sig:
+                    planner = ReferencePlanner(start_ctx, resolution=2.0, safety_margin=1.0)
+                    planner_obs_sig = obs_sig
             chosen = int(ev["chosen_index"])
             target_pos = goal_pos if chosen < 0 else waypoints[chosen]
             s_idx = int(ev["traj_idx"])
@@ -341,6 +366,7 @@ def _run_patrol_episode(
                 valid_reach=valid_reach,
                 leg_steps=leg_steps,
                 use_astar=use_astar,
+                domain_runtime=getattr(env, "_domain_runtime", None),
             )
             records.append(rec)
     finally:
@@ -425,6 +451,7 @@ def _run_single_leg_episode(
             valid_reach=True,
             leg_steps=max(1, int(end_ctx["step_count"])),
             use_astar=use_astar,
+            domain_runtime=getattr(env, "_domain_runtime", None),
         )
         return [rec]
     finally:

@@ -152,9 +152,11 @@ def build_env(config, task, scene=None):
         scene = sketch_scene(closed_loop=task == "closed")
     if scene is not None:
         kwargs.update(copy.deepcopy(scene))
-        # 快照已经确定端点和初始艏向，不能重新应用训练时的随机初始化。
+        # 快照已经确定端点、背景流和初始艏向，不能重新应用训练时的随机初始化。
         kwargs["endpoint_sampling"] = None
         kwargs["random_initial_heading"] = False
+        kwargs["initial_heading_range"] = None
+        kwargs["random_background_current"] = None
         # 固定快照的数量由列表推导，避免与随机场景数量发生冲突。
         for list_name, count_name in (("waypoints", "num_waypoints"),
                                        ("obstacles", "num_obstacles"), ("vortices", "num_vortices")):
@@ -170,6 +172,15 @@ def build_env(config, task, scene=None):
     env = USVEnv(**kwargs)
     if env.closed_loop != (task == "closed"):
         raise ValueError("起终点配置与请求的 open/closed 任务不一致")
+    if (
+        env.target_selector is not None
+        and hasattr(env.target_selector, "set_oracle_flow_fn")
+        and getattr(env.target_selector, "config", {}).get("oracle_current")
+    ):
+        # 严格因果：仅查询当前决策时刻的瞬时全图流场，不泄露 t > elapsed_time 的未来演化
+        env.target_selector.set_oracle_flow_fn(
+            lambda x, y, _e=env: _e.get_current_velocity(x, y, t=float(_e.elapsed_time))
+        )
     return env
 
 
@@ -192,7 +203,7 @@ def load_checkpoint(path, device="auto"):
     decision = metadata.get("decision", metadata["config"].get("decision"))
     if decision is None and metadata.get("experiment") in (
             "pi1_distance_tour", "pi1_heuristic_greedy", "pi1_heuristic_tour",
-            "pi1_capability_tour", "pi1_capability_tour_coevo"):
+            "pi1_external_baseline", "pi1_capability_tour", "pi1_capability_tour_coevo"):
         raise ValueError("目标决策检查点缺少冻结决策配置，不能退回最近邻")
     if decision is not None:
         metadata["decision"] = resolve_decision_config(decision)

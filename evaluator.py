@@ -132,6 +132,10 @@ def summarize_records(records):
         "collision_steps_mean": (float(np.mean([r["collision_steps"] for r in records]))
                                  if all("collision_steps" in r for r in records) else None),
         "timeout_count": sum(r["termination_reason"] == "time_limit" for r in records),
+        "paralysis_episodes": sum(bool(r.get("paralyzed")) or r.get("termination_reason") == "paralyzed" for r in records),
+        "paralysis_rate": sum(bool(r.get("paralyzed")) or r.get("termination_reason") == "paralyzed" for r in records) / len(records),
+        "damage_mean": (float(np.mean([r["damage"] for r in records]))
+                        if all("damage" in r for r in records) else None),
         "num_visited_mean": float(np.mean([r["num_visited"] for r in records])),
         "episode_return_mean": float(np.mean([r["episode_return"] for r in records])),
         "failure_counts": dict(Counter(str(r["termination_reason"]) for r in records if not r["success"])),
@@ -257,17 +261,26 @@ def main(argv=None):
     if not output_dir.is_absolute():
         output_dir = PROJECT_ROOT / output_dir
     if "final_task" in metadata:
-        from experiments.scenes import load_or_create_suite
+        from experiments.scenes import load_or_create_suite, load_verified_suite
 
         final_task = metadata["final_task"]
         evaluation = metadata.get("evaluation", final_task.get("evaluation", config["evaluation"]))
         seeds = evaluation[f"{args.split}_seeds"]
-        suite_path = evaluation.get("suite_path")
-        if isinstance(suite_path, dict):
-            suite_path = suite_path[args.split]
-        if suite_path is None:
-            suite_path = Path(evaluation["suite_root"]) / f"{args.split}.json"
-        suite = load_or_create_suite(final_task, seeds, suite_path)
+        explicit_suite_path = evaluation.get(f"{args.split}_suite_path") or config.get("evaluation", {}).get(f"{args.split}_suite_path")
+        if explicit_suite_path:
+            suite = load_verified_suite(
+                explicit_suite_path,
+                final_task["task"],
+                seeds,
+                expected_env=final_task.get("env"),
+            )
+        else:
+            suite_path = evaluation.get("suite_path")
+            if isinstance(suite_path, dict):
+                suite_path = suite_path[args.split]
+            if suite_path is None:
+                suite_path = Path(evaluation["suite_root"]) / f"{args.split}.json"
+            suite = load_or_create_suite(final_task, seeds, suite_path)
         logging = config.get("logging", {})
         writer = SummaryWriter(str(output_dir / "tensorboard"),
                                flush_secs=logging.get("flush_secs", 30),

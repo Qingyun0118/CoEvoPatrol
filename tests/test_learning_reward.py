@@ -26,7 +26,10 @@ class LearningRewardTests(unittest.TestCase):
         energy = 5e-5 * (after["energy_proxy"] - before["energy_proxy"])
         smoothness = 1.499683 * (after["path_smoothness"] - before["path_smoothness"])
         self.assertAlmostEqual(learning, native - energy - smoothness)
-        self.assertEqual(set(terms), {"native_reward", "learning_reward", "energy_penalty", "smoothness_penalty"})
+        self.assertEqual(
+            set(terms),
+            {"native_reward", "learning_reward", "energy_penalty", "smoothness_penalty", "damage_penalty", "collision_relief"},
+        )
         self.assertAlmostEqual(terms["native_reward"], native)
         self.assertAlmostEqual(terms["learning_reward"], learning)
         self.assertAlmostEqual(terms["energy_penalty"], energy)
@@ -97,7 +100,8 @@ class LearningRewardTests(unittest.TestCase):
     def test_native_timestep_progress_visit_success_collision_and_boundary_all_remain(self):
         radius = Robot().r
         env = environment(goal=(radius, 21.), waypoints=[(radius, 21.)],
-                          obstacles=[(4., 25., 1.)], progress_weight=1.)
+                          obstacles=[(4., 25., 1.)], progress_weight=1.,
+                          rigid_body_collision=False, collision_damage_enabled=False)
         self.addCleanup(env.close)
         env.robot.left_thrust, env.robot.right_thrust = 400., -200.
         before = metrics(env)

@@ -33,7 +33,7 @@ def scripted_step(env, positions):
     """用已知子步位移验证切换时机，水动力本身由独立对照测试覆盖。"""
     positions = iter(positions)
 
-    def move(action, current_velocity, is_new_action=False):
+    def move(action, current_velocity, is_new_action=False, **_kwargs):
         env.robot.x, env.robot.y = next(positions)
 
     with patch.object(env.robot, "update_state", side_effect=move):

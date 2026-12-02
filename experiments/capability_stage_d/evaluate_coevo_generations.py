@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
+from Decision.capability.features import SAFETY_MARGIN_D0, compute_trajectory_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
 from experiments.eval_fingerprint import (
@@ -32,8 +32,8 @@ from experiments.eval_fingerprint import (
 from experiments.scoring import actual_cost, resolve_cost_reference
 from runtime import load_checkpoint, project_path, write_json
 
-DEFAULT_RANDOM_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
-DEFAULT_STRUCTURED_SUITE = "experiments/decision_pipeline/scenarios/test.json"
+DEFAULT_RANDOM_SUITE = "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json"
+DEFAULT_STRUCTURED_SUITE = "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json"
 DEFAULT_CALIBRATION = "Results/decision_calibration/pi_a_20_8.json"
 
 
@@ -53,8 +53,8 @@ def _summarize(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dic
             if npz_path.is_file():
                 traj = np.load(npz_path)["trajectory"]
                 boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
-                s_h, mc, _ = compute_leg_safety(
-                    traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
+                s_h, mc, _ = compute_trajectory_safety(
+                    traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                 )
                 rec["safety_hinge10"] = float(s_h)
                 rec["min_clear"] = float(mc)

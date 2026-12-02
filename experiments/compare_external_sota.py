@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
+from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety, compute_trajectory_safety
 from Decision.capability.model import CapabilityEnsemble
 from Decision.external import LIU_ROLLOUT_STRATEGY
 from evaluator import _run_episode, evaluate_suite, summarize_records
@@ -39,8 +39,8 @@ from experiments.eval_fingerprint import (
 from experiments.scoring import METRICS, actual_cost, resolve_cost_reference
 from runtime import build_env, load_checkpoint, project_path, write_json
 
-DEFAULT_RANDOM8_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
-DEFAULT_STRUCT8_SUITE = "experiments/decision_pipeline/scenarios/test.json"
+DEFAULT_RANDOM8_SUITE = "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json"
+DEFAULT_STRUCT8_SUITE = "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json"
 DEFAULT_CALIBRATION = "Results/decision_calibration/pi_a_20_8.json"
 DEFAULT_EXTERNAL_MODELS_DIR = "Results/external_baselines/models"
 TD3_ROLLOUT_METHOD = "GRL-EF(TD3-rollout)"
@@ -52,14 +52,14 @@ def _load_cost_reference(calibration_path: str | Path) -> dict:
 
 
 def _rank_td3_rollouts(env, agent, encoder, cost_ref, routes):
-    """从同一个决策状态仿真每条不同的候选顺序，包含唯一返航段。"""
+    """从同一个决策状态仿真每条不同的候选顺序，包含唯一返航段（在 t0 冻结非平稳域，严禁泄露未来海况）。"""
     before = {key: getattr(env, key) for key in METRICS}
     candidates = []
     for route in dict.fromkeys(routes):
         def next_target(context):
             return next((index for index in route if not context["visited"][index]), -1)
 
-        fork, obs, info = env.fork_for_rollout(next_target)
+        fork, obs, info = env.fork_for_rollout(next_target, freeze_domain_at_current_time=True)
         try:
             while info["termination_reason"] is None:
                 action = agent.act(encoder(obs), deterministic=True)
@@ -93,35 +93,49 @@ def _rank_td3_rollouts(env, agent, encoder, cost_ref, routes):
 
 
 def _bind_td3_rollout_ranker(agent, encoder, cost_ref, env):
-    """仅由独立评估器向选序器绑定共享控制器的仿真重排入口（及忠实原文的全流场 Simpson 回调）。"""
+    """仅由独立评估器向选序器绑定共享控制器的因果仿真重排入口（及 t0 全图流场 Simpson 回调）。"""
     env.target_selector.rollout_ranker = partial(_rank_td3_rollouts, env, agent, encoder, cost_ref)
     if (
         hasattr(env.target_selector, "set_oracle_flow_fn")
         and env.target_selector.config.get("oracle_current")
     ):
         env.target_selector.set_oracle_flow_fn(
-            lambda x, y, _e=env: _e.get_current_velocity(x, y)
+            lambda x, y, _e=env: _e.get_current_velocity(x, y, t=float(_e.elapsed_time))
         )
 
 
-def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dict) -> dict:
+def _compute_episode_safety(
+    traj_xy: np.ndarray,
+    scene: dict,
+    boat_r: float,
+    *,
+    dt: float = 0.05,
+    d0: float = SAFETY_MARGIN_D0,
+) -> tuple[float, float, bool]:
+    """计算整条轨迹的安全惩罚与最小表面净空；若场景含动态漂移障碍则逐子步按实时障碍位置计算。"""
+    return compute_trajectory_safety(traj_xy, scene, boat_r, dt=dt, d0=d0)
+
+
+def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dict | None = None) -> dict:
     s_succ, mc_succ, j_succ = [], [], []
     default_boat_r = float(np.hypot(5.0, 2.5) / 2.0)
     for rec in records:
-        rec["actual_cost"] = actual_cost(rec, cost_ref)
+        if cost_ref is not None:
+            rec["actual_cost"] = actual_cost(rec, cost_ref)
         traj_rel = rec.get("trajectory_file")
         if traj_rel:
             npz_path = eval_dir / traj_rel
             if npz_path.is_file():
                 traj = np.load(npz_path)["trajectory"]
                 boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
-                s_h, mc, _ = compute_leg_safety(
-                    traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
+                s_h, mc, _ = _compute_episode_safety(
+                    traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                 )
                 rec["safety_hinge10"] = float(s_h)
                 rec["min_clear"] = float(mc)
         if rec["success"]:
-            j_succ.append(float(rec["actual_cost"]))
+            if cost_ref is not None and "actual_cost" in rec:
+                j_succ.append(float(rec["actual_cost"]))
             if "safety_hinge10" in rec:
                 s_succ.append(float(rec["safety_hinge10"]))
             if "min_clear" in rec:
@@ -140,10 +154,20 @@ def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_
         if "decision_count" in dec_sum and dec_num_ep
         else None
     )
-    num_wp = max(1, int(records[0]["scene"]["num_waypoints"])) if records and "num_waypoints" in records[0]["scene"] else (
-        max(1, len(records[0]["scene"].get("waypoints", []))) if records else 8
-    )
-    tsr = float(summary["num_visited_mean"]) / float(num_wp)
+    # 逐回合按各自真实途径点数计算访问比例再求均值，避免混合规模套件（如 8 点 + 12 点）访问率超过 100%
+    if records and all("num_visited" in rec for rec in records):
+        per_ep_tsr = []
+        for rec in records:
+            sc = rec.get("scene") or {}
+            n_wp = int(sc["num_waypoints"]) if "num_waypoints" in sc else len(sc.get("waypoints", []))
+            per_ep_tsr.append(min(1.0, float(rec["num_visited"]) / float(max(1, n_wp))))
+        tsr = float(np.mean(per_ep_tsr))
+    elif records:
+        sc0 = records[0].get("scene") or {}
+        n_wp = int(sc0["num_waypoints"]) if "num_waypoints" in sc0 else max(1, len(sc0.get("waypoints", [])))
+        tsr = min(1.0, float(summary["num_visited_mean"]) / float(max(1, n_wp)))
+    else:
+        tsr = 0.0
 
     # 若为 structured_8，按 order / turn / detour 分组统计（同时兼容 category 字段与 case_id 前缀）
     def _rec_category(r: dict) -> str | None:
@@ -170,7 +194,17 @@ def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_
                 "path_length": float(np.mean([r["path_length"] for r in sub_succ])) if sub_succ else None,
                 "elapsed_time": float(np.mean([r["elapsed_time"] for r in sub_succ])) if sub_succ else None,
                 "energy_proxy": float(np.mean([r["energy_proxy"] for r in sub_succ])) if sub_succ else None,
-                "actual_cost": float(np.mean([r["actual_cost"] for r in sub_succ])) if sub_succ else None,
+                "path_smoothness": float(np.mean([r["path_smoothness"] for r in sub_succ])) if sub_succ else None,
+                "min_clear": (
+                    float(np.mean([r["min_clear"] for r in sub_succ if "min_clear" in r]))
+                    if any("min_clear" in r for r in sub_succ)
+                    else None
+                ),
+                "actual_cost": (
+                    float(np.mean([r["actual_cost"] for r in sub_succ if "actual_cost" in r]))
+                    if cost_ref is not None and any("actual_cost" in r for r in sub_succ)
+                    else None
+                ),
             }
 
     return {

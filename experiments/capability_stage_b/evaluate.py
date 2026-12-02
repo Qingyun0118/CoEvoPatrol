@@ -232,7 +232,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--random-suite", type=Path, default=Path(DEFAULT_RANDOM_SUITE))
     parser.add_argument("--structured-suite", type=Path, default=Path(DEFAULT_STRUCTURED_SUITE))
-    parser.add_argument("--baseline-root", type=Path, default=Path(DEFAULT_BASELINE_EVAL_ROOT))
+    parser.add_argument("--baseline-root", type=Path, default=None)
     parser.add_argument("--stage-a-root", type=Path, default=Path(DEFAULT_STAGE_A_ROOT))
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--num-samples", type=int, default=8)

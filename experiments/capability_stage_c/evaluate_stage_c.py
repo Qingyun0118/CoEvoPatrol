@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
+from Decision.capability.features import SAFETY_MARGIN_D0, compute_trajectory_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
 from experiments.eval_fingerprint import (
@@ -33,7 +33,7 @@ from experiments.eval_fingerprint import (
     compute_eval_fingerprint,
     write_eval_fingerprint,
 )
-from experiments.scenes import load_or_create_suite
+from experiments.dynamic_benchmark.suites import DEFAULT_DYNAMIC_SUITE_ROOT, ensure_scale_suites
 from experiments.scoring import actual_cost, resolve_cost_reference
 from runtime import json_value, load_checkpoint, project_path, write_json
 
@@ -46,14 +46,14 @@ DEFAULT_POINTER_MODEL = "Results/capability_stage_c/model/pointer_policy.pt"
 DEFAULT_CALIBRATION = "Results/decision_calibration/pi_a_20_8.json"
 DEFAULT_STAGE_D_REPORT = "Results/capability_stage_d/eval_coevo_r2/stage_d_report.json"
 
-DEFAULT_RANDOM8_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
-DEFAULT_STRUCT8_SUITE = "experiments/decision_pipeline/scenarios/test.json"
-LARGE_SCALE_SUITE_ROOT = "Results/shared_scenes/stage_c_large_scale"
+DEFAULT_RANDOM8_SUITE = "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json"
+DEFAULT_STRUCT8_SUITE = "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json"
+LARGE_SCALE_SUITE_ROOT = "Results/shared_scenes/dynamic_v1/full/scale"
 
 SCALE_SPECS = {
-    "scale_10": {"num_waypoints": 10, "max_steps": 2400, "seeds": list(range(60000, 60030))},
-    "scale_12": {"num_waypoints": 12, "max_steps": 2800, "seeds": list(range(61000, 61030))},
-    "scale_15": {"num_waypoints": 15, "max_steps": 3200, "seeds": list(range(62000, 62030))},
+    "scale_10": {"num_waypoints": 10, "max_steps": 2400, "seeds": list(range(220000, 220050))},
+    "scale_12": {"num_waypoints": 12, "max_steps": 2800, "seeds": list(range(221000, 221050))},
+    "scale_15": {"num_waypoints": 15, "max_steps": 3200, "seeds": list(range(222000, 222050))},
 }
 
 
@@ -64,49 +64,13 @@ def _load_cost_reference(calibration_path: str | Path) -> tuple[dict, dict]:
 
 
 def _ensure_large_scale_suites() -> dict[str, str]:
-    """加载或生成 N=10, 12, 15 的共享固定测试场景套件。"""
-    base_env = {
-        "num_waypoints": 10,
-        "num_obstacles": 20,
-        "num_vortices": 8,
-        "waypoints": None,
-        "obstacles": None,
-        "vortices": None,
-        "map_size": [200.0, 200.0],
-        "start": [5.0, 5.0],
-        "goal": None,
-        "closed_loop": True,
-        "target_selection": "nearest_on_reach",
-        "background_current": [0.2, 0.1],
-        "obstacle_radius": 4.0,
-        "vortex_core_radius_range": [5.0, 8.0],
-        "vortex_edge_speed_range": [1.0, 1.5],
-        "clearance": 10.0,
-        "max_sampling_attempts": 5000,
-        "visit_radius": 2.0,
-        "waypoint_boundary_clearance": 5.0,
-        "max_steps": 2400,
-        "sensor_range": 20.0,
-        "max_objects": 5,
-        "perception_noise": True,
-        "timestep_penalty": -0.1,
-        "progress_weight": 1.0,
-        "waypoint_reward": 10.0,
-        "goal_reward": 50.0,
-        "collision_penalty": -50.0,
-        "boundary_penalty": -1.0,
+    """加载或生成与八点动态套件同源的全动态 N=10, 12, 15 规模扩展测试套件。"""
+    dyn_paths = ensure_scale_suites(DEFAULT_DYNAMIC_SUITE_ROOT, smoke=False)
+    return {
+        "scale_10": str(dyn_paths["scale_dynamic_10"].resolve()),
+        "scale_12": str(dyn_paths["scale_dynamic_12"].resolve()),
+        "scale_15": str(dyn_paths["scale_dynamic_15"].resolve()),
     }
-    paths = {}
-    root = project_path(LARGE_SCALE_SUITE_ROOT)
-    for name, spec in SCALE_SPECS.items():
-        env_cfg = copy.deepcopy(base_env)
-        env_cfg["num_waypoints"] = int(spec["num_waypoints"])
-        env_cfg["max_steps"] = int(spec["max_steps"])
-        task_cfg = {"task": "closed", "env": env_cfg}
-        suite_path = root / f"patrol{spec['num_waypoints']}_20_8" / "test.json"
-        load_or_create_suite(task_cfg, spec["seeds"], suite_path)
-        paths[name] = str(suite_path.resolve())
-    return paths
 
 
 def _augment_records(eval_dir: Path, records: list[dict], cost_ref: dict) -> dict:
@@ -121,8 +85,8 @@ def _augment_records(eval_dir: Path, records: list[dict], cost_ref: dict) -> dic
                 if npz_path.is_file():
                     traj = np.load(npz_path)["trajectory"]
                     boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
-                    s_h, mc, _ = compute_leg_safety(
-                        traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
+                    s_h, mc, _ = compute_trajectory_safety(
+                        traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                     )
                     rec["safety_hinge10"] = float(s_h)
                     rec["min_clear"] = float(mc)

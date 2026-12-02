@@ -81,8 +81,8 @@ class TestDomainEvolution(unittest.TestCase):
             self.assertEqual(len(scene["domain_evolution"]["vortex_drifts"]), 6)
 
             # 从同一快照构造两个独立环境，施加完全不同动作轨迹，验证相同物理时刻同坐标海流逐浮点一致
-            env_ctrl_a = USVEnv(**scene)
-            env_ctrl_b = USVEnv(**scene)
+            env_ctrl_a = USVEnv(**scene, collision_damage_enabled=False)
+            env_ctrl_b = USVEnv(**scene, collision_damage_enabled=False)
             env_ctrl_a.reset(seed=99)
             env_ctrl_b.reset(seed=99)
 

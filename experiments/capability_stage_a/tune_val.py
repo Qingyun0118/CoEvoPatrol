@@ -17,11 +17,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
+from Decision.capability.features import SAFETY_MARGIN_D0, compute_trajectory_safety
 from evaluator import evaluate_suite
 from runtime import json_value, load_checkpoint, project_path, write_json
 
-DEFAULT_VAL_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/validation.json"
+DEFAULT_VAL_SUITE = "Results/shared_scenes/dynamic_v1/full/core/val_dynamic_8.json"
 DEFAULT_CALIBRATION = "Results/decision_calibration/pi_a_20_8.json"
 # 从训练集（split==0, reached==1）计算并冻结的 5 维均值尺度 [PL, PT, EC, S_smooth, S_hinge10]
 FROZEN_TRAIN_MEANS = [148.31, 74.58, 81320.18, 9.08, 312.97]
@@ -102,7 +102,7 @@ def _eval_one(job: dict) -> tuple[str, str, dict]:
     for rec in records:
         npz = run_dir / rec["trajectory_file"]
         traj = np.load(npz)["trajectory"]
-        sh, mc, _ = compute_leg_safety(traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
+        sh, mc, _ = compute_trajectory_safety(traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
         if rec["success"]:
             s_succ.append(float(sh))
             mc_succ.append(float(mc))

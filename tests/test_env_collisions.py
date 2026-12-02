@@ -26,7 +26,7 @@ def scripted_step(env, positions):
     """只指定原始子步位置，保留环境自己的裁剪、奖励和任务判定。"""
     positions = iter(positions)
 
-    def move(action, current_velocity, is_new_action=False):
+    def move(action, current_velocity, is_new_action=False, **_kwargs):
         env.robot.x, env.robot.y = next(positions)
 
     with patch.object(env.robot, "update_state", side_effect=move):
@@ -137,7 +137,7 @@ class CollisionAndBoundaryTests(unittest.TestCase):
                       [4., .4, .2]))
         for event, options, velocity in scenarios:
             with self.subTest(event=event):
-                env = environment(**options)
+                env = environment(rigid_body_collision=False, collision_damage_enabled=False, **options)
                 env.robot.velocity_r = np.array(velocity)
                 env.robot.left_thrust, env.robot.right_thrust = 123., 77.
                 reference = Robot()
@@ -242,12 +242,85 @@ class WaypointBoundarySamplingTests(unittest.TestCase):
                     environment(**{name: value})
         env = environment(waypoints=None, num_waypoints=12,
                           waypoint_boundary_clearance=0., boundary_penalty=-2.5)
-        margin = Robot().r + 2.
+        margin = Robot().r + env.visit_radius
         self.assertTrue(np.all(env.waypoints >= margin))
         self.assertTrue(np.all(env.waypoints <= 100. - margin))
         _, reward, _, _, info = scripted_step(env, [(-10., 40.)] * 10)
         self.assertTrue(info["out_of_bounds"])
         self.assertAlmostEqual(reward, -2.6)
+
+
+class RigidBodyCollisionAndDamageTests(unittest.TestCase):
+    """验证默认全局开启的刚体弹性碰撞、损耗性能衰减、瘫痪终止与 WAM-V 几何绘制。"""
+
+    def test_default_elastic_wall_and_obstacle_bounce_reverses_normal_velocity(self):
+        # 1) 边界刚体弹性反弹：向西撞墙后 x 方向速度反转为正、位置不穿透边界，且默认不产生损耗（wall_damage_weight=0.0）
+        env_w = environment(start=(3.0, 50.0))
+        self.assertTrue(env_w.rigid_body_collision and env_w.collision_damage_enabled)
+        self.assertEqual(env_w.wall_damage_weight, 0.0)
+        env_w.robot.velocity_r = np.array([-2.5, 0.2, 0.0])
+        _, _, term, trunc, info = env_w.step([0.0, 0.0])
+        self.assertFalse(term or trunc)
+        self.assertTrue(info["out_of_bounds"])
+        self.assertGreaterEqual(env_w.robot.x, env_w.robot.r - 1e-9)
+        self.assertGreater(env_w.robot.velocity_r[0], 0.0)
+        self.assertAlmostEqual(info["damage"], 0.0, places=9)
+        self.assertEqual(info["damage_events"], [])
+        self.assertGreaterEqual(info["wall_collisions"], 1)
+
+        # 2) 静态障碍刚体弹性反弹：向东撞障后位置严格分离、x 方向速度反转且产生正损耗
+        env_o = environment(start=(37.0, 20.0), obstacles=[(45.0, 20.0, 4.0)])
+        env_o.robot.velocity_r = np.array([3.0, 0.0, 0.0])
+        _, _, term_o, _, info_o = env_o.step([0.0, 0.0])
+        self.assertFalse(term_o)
+        self.assertTrue(info_o["collision"])
+        dist_after = float(np.linalg.norm(env_o.robot.position - np.array([45.0, 20.0])))
+        self.assertGreaterEqual(dist_after, env_o.robot.r + 4.0)
+        self.assertLess(env_o.robot.velocity_r[0], 0.0)
+        self.assertGreater(info_o["damage"], 0.0)
+
+    def test_damage_degrades_thruster_performance_and_paralyzes_at_threshold(self):
+        # 1) 损耗越高，同动作下的纵向推进加速度越低
+        env_fresh = environment(start=(40.0, 50.0))
+        env_hurt = environment(start=(40.0, 50.0))
+        env_hurt.damage = 0.6
+        env_fresh.step([1.0, 1.0])
+        env_hurt.step([1.0, 1.0])
+        self.assertGreater(env_fresh.robot.velocity_r[0], env_hurt.robot.velocity_r[0] * 1.8)
+
+        # 2) 损耗达 1.0 触发瘫痪：立即 terminated、推力归零、termination_reason="paralyzed" 且叠瘫痪惩罚
+        env_p = environment(start=(38.0, 20.0), obstacles=[(45.0, 20.0, 4.0)],
+                            damage_base=0.6, damage_velocity_coeff=0.1, paralysis_penalty=-100.0)
+        env_p.damage = 0.55
+        env_p.robot.velocity_r = np.array([2.5, 0.0, 0.0])
+        env_p.robot.left_thrust = env_p.robot.right_thrust = 600.0
+        _, reward, term, trunc, info = env_p.step([0.0, 0.0])
+        self.assertTrue(term)
+        self.assertFalse(trunc)
+        self.assertTrue(info["paralyzed"])
+        self.assertEqual(info["termination_reason"], "paralyzed")
+        self.assertAlmostEqual(info["damage"], 1.0, places=6)
+        self.assertAlmostEqual(info["health"], 0.0, places=6)
+        self.assertEqual((env_p.robot.left_thrust, env_p.robot.right_thrust), (0.0, 0.0))
+        self.assertLess(reward, -120.0)  # 含 collision_penalty(-50) + paralysis_penalty(-100)
+
+    def test_fork_isolates_damage_and_wamv_geometry_renders(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from Visualization.wamv_geometry import wamv_json_spec, wamv_parts_body_frame
+
+        env = environment(start=(37.0, 20.0), obstacles=[(45.0, 20.0, 4.0)])
+        env.damage = 0.35
+        fork, _, _ = env.fork_for_rollout(None)
+        fork.damage = 0.9
+        self.assertAlmostEqual(env.damage, 0.35, places=6)
+
+        parts = wamv_parts_body_frame(5.0, 2.5)
+        self.assertEqual(len(parts), 9)
+        self.assertEqual(len(wamv_json_spec(5.0, 2.5)), 9)
+        fig, _ = env.plot_scene()
+        plt.close(fig)
 
 
 if __name__ == "__main__":

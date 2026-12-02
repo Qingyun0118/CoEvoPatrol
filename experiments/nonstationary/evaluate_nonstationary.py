@@ -89,12 +89,19 @@ def _rank_td3_rollouts_causal(env, agent, encoder, cost_ref, routes):
             "num_visited": info["num_visited"],
             "termination_reason": info["termination_reason"],
             "control_steps": info["step_count"] - env.step_count,
-            "actual_cost": actual_cost(metrics, cost_ref),
+            "actual_cost": actual_cost(metrics, cost_ref) if cost_ref is not None else float(metrics["path_length"]),
             **metrics,
         })
 
     def selection_key(index):
         run = candidates[index]
+        if cost_ref is None:
+            return (
+                not (run["success"] and not run["collision"]),
+                not run["success"],
+                -run["num_visited"],
+                run["path_length"],
+            )
         return (
             not run["success"],
             not (run["success"] and not run["collision"]),

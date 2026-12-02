@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from Decision.capability.features import SAFETY_MARGIN_D0, compute_leg_safety
+from Decision.capability.features import SAFETY_MARGIN_D0, compute_trajectory_safety
 from Decision.capability.model import CapabilityEnsemble
 from evaluator import evaluate_suite
 from experiments.eval_fingerprint import (
@@ -27,9 +27,10 @@ from experiments.eval_fingerprint import (
 )
 from runtime import json_value, load_checkpoint, project_path, write_json
 
-DEFAULT_RANDOM_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
-DEFAULT_STRUCTURED_SUITE = "experiments/decision_pipeline/scenarios/test.json"
-DEFAULT_BASELINE_EVAL_ROOT = "Results/comparisons/frozen_pi_a_four_decisions_20261104_201551/evaluations"
+DEFAULT_RANDOM_SUITE = "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json"
+DEFAULT_STRUCTURED_SUITE = "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json"
+# 禁止默认合并历史静态场景基线结果；仅在显式提供 --baseline-root 且场景完全匹配时才允许合并
+DEFAULT_BASELINE_EVAL_ROOT: str | None = None
 
 # 覆盖 3 维主轴与 2 维退化（w_smooth=0）的标准偏好扫描集合：[w_eff(EC), w_smooth, w_safe(S_hinge10)]
 DEFAULT_OMEGA_PRESETS = {
@@ -51,9 +52,9 @@ def _augment_safety_metrics(eval_dir: Path, records: list[dict]) -> dict:
             npz_path = eval_dir / traj_rel
             if npz_path.is_file():
                 traj = np.load(npz_path)["trajectory"]
-                boat_r = float(np.hypot(5.0, 2.5) / 2.0)
-                s_h, mc, _ = compute_leg_safety(
-                    traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
+                boat_r = float(rec.get("scene", {}).get("boat_radius", np.hypot(5.0, 2.5) / 2.0))
+                s_h, mc, _ = compute_trajectory_safety(
+                    traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
                 )
                 rec["safety_hinge10"] = float(s_h)
                 rec["min_clear"] = float(mc)
@@ -123,7 +124,41 @@ def _common_success_comparison(method_records: dict[str, list[dict]]) -> dict:
     return out
 
 
-def _load_existing_baselines(baseline_root: Path, suite_name: str) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+def _verify_baseline_records_match_suite(records: list[dict], expected_suite: dict, method: str, suite_name: str) -> None:
+    """校验待合并基线评估记录与当前套件场景完全一致，严禁静动态或跨套件混表。"""
+    cases = expected_suite.get("cases", [])
+    if len(records) != len(cases):
+        raise ValueError(
+            f"基线 {method} ({suite_name}) 回合数 {len(records)} 与目标套件 {len(cases)} 不一致，拒绝混表"
+        )
+    for rec, case in zip(records, cases):
+        rec_seed = rec.get("seed")
+        case_seed = case.get("seed")
+        if int(rec_seed) != int(case_seed):
+            raise ValueError(
+                f"基线 {method} ({suite_name}) 种子 {rec_seed} 与目标套件 {case_seed} 不一致，拒绝混表"
+            )
+        rec_scene = rec.get("scene") or {}
+        case_scene = case.get("scene") or {}
+        rec_de = rec_scene.get("domain_evolution")
+        case_de = case_scene.get("domain_evolution")
+        rec_dyn = isinstance(rec_de, dict) and bool(rec_de) and bool(rec_de.get("enabled", True))
+        case_dyn = isinstance(case_de, dict) and bool(case_de) and bool(case_de.get("enabled", True))
+        if rec_dyn != case_dyn:
+            raise ValueError(
+                f"基线 {method} ({suite_name}) 动态海况标志 ({rec_dyn}) 与目标套件 ({case_dyn}) 不一致，拒绝静动态混表"
+            )
+        if len(rec_scene.get("waypoints", [])) != len(case_scene.get("waypoints", [])):
+            raise ValueError(
+                f"基线 {method} ({suite_name}) 途径点数与目标套件不一致，拒绝混表"
+            )
+
+
+def _load_existing_baselines(
+    baseline_root: Path,
+    suite_name: str,
+    expected_suite: dict | None = None,
+) -> tuple[dict[str, dict], dict[str, list[dict]]]:
     summaries, rec_map = {}, {}
     suite_dir = baseline_root / suite_name
     if not suite_dir.is_dir():
@@ -135,6 +170,8 @@ def _load_existing_baselines(baseline_root: Path, suite_name: str) -> tuple[dict
         if ep_file.is_file() and sum_file.is_file():
             records = json.loads(ep_file.read_text(encoding="utf-8"))
             summary = json.loads(sum_file.read_text(encoding="utf-8"))
+            if expected_suite is not None:
+                _verify_baseline_records_match_suite(records, expected_suite, method, suite_name)
             summaries[method] = _summarize_method(m_dir, records, summary)
             rec_map[method] = records
     return summaries, rec_map
@@ -289,7 +326,7 @@ def evaluate_stage_a(
         suite_summaries: dict[str, dict] = {}
         suite_records: dict[str, list[dict]] = {}
         if base_root_path is not None and max_cases is None:
-            b_sums, b_recs = _load_existing_baselines(base_root_path, suite_name)
+            b_sums, b_recs = _load_existing_baselines(base_root_path, suite_name, expected_suite=suites[suite_name])
             suite_summaries.update(b_sums)
             suite_records.update(b_recs)
 
@@ -322,7 +359,7 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path, help="评估产物输出目录")
     parser.add_argument("--random-suite", type=Path, default=Path(DEFAULT_RANDOM_SUITE))
     parser.add_argument("--structured-suite", type=Path, default=Path(DEFAULT_STRUCTURED_SUITE))
-    parser.add_argument("--baseline-root", type=Path, default=Path(DEFAULT_BASELINE_EVAL_ROOT))
+    parser.add_argument("--baseline-root", type=Path, default=None)
     parser.add_argument("--device", default="cpu", help="cpu 或 cuda")
     parser.add_argument("--collision-threshold", type=float, default=None)
     parser.add_argument("--reach-threshold", type=float, default=None)

@@ -16,6 +16,7 @@ FINETUNE_MODES = {"pi1_finetune": "actor_only",
                  "pi1_finetune_actor_critic": "actor_critic",
                  "pi1_heuristic_greedy": "actor_only", "pi1_heuristic_tour": "actor_only",
                  "pi1_distance_tour": "actor_only",
+                 "pi1_external_baseline": "actor_only",
                  "pi1_capability_tour": "actor_only",
                  "pi1_capability_tour_coevo": "actor_critic"}
 HEURISTIC_EXPERIMENTS = {"pi1_heuristic_greedy": "cost_greedy",
@@ -80,7 +81,7 @@ def resolve_selection_reference(evaluation, calibration_path=None, pretrained=No
     """为新实验显式选择评分方式，最近邻/距离巡回也能共用标定尺度。"""
     evaluation = copy.deepcopy(evaluation)
     profile = evaluation.get("selection_profile")
-    if profile not in (None, "single_leg", "task_cost"):
+    if profile not in (None, "single_leg", "task_cost", "collision_free_success"):
         raise ValueError("未知evaluation.selection_profile")
     if profile != "task_cost":
         return evaluation

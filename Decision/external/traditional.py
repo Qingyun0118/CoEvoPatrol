@@ -13,7 +13,7 @@ from time import perf_counter
 
 import numpy as np
 
-from Decision.geometry import ReferencePlanner
+from Decision.geometry import ReferencePlanner, obstacles_signature
 
 from . import EXTERNAL_TRADITIONAL_STRATEGIES
 from .cost_models import (
@@ -523,6 +523,7 @@ class ExternalTraditionalSelector:
     def reset(self):
         self.trace = []
         self._planner = None
+        self._obs_sig = None
         self._path_cache: dict[tuple[tuple[float, float], tuple[float, float]], np.ndarray | None] = {}
         self._pending = None
         self._open_loop_plan = None
@@ -575,17 +576,13 @@ class ExternalTraditionalSelector:
         remaining = sorted(int(i) for i in np.flatnonzero(np.asarray(context["visited"]) == 0))
         self._close_previous(context)
 
-        if self._planner is None:
-            self._planner = ReferencePlanner(
-                context, self.config["grid_resolution"], self.config["safety_margin"]
-            )
-
         pos0 = np.asarray(context["position"], dtype=np.float64).reshape(2)
         goal_pos = np.asarray(context["goal"], dtype=np.float64).reshape(2)
         current = np.asarray(context["current"], dtype=np.float64).reshape(2)
         points = np.asarray(context["waypoints"], dtype=np.float64).reshape(-1, 2)
 
-        # Open-loop（原论文静态一次性规划）：出发前锁定完整访问顺序，到点顺序取下一未访点
+        # Open-loop（原论文静态一次性规划）：出发前锁定完整访问顺序，到点顺序取下一未访点；
+        # 必须置于障碍签名检查与 ReferencePlanner 重建之前，避免漂移障碍变化触发无效重建并抬高 IT/ep。
         if self.config.get("replan_mode") == "open_loop" and self._open_loop_plan is not None:
             visited_arr = np.asarray(context["visited"])
             rem_plan = [int(idx) for idx in self._open_loop_plan if idx >= 0 and not visited_arr[idx]]
@@ -607,6 +604,17 @@ class ExternalTraditionalSelector:
             self._pending = (len(self.trace) - 1, [float(context["metrics"][k]) for k in BASE_ENV_METRICS])
             self._counts["planning_seconds"] += elapsed
             return int(chosen)
+
+        obs_sig = obstacles_signature(context.get("obstacles", ()))
+        if obs_sig != self._obs_sig:
+            self._path_cache.clear()
+            self._planner = None
+            self._obs_sig = obs_sig
+
+        if self._planner is None:
+            self._planner = ReferencePlanner(
+                context, self.config["grid_resolution"], self.config["safety_margin"]
+            )
 
         m = len(remaining)
         if m == 0:

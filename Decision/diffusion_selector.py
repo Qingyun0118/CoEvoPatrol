@@ -27,7 +27,7 @@ from Decision.capability_selector import (
     _canonical_state,
     solve_second_order_tour_dp,
 )
-from Decision.geometry import ReferencePlanner
+from Decision.geometry import ReferencePlanner, obstacles_signature
 
 from .diffusion.diffusion_model import LatentTrajectoryModel
 
@@ -158,6 +158,7 @@ class DiffusionTourSelector:
     def reset(self):
         self.trace = []
         self._planner = None
+        self._obs_sig = None
         self._geom_cache = {}
         self._pending = None
         self._counts = {
@@ -237,12 +238,17 @@ class DiffusionTourSelector:
             raise ValueError("扩散精确巡回的剩余途径点超过上限")
         self._close_previous(context)
 
+        obstacles = context["obstacles"]
+        obs_sig = obstacles_signature(obstacles)
+        if obs_sig != self._obs_sig:
+            self._geom_cache.clear()
+            self._planner = None
+            self._obs_sig = obs_sig
+
         if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
-
-        obstacles = context["obstacles"]
         map_size = np.asarray(context["map_size"], dtype=np.float64)
         boat_r = float(context["boat_radius"])
         current = np.asarray(context["current"], dtype=np.float64).reshape(2)

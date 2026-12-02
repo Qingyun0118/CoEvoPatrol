@@ -30,6 +30,7 @@ from Decision.capability.features import (
     TERM_DIM,
     VEC_V2_DIM,
     compute_leg_safety,
+    compute_leg_safety_from_runtime,
     encode_terminal_state,
     extract_leg_features_v2,
 )
@@ -75,7 +76,7 @@ def _make_tier_env_config(tier: str, seed: int) -> dict:
         "vortex_edge_speed_range": [1.0, 1.5],
         "clearance": 10.0,
         "max_sampling_attempts": 10000,
-        "visit_radius": 2.0,
+        "visit_radius": 3.0,
         "waypoint_boundary_clearance": 5.0,
         "max_steps": 2000,
         "sensor_range": 20.0,
@@ -167,9 +168,21 @@ def _collect_chunk_worker(args: tuple) -> list[dict]:
                 traj_slice = traj_all[s_idx : e_idx + 1]
                 dt = float(start_ctx["dt"])
                 boat_r = float(start_ctx["boat_radius"])
-                s_hinge, min_clear, collision = compute_leg_safety(
-                    traj_slice[:, :2], start_ctx["obstacles"], boat_r, dt=dt, d0=SAFETY_MARGIN_D0
+                t_start_leg = float(start_ctx.get("metrics", {}).get("elapsed_time", 0.0))
+                s_hinge, min_clear, collision = compute_leg_safety_from_runtime(
+                    traj_slice[:, :2],
+                    getattr(env, "_domain_runtime", None),
+                    start_ctx["obstacles"],
+                    boat_r,
+                    t_start=t_start_leg,
+                    dt=dt,
+                    d0=SAFETY_MARGIN_D0,
                 )
+                coll_sub_delta = int(nxt_ctx.get("collision_substeps", 0)) - int(start_ctx.get("collision_substeps", 0))
+                if coll_sub_delta > 0:
+                    collision = True
+                    min_clear = min(float(min_clear), 0.0)
+                    s_hinge = max(float(s_hinge), float(coll_sub_delta) * dt)
                 m0, m1 = start_ctx["metrics"], nxt_ctx["metrics"]
                 costs = np.array(
                     [

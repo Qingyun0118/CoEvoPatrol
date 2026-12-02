@@ -28,7 +28,7 @@ from Decision.capability.features import (
 )
 from Decision.capability.model import CapabilityEnsemble
 from Decision.capability_selector import BASE_ENV_METRICS, _load_cached_ensemble
-from Decision.geometry import ReferencePlanner
+from Decision.geometry import ReferencePlanner, obstacles_signature
 from Decision.pointer.graph import (
     build_capability_graph,
     pointer_guided_search_on_graph,
@@ -190,6 +190,7 @@ class PointerTourSelector:
     def reset(self):
         self.trace = []
         self._planner = None
+        self._obs_sig = None
         self._geom_cache: dict[tuple[tuple[float, float], tuple[float, float]], tuple[np.ndarray | None, np.ndarray]] = {}
         self._pending = None
         self._counts = {
@@ -259,12 +260,17 @@ class PointerTourSelector:
             raise ValueError("剩余未访问途径点数量超过 PointerTourSelector 容量上限")
         self._close_previous(context)
 
+        obstacles = context["obstacles"]
+        obs_sig = obstacles_signature(obstacles)
+        if obs_sig != self._obs_sig:
+            self._geom_cache.clear()
+            self._planner = None
+            self._obs_sig = obs_sig
+
         if self.use_astar and self._planner is None:
             self._planner = ReferencePlanner(
                 context, self.config["grid_resolution"], self.config["safety_margin"]
             )
-
-        obstacles = context["obstacles"]
         map_size = np.asarray(context["map_size"], dtype=np.float64)
         boat_r = float(context["boat_radius"])
         current = np.asarray(context["current"], dtype=np.float64).reshape(2)

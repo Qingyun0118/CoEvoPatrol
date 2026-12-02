@@ -106,8 +106,9 @@ class TestInLoopCoEvolution(unittest.TestCase):
         )
         cap_model = Path("Results/capability_stage_d/capability_r1/model/capability_ensemble.pt")
         cal_path = Path("Results/decision_calibration/pi_a_20_8.json")
-        if not (pretrained.is_file() and cap_model.is_file() and cal_path.is_file()):
-            self.skipTest("缺少阶段 D Round-1 检查点或标定文件")
+        task_cfg = Path("experiments/dynamic_benchmark/configs/dynamic_patrol8.json")
+        if not (pretrained.is_file() and cap_model.is_file() and cal_path.is_file() and task_cfg.is_file()):
+            self.skipTest("缺少阶段 D Round-1 检查点、标定或任务配置")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             run_dirs = inloop_coevo_main(

@@ -23,13 +23,15 @@ from Decision.capability.features import (
     DEFAULT_OMEGA,
     SAFETY_MARGIN_D0,
     compute_leg_safety,
+    compute_leg_safety_from_runtime,
+    compute_trajectory_safety,
     resolve_omega,
 )
 from evaluator import _run_episode, _finish_evaluation
 from runtime import build_env, json_value, load_checkpoint, project_path, write_json
 
-DEFAULT_STRUCTURED_SUITE = "experiments/decision_pipeline/scenarios/test.json"
-DEFAULT_RANDOM_SUITE = "Results/shared_scenes/decision_pipeline/patrol8_20_8/test.json"
+DEFAULT_STRUCTURED_SUITE = "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json"
+DEFAULT_RANDOM_SUITE = "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json"
 FROZEN_TRAIN_MEANS = [148.31, 74.58, 81320.18, 9.08, 312.97]
 
 
@@ -59,9 +61,19 @@ def _snapshot_env(env) -> dict:
         "step_collision": bool(env.step_collision),
         "out_of_bounds": bool(env.out_of_bounds),
         "collision_steps": int(env.collision_steps),
+        "collision_substeps": int(getattr(env, "_collision_substeps", 0)),
+        "wall_collisions": int(getattr(env, "wall_collisions", 0)),
+        "damage": float(getattr(env, "damage", 0.0)),
+        "step_damage": float(getattr(env, "step_damage", 0.0)),
+        "paralyzed": bool(getattr(env, "paralyzed", False)),
+        "damage_events": copy.deepcopy(getattr(env, "damage_events", [])),
+        "last_damage_time": dict(getattr(env, "_last_damage_time", {})),
         "target_index": int(env._target_index),
         "sensor_rng_state": copy.deepcopy(env._sensor_rng.bit_generator.state),
         "traj_last": env.trajectory[-1].copy(),
+        "vel_r_last": env.velocity_r_trajectory[-1].copy() if getattr(env, "velocity_r_trajectory", None) else r.velocity_r[:2].copy(),
+        "flow_history": [row.copy() for row in getattr(env, "flow_history", [])],
+        "flow_history_times": list(getattr(env, "flow_history_times", [])),
     }
 
 
@@ -87,9 +99,19 @@ def _restore_env(env, snap: dict):
     env.step_collision = snap["step_collision"]
     env.out_of_bounds = snap["out_of_bounds"]
     env.collision_steps = snap["collision_steps"]
+    env._collision_substeps = snap["collision_substeps"]
+    env.wall_collisions = snap["wall_collisions"]
+    env.damage = snap["damage"]
+    env.step_damage = snap["step_damage"]
+    env.paralyzed = snap["paralyzed"]
+    env.damage_events = copy.deepcopy(snap["damage_events"])
+    env._last_damage_time = dict(snap["last_damage_time"])
     env._target_index = snap["target_index"]
     env._sensor_rng.bit_generator.state = copy.deepcopy(snap["sensor_rng_state"])
     env.trajectory = [snap["traj_last"].copy()]
+    env.velocity_r_trajectory = [snap["vel_r_last"].copy()]
+    env.flow_history = [row.copy() for row in snap["flow_history"]]
+    env.flow_history_times = list(snap["flow_history_times"])
 
 
 class _HoldTargetSelector:
@@ -127,6 +149,7 @@ def _rollout_one_leg(
     env._target_index = int(target_idx)
     obs = env._get_observation()
     boat_r = float(env.robot.r)
+    t_start_leg = float(env.elapsed_time)
     obs_list = [{"x": o.x, "y": o.y, "radius": o.radius} for o in env.obstacles]
 
     steps = 0
@@ -143,7 +166,18 @@ def _rollout_one_leg(
 
     reached = bool(env.visited[target_idx] == 1) if target_idx >= 0 else bool(env._reason == "success")
     traj = np.asarray(env.trajectory, dtype=np.float64)
-    leg_sh, _, _ = compute_leg_safety(traj[:, :2], obs_list, boat_r, dt=env.robot.dt, d0=SAFETY_MARGIN_D0)
+    leg_sh, _, _ = compute_leg_safety_from_runtime(
+        traj[:, :2],
+        getattr(env, "_domain_runtime", None),
+        obs_list,
+        boat_r,
+        t_start=t_start_leg,
+        dt=env.robot.dt,
+        d0=SAFETY_MARGIN_D0,
+    )
+    coll_sub_delta = int(getattr(env, "_collision_substeps", 0)) - int(snap.get("collision_substeps", 0))
+    if coll_sub_delta > 0:
+        leg_sh = max(float(leg_sh), float(coll_sub_delta) * float(env.robot.dt))
     new_snap = _snapshot_env(env)
     return new_snap, reached, prev_s_hinge + float(leg_sh)
 
@@ -352,7 +386,7 @@ def _oracle_case_worker(job: dict) -> tuple[int, dict]:
 
     boat_r = float(np.hypot(5.0, 2.5) / 2.0)
     traj = np.load(Path(job["output_dir"]) / rec["trajectory_file"])["trajectory"]
-    sh, mc, _ = compute_leg_safety(traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
+    sh, mc, _ = compute_trajectory_safety(traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
     rec["safety_hinge10"] = float(sh)
     rec["min_clear"] = float(mc)
     rec["oracle_plan"] = plan
@@ -371,7 +405,7 @@ def _load_completed_oracle_episode(out_dir: Path, episode_idx: int, seed: int) -
         rec = json.loads(rj.read_text(encoding="utf-8"))
         boat_r = float(np.hypot(5.0, 2.5) / 2.0)
         traj = np.load(tz)["trajectory"]
-        sh, mc, _ = compute_leg_safety(traj[:, :2], rec["scene"]["obstacles"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
+        sh, mc, _ = compute_trajectory_safety(traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0)
         rec["safety_hinge10"] = float(sh)
         rec["min_clear"] = float(mc)
         if "oracle_search_seconds" not in rec:

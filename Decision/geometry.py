@@ -8,6 +8,19 @@ import math
 import numpy as np
 
 
+def obstacles_signature(obstacles) -> tuple[tuple[float, float, float], ...]:
+    """返回当前障碍物列表的确定性位置/半径签名，用于动态障碍下及时失效几何缓存。"""
+    if not obstacles:
+        return ()
+    sig = []
+    for o in obstacles:
+        if isinstance(o, dict):
+            sig.append((round(float(o["x"]), 3), round(float(o["y"]), 3), round(float(o["radius"]), 3)))
+        else:
+            sig.append((round(float(o.x), 3), round(float(o.y), 3), round(float(o.radius), 3)))
+    return tuple(sig)
+
+
 class ReferencePlanner:
     """八邻接A*与视线简化；所有连接均检查完整线段，不允许对角穿障。"""
 

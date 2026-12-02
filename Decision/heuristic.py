@@ -9,7 +9,7 @@ from time import perf_counter
 
 import numpy as np
 
-from .geometry import ReferencePlanner
+from .geometry import ReferencePlanner, obstacles_signature
 
 
 METRICS = ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")
@@ -197,6 +197,7 @@ class HeuristicSelector:
     def reset(self):
         self.trace = []
         self._planner = None
+        self._obs_sig = None
         self._pending = None
         self._counts = {"decision_count": 0, "planning_seconds": 0.,
                         "infeasible_candidates": 0, "fallback_count": 0,
@@ -242,9 +243,11 @@ class HeuristicSelector:
         if self.strategy == "cost_tour" and len(remaining) > self.config["max_exact_waypoints"]:
             raise ValueError("完整次序规划的剩余途径点超过精确枚举容量")
         self._close_previous(context)
-        if self._planner is None:
+        obs_sig = obstacles_signature(context.get("obstacles", ()))
+        if self._planner is None or obs_sig != self._obs_sig:
             self._planner = ReferencePlanner(context, self.config["grid_resolution"],
                                              self.config["safety_margin"])
+            self._obs_sig = obs_sig
         points = np.asarray(context["waypoints"], dtype=float).reshape(-1, 2)
         cache = {}
 

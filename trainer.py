@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import time
 
 import numpy as np
@@ -14,7 +15,7 @@ from Env.rewards import compute_learning_reward, resolve_learning_reward
 from evaluator import evaluate, evaluate_suite
 from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS, resolve_selection_reference
 from experiments.scoring import resolve_cost_reference, success_cost
-from experiments.scenes import load_or_create_suite
+from experiments.scenes import load_or_create_suite, load_verified_suite
 from runtime import (build_env, create_agent, create_encoder, initialize_pretrained,
                      load_config, load_checkpoint, project_path,
                      resolve_decision_config, resolve_device, seed_everything, smoke_config, timestamp,
@@ -49,6 +50,19 @@ class LossWindow:
 def validation_score(summary, decision_config=None, num_waypoints=None, *,
                      selection_profile=None, cost_reference=None):
     """模型选择只依赖已约定的环境指标，不混入失败短航程。"""
+    if selection_profile == "collision_free_success":
+        length = summary["success_path_length_mean"]
+        visit_ratio = (
+            summary["num_visited_mean"] / max(1, int(num_waypoints))
+            if num_waypoints and int(num_waypoints) > 0
+            else 0.0
+        )
+        return (
+            summary["collision_free_success_rate"],
+            summary["success_rate"],
+            visit_ratio,
+            -float(length) if length is not None else -float("inf"),
+        )
     if selection_profile == "single_leg":
         length = summary["success_path_length_mean"]
         return (summary["success_rate"], summary["collision_free_success_rate"],
@@ -95,6 +109,16 @@ class TrainingSchedule:
             return True
         return False
 
+    def consider_step(self, step, total_steps):
+        if (step <= 0 or step >= total_steps
+                or self.pending_stage is not None or self.current_stage == len(self.stages) - 1):
+            return False
+        switch_step = self.stages[self.current_stage].get("advance_at_step")
+        if switch_step is not None and step >= int(switch_step):
+            self.pending_stage = self.current_stage + 1
+            return True
+        return False
+
     def advance(self, step, total_steps):
         if self.pending_stage is None or step >= total_steps:
             return False
@@ -131,16 +155,21 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     started = time.perf_counter()
     settings = config["training"]
     learning_reward = resolve_learning_reward(settings.get("learning_reward"))
-    augment_reward = learning_reward["profile"] == "legacy_plus_ecs"
+    augment_reward = (
+        learning_reward["profile"] == "legacy_plus_ecs"
+        or learning_reward.get("sustained_collision_penalty") is not None
+        or float(learning_reward.get("damage_coefficient", 0.0)) > 0.0
+    )
     if "learning_reward" in settings:
         settings["learning_reward"] = copy.deepcopy(learning_reward)
     torch.set_num_threads(int(settings.get("torch_num_threads", 1)))
     total_steps = int(settings["total_timesteps"])
     learning_starts = int(settings["learning_starts"])
     train_freq, gradient_steps = int(settings["train_freq"]), int(settings["gradient_steps"])
+    num_envs = int(settings.get("num_envs", 1))
     interval, frequency = int(config["logging"]["scalar_interval"]), int(config["evaluation"]["frequency"])
-    if min(total_steps, train_freq, gradient_steps, interval, frequency) <= 0 or learning_starts < 0:
-        raise ValueError("训练步数、更新与记录频率须为正数，预热步数不得为负")
+    if min(total_steps, train_freq, gradient_steps, num_envs, interval, frequency) <= 0 or learning_starts < 0:
+        raise ValueError("训练步数、并行环境数、更新与记录频率须为正数，预热步数不得为负")
     warmup_source = settings.get("warmup_action_source", "uniform")
     if warmup_source not in ("uniform", "policy"):
         raise ValueError("预热动作来源必须为 uniform 或 policy")
@@ -159,8 +188,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
         return build_env({**config, "env": stage["env"]}, stage["task"])
 
     env = stage_env()
+    initial_num_waypoints = int(env.num_waypoints)
     encoder = create_encoder(env, config.get("observation"))
     agent = create_agent(config, encoder.state_dim, device, seed)
+    vec_env = None
     if pretrained is not None:
         if name == "pi1_capability_tour_coevo":
             source_checkpoint = initialize_pretrained(
@@ -182,12 +213,17 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     validation_seeds = config["evaluation"]["validation_seeds"]
     if not validation_seeds:
         raise ValueError("validation_seeds 不得为空")
+    test_seeds_cfg = config["evaluation"].get("test_seeds") or []
+    overlap_vt = sorted({int(s) for s in validation_seeds} & {int(s) for s in test_seeds_cfg})
+    if overlap_vt:
+        raise ValueError(f"validation_seeds 与 test_seeds 不得重叠：{overlap_vt[:5]}")
     final_task = config.get("final_task")
     final_suite, eval_env = None, None
     stage_suites = {}
     scene_records = {"task": task, "validation": [], "test": [], "sketch": [], "stages": {}}
     stage_history = [{"stage": 0, "name": stages[0]["name"], "step": 0}]
     best_score = None
+    last_validated_step = -1
     training_seconds = None
     completed_episodes = collision_episodes = 0
 
@@ -202,9 +238,12 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             values["evaluation_selection"] = {key: copy.deepcopy(config["evaluation"][key])
                 for key in ("selection_profile", "cost_reference") if key in config["evaluation"]}
         if name:
+            eval_meta = {key: config["evaluation"][key] for key in
+                         ("suite_root", "validation_seeds", "test_seeds",
+                          "validation_suite_path", "test_suite_path")
+                         if key in config["evaluation"]}
             values.update(experiment=name, final_task=final_task,
-                          evaluation={key: config["evaluation"][key] for key in
-                                      ("suite_root", "validation_seeds", "test_seeds")},
+                          evaluation=eval_meta,
                           current_stage=schedule.current_stage, pending_stage=schedule.pending_stage,
                           stage_name=stages[schedule.current_stage]["name"],
                           stage_started_step=schedule.stage_started_step, stage_history=stage_history,
@@ -218,7 +257,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
         return values
 
     def validate(step):
-        nonlocal best_score
+        nonlocal best_score, last_validated_step
+        last_validated_step = int(step)
         output = run_dir / "evaluations" / f"validation_{step:09d}"
         if name:
             summary, records = evaluate_suite(agent, encoder, final_suite, output_dir=output,
@@ -245,7 +285,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             if schedule.consider(stage_summary["success_rate"], step, total_steps):
                 print(f"课程达标：stage={index}，将在当前回合结束后进入 {schedule.pending_stage}", flush=True)
         score = validation_score(summary, decision, final_task["env"]["num_waypoints"]
-                                 if final_task is not None else env.num_waypoints,
+                                 if final_task is not None else initial_num_waypoints,
                                  selection_profile=config["evaluation"].get("selection_profile"),
                                  cost_reference=config["evaluation"].get("cost_reference"))
         if best_score is None or score > best_score:
@@ -253,15 +293,28 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             agent.save(run_dir / "models" / "best.pt", metadata(step))
         agent.save(run_dir / "models" / "latest.pt", metadata(step))
         write_json(run_dir / "evaluation_scenes.json", scene_records)
+        cf_sr = summary.get("collision_free_success_rate", 0.0)
+        par_r = summary.get("paralysis_rate", 0.0)
         print(f"[{name or task} seed={seed}] step={step} stage={schedule.current_stage} "
-              f"success={summary['success_rate']:.3f} visited={summary['num_visited_mean']:.2f}", flush=True)
+              f"success={summary['success_rate']:.3f} cf_sr={cf_sr:.3f} par={par_r:.3f} "
+              f"visited={summary['num_visited_mean']:.2f}", flush=True)
 
-    print(f"训练目录：{run_dir}\n实际设备：{device}，输入维度：{encoder.state_dim}", flush=True)
+    print(f"训练目录：{run_dir}\n实际设备：{device}，输入维度：{encoder.state_dim}，并行环境：{num_envs}", flush=True)
     step = 0
+    done = False
     try:
         if name:
             suite_root = project_path(config["evaluation"]["suite_root"])
-            final_suite = load_or_create_suite(final_task, validation_seeds, suite_root / "validation.json")
+            val_suite_path = config["evaluation"].get("validation_suite_path")
+            if val_suite_path:
+                final_suite = load_verified_suite(
+                    val_suite_path,
+                    final_task["task"],
+                    validation_seeds,
+                    expected_env=final_task.get("env"),
+                )
+            else:
+                final_suite = load_or_create_suite(final_task, validation_seeds, suite_root / "validation.json")
         else:
             eval_env = build_env(config, task)
             if config["evaluation"].get("include_sketch", True):
@@ -270,77 +323,218 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                     encoder.validate_env(sketch_env)
                 finally:
                     sketch_env.close()
-        obs, _ = env.reset(seed=seed)
-        state, episode_return = encoder(obs), 0.0
-        reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
-        validate(0)
-        for step in range(1, total_steps + 1):
-            action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
-                      if step <= learning_starts and warmup_source == "uniform" else agent.act(state))
-            before_metrics = ({"energy_proxy": float(env.energy_proxy),
-                               "path_smoothness": float(env.path_smoothness)}
-                              if augment_reward else None)
-            next_obs, reward, terminated, truncated, info = env.step(action)
-            if augment_reward:
-                # 环境原奖励完整保留；仅经验池和控制器学习使用新增惩罚后的奖励。
-                reward, terms = compute_learning_reward(reward, before_metrics, info, learning_reward)
-                reward_totals["native_return"] += terms["native_reward"]
-                reward_totals["energy_penalty"] += terms["energy_penalty"]
-                reward_totals["smoothness_penalty"] += terms["smoothness_penalty"]
-            next_state = encoder(next_obs)
-            # 必须先保存当前环境真实末观测，再执行任何 reset 或课程环境切换。
-            agent.observe({"state": state, "action": action, "reward": reward,
-                           "next_state": next_state, "terminated": terminated, "truncated": truncated})
-            if step > learning_starts and (step - learning_starts) % train_freq == 0:
-                for _ in range(gradient_steps):
-                    window.add(agent.update())
-            state = next_state
-            episode_return += reward
-            done = terminated or truncated
-            if done:
-                completed_episodes += 1
-                collision_episodes += int(info["collision"])
-                values = {"episode_return": episode_return, "success": info["success"],
-                          "episode_length": info["step_count"], "num_visited": info["num_visited"],
-                          "collision": info["collision"], "collision_steps": info["collision_steps"],
-                          "collision_rate": collision_episodes / completed_episodes}
-                values.update({key: info[key] for key in
-                               ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
+        if num_envs == 1:
+            obs, _ = env.reset(seed=seed)
+            state, episode_return = encoder(obs), 0.0
+            prev_step_collision = False
+            reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
+            validate(0)
+            for step in range(1, total_steps + 1):
+                action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
+                          if step <= learning_starts and warmup_source == "uniform" else agent.act(state))
+                before_metrics = ({"energy_proxy": float(env.energy_proxy),
+                                   "path_smoothness": float(env.path_smoothness),
+                                   "damage": float(getattr(env, "damage", 0.0))}
+                                  if augment_reward else None)
+                next_obs, reward, terminated, truncated, info = env.step(action)
                 if augment_reward:
-                    values["reward"] = {**reward_totals, "learning_return": episode_return}
-                if decision and env.decision_summary is not None:
-                    values["decision"] = env.decision_summary
-                    write_json(run_dir / "decisions" / f"train_{completed_episodes:06d}.json",
-                               {"global_step": step, "terminated": terminated, "truncated": truncated,
-                                "summary": env.decision_summary, "trace": env.decision_trace})
-                write_scalars(writer, "train", values, step)
-                if schedule.threshold is not None:
-                    write_scalars(writer, f"train/stage_{schedule.current_stage}", values, step)
-            if step % interval == 0:
-                if schedule.threshold is not None:
-                    write_scalars(writer, "curriculum", {"stage": schedule.current_stage}, step)
-                window.flush(writer, step)
-            if step % frequency == 0:
-                validate(step)
-            if done and step < total_steps:
-                if schedule.advance(step, total_steps):
-                    env.close()
-                    env = stage_env()
-                    encoder.validate_env(env)
-                    stage_history.append({"stage": schedule.current_stage,
-                                          "name": stages[schedule.current_stage]["name"], "step": step})
-                    obs, _ = env.reset(seed=seed + schedule.current_stage * 1000)
+                    # 环境原奖励完整保留；仅经验池和控制器学习使用调整后的学习奖励。
+                    reward, terms = compute_learning_reward(
+                        reward,
+                        before_metrics,
+                        info,
+                        learning_reward,
+                        prev_step_collision=prev_step_collision,
+                        native_collision_penalty=float(env.collision_penalty),
+                    )
+                    reward_totals["native_return"] += terms["native_reward"]
+                    reward_totals["energy_penalty"] += terms["energy_penalty"]
+                    reward_totals["smoothness_penalty"] += terms["smoothness_penalty"]
+                prev_step_collision = bool(info.get("step_collision", False))
+                next_state = encoder(next_obs)
+                # 必须先保存当前环境真实末观测，再执行任何 reset 或课程环境切换。
+                agent.observe({"state": state, "action": action, "reward": reward,
+                               "next_state": next_state, "terminated": terminated, "truncated": truncated})
+                if step > learning_starts and (step - learning_starts) % train_freq == 0:
+                    for _ in range(gradient_steps):
+                        window.add(agent.update())
+                state = next_state
+                episode_return += reward
+                done = terminated or truncated
+                if done:
+                    completed_episodes += 1
+                    collision_episodes += int(info["collision"])
+                    values = {"episode_return": episode_return, "success": info["success"],
+                              "episode_length": info["step_count"], "num_visited": info["num_visited"],
+                              "collision": info["collision"], "collision_steps": info["collision_steps"],
+                              "collision_rate": collision_episodes / completed_episodes}
+                    values.update({key: info[key] for key in
+                                   ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")})
+                    if augment_reward:
+                        values["reward"] = {**reward_totals, "learning_return": episode_return}
+                    if decision and env.decision_summary is not None:
+                        values["decision"] = env.decision_summary
+                        write_json(run_dir / "decisions" / f"train_{completed_episodes:06d}.json",
+                                   {"global_step": step, "terminated": terminated, "truncated": truncated,
+                                    "summary": env.decision_summary, "trace": env.decision_trace})
+                    write_scalars(writer, "train", values, step)
+                    if schedule.threshold is not None:
+                        write_scalars(writer, f"train/stage_{schedule.current_stage}", values, step)
+                if step % interval == 0:
+                    if schedule.threshold is not None:
+                        write_scalars(writer, "curriculum", {"stage": schedule.current_stage}, step)
+                    window.flush(writer, step)
+                if step % frequency == 0:
+                    validate(step)
+                if schedule.consider_step(step, total_steps):
+                    print(f"步数课程达标：step={step}，将在当前回合结束后进入 stage={schedule.pending_stage}", flush=True)
+                if done and step < total_steps:
+                    if schedule.advance(step, total_steps):
+                        env.close()
+                        env = stage_env()
+                        encoder.validate_env(env)
+                        stage_history.append({"stage": schedule.current_stage,
+                                              "name": stages[schedule.current_stage]["name"], "step": step})
+                        obs, _ = env.reset(seed=seed + schedule.current_stage * 1000)
+                        agent.save(run_dir / "models" / "latest.pt", metadata(step))
+                        print(f"课程切换：stage={schedule.current_stage}，step={step}", flush=True)
+                    else:
+                        obs, _ = env.reset()
+                    state, episode_return = encoder(obs), 0.0
+                    prev_step_collision = False
+                    reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
+        else:
+            from Env.vec_env import ParallelVecEnv
+
+            # 关闭主进程临时探针环境，改由 N 个独立子进程并行采样并与 GPU 更新异步重叠。
+            env.close()
+            env = None
+            vec_env = ParallelVecEnv(
+                num_envs,
+                schedule.stages[schedule.current_stage],
+                config.get("observation"),
+                decision_cfg=decision,
+                learning_reward_cfg=learning_reward,
+                augment_reward=augment_reward,
+                base_seed=seed,
+            )
+            validate(0)
+            states = vec_env.states
+            pending_updates = 0
+            last_log_bucket = 0
+            last_val_bucket = 0
+            while step < total_steps:
+                prev_states = states
+                if step < learning_starts and warmup_source == "uniform":
+                    actions = exploration_rng.uniform(-1.0, 1.0, size=(num_envs, 2)).astype(np.float32)
+                elif hasattr(agent, "act_batch"):
+                    actions = agent.act_batch(prev_states)
+                else:
+                    actions = np.stack([agent.act(s) for s in prev_states], axis=0)
+
+                # 先异步派发 CPU 多进程物理子步，再同步执行上一轮积累的 GPU 梯度更新实现流水线重叠。
+                vec_env.step_async(actions)
+                if pending_updates > 0:
+                    for _ in range(pending_updates):
+                        window.add(agent.update())
+                    pending_updates = 0
+
+                term_states, next_rollout_states, rewards, terminateds, truncateds, summaries = vec_env.step_wait()
+                batch_n = min(num_envs, total_steps - step)
+                any_done = False
+                for idx in range(batch_n):
+                    step += 1
+                    agent.observe({
+                        "state": prev_states[idx],
+                        "action": actions[idx],
+                        "reward": float(rewards[idx]),
+                        "next_state": term_states[idx],
+                        "terminated": bool(terminateds[idx]),
+                        "truncated": bool(truncateds[idx]),
+                    })
+                    if step > learning_starts and (step - learning_starts) % train_freq == 0:
+                        pending_updates += gradient_steps
+                    ep_sum = summaries[idx]
+                    if ep_sum is not None:
+                        any_done = True
+                        completed_episodes += 1
+                        collision_episodes += int(ep_sum["collision"])
+                        values = {
+                            "episode_return": ep_sum["episode_return"],
+                            "success": ep_sum["success"],
+                            "episode_length": ep_sum["episode_length"],
+                            "num_visited": ep_sum["num_visited"],
+                            "collision": ep_sum["collision"],
+                            "collision_steps": ep_sum["collision_steps"],
+                            "collision_rate": collision_episodes / completed_episodes,
+                            "paralyzed": ep_sum["paralyzed"],
+                            "damage": ep_sum["damage"],
+                            "path_length": ep_sum["path_length"],
+                            "elapsed_time": ep_sum["elapsed_time"],
+                            "energy_proxy": ep_sum["energy_proxy"],
+                            "path_smoothness": ep_sum["path_smoothness"],
+                        }
+                        if "reward" in ep_sum:
+                            values["reward"] = ep_sum["reward"]
+                        if decision and "decision" in ep_sum:
+                            values["decision"] = ep_sum["decision"]
+                            write_json(
+                                run_dir / "decisions" / f"train_{completed_episodes:06d}.json",
+                                {
+                                    "global_step": step,
+                                    "terminated": ep_sum.get("terminated", False),
+                                    "truncated": ep_sum.get("truncated", False),
+                                    "summary": ep_sum["decision"],
+                                    "trace": ep_sum.get("decision_trace", []),
+                                },
+                            )
+                        write_scalars(writer, "train", values, step)
+                        if schedule.threshold is not None:
+                            write_scalars(writer, f"train/stage_{schedule.current_stage}", values, step)
+
+                states = next_rollout_states
+                done = any_done
+
+                log_bucket = step // interval
+                if log_bucket > last_log_bucket:
+                    last_log_bucket = log_bucket
+                    if schedule.threshold is not None:
+                        write_scalars(writer, "curriculum", {"stage": schedule.current_stage}, step)
+                    window.flush(writer, step)
+
+                val_bucket = step // frequency
+                if val_bucket > last_val_bucket:
+                    last_val_bucket = val_bucket
+                    if pending_updates > 0:
+                        for _ in range(pending_updates):
+                            window.add(agent.update())
+                        pending_updates = 0
+                    validate(step)
+
+                if schedule.consider_step(step, total_steps):
+                    print(f"步数课程达标：step={step}，将在当前回合结束后进入 stage={schedule.pending_stage}", flush=True)
+                if any_done and step < total_steps and schedule.advance(step, total_steps):
+                    stage_history.append({
+                        "stage": schedule.current_stage,
+                        "name": stages[schedule.current_stage]["name"],
+                        "step": step,
+                    })
+                    states = vec_env.rebuild_stage(
+                        schedule.stages[schedule.current_stage],
+                        seed + schedule.current_stage * 1000,
+                    )
                     agent.save(run_dir / "models" / "latest.pt", metadata(step))
                     print(f"课程切换：stage={schedule.current_stage}，step={step}", flush=True)
-                else:
-                    obs, _ = env.reset()
-                state, episode_return = encoder(obs), 0.0
-                reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
-        if total_steps % frequency:
+
+            if pending_updates > 0:
+                for _ in range(pending_updates):
+                    window.add(agent.update())
+                pending_updates = 0
+        if total_steps % frequency and last_validated_step != total_steps:
             validate(total_steps)
         window.flush(writer, step)
         training_seconds = time.perf_counter() - started
-        if decision and env.target_selector is not None and not done:
+        if decision and env is not None and env.target_selector is not None and not done:
             # 预算终止与环境超时分开记录，末条经验的真实结束标志保持不变。
             env.target_selector.finish(env.decision_context())
             write_json(run_dir / "decisions" / "training_budget_end.json",
@@ -353,33 +547,43 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                       collision_episodes=collision_episodes)
         write_json(run_dir / "training_summary.json", report)
         # 最终测试只用最终验证集选出的模型，不参与晋级或选模。
-        test_agent, test_encoder, _ = load_checkpoint(run_dir / "models" / "best.pt", device)
-        if name:
-            test_suite = load_or_create_suite(final_task, config["evaluation"]["test_seeds"],
-                                              suite_root / "test.json")
-            summary, records = evaluate_suite(test_agent, test_encoder, test_suite,
-                output_dir=run_dir / "evaluations" / "test_random", save_trajectories=True,
-                **decision_kwargs)
-        else:
-            summary, records = evaluate(test_agent, eval_env, test_encoder,
-                config["evaluation"]["test_seeds"], output_dir=run_dir / "evaluations" / "test_random",
-                save_trajectories=True)
-        write_scalars(writer, "test/random", summary, total_steps)
-        scene_records["test"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
-        if not name and config["evaluation"].get("include_sketch", True):
-            sketch_env = build_env(config, task, scene="sketch")
-            try:
-                summary, records = evaluate(test_agent, sketch_env, test_encoder, [30000],
-                    output_dir=run_dir / "evaluations" / "test_sketch", save_trajectories=True)
-            finally:
-                sketch_env.close()
-            write_scalars(writer, "test/sketch", summary, total_steps)
-            scene_records["sketch"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
-        write_json(run_dir / "evaluation_scenes.json", scene_records)
+        if not config["evaluation"].get("skip_final_test", False):
+            test_agent, test_encoder, _ = load_checkpoint(run_dir / "models" / "best.pt", device)
+            if name:
+                test_suite_path = config["evaluation"].get("test_suite_path")
+                if test_suite_path:
+                    test_suite = load_verified_suite(
+                        test_suite_path, final_task["task"], config["evaluation"]["test_seeds"]
+                    )
+                else:
+                    test_suite = load_or_create_suite(final_task, config["evaluation"]["test_seeds"],
+                                                      suite_root / "test.json")
+                summary, records = evaluate_suite(test_agent, test_encoder, test_suite,
+                    output_dir=run_dir / "evaluations" / "test_random", save_trajectories=True,
+                    **decision_kwargs)
+            else:
+                summary, records = evaluate(test_agent, eval_env, test_encoder,
+                    config["evaluation"]["test_seeds"], output_dir=run_dir / "evaluations" / "test_random",
+                    save_trajectories=True)
+            write_scalars(writer, "test/random", summary, total_steps)
+            scene_records["test"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
+            if not name and config["evaluation"].get("include_sketch", True):
+                sketch_env = build_env(config, task, scene="sketch")
+                try:
+                    summary, records = evaluate(test_agent, sketch_env, test_encoder, [30000],
+                        output_dir=run_dir / "evaluations" / "test_sketch", save_trajectories=True)
+                finally:
+                    sketch_env.close()
+                write_scalars(writer, "test/sketch", summary, total_steps)
+                scene_records["sketch"] = [{"seed": r["seed"], "scene": r["scene"]} for r in records]
+            write_json(run_dir / "evaluation_scenes.json", scene_records)
     finally:
         window.flush(writer, step)
         writer.close()
-        env.close()
+        if env is not None:
+            env.close()
+        if vec_env is not None:
+            vec_env.close()
         if eval_env is not None:
             eval_env.close()
     return run_dir

@@ -157,15 +157,16 @@ def main(argv=None):
                 list(pool.map(_run_job, jobs))
 
     full_report = {"suites": {}}
-    base_root = project_path(DEFAULT_BASELINE_EVAL_ROOT)
+    base_root = project_path(DEFAULT_BASELINE_EVAL_ROOT) if DEFAULT_BASELINE_EVAL_ROOT else None
     sa_root = project_path(DEFAULT_STAGE_A_ROOT)
     for sname in suites:
         sums, recs = {}, {}
         if args.max_cases is None:
-            bs, br = _load_existing_baselines(base_root, sname)
+            if base_root is not None:
+                bs, br = _load_existing_baselines(base_root, sname, expected_suite=suites[sname])
+                sums.update(bs)
+                recs.update(br)
             sas, sar = _load_stage_a_refs(sa_root, sname)
-            sums.update(bs)
-            recs.update(br)
             sums.update(sas)
             recs.update(sar)
         for label in selected:

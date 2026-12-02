@@ -158,6 +158,8 @@ class TestAuditFixes(unittest.TestCase):
             closed_loop=False,
             initial_heading=np.pi,
             background_current=[0.0, 0.0],
+            rigid_body_collision=False,
+            collision_damage_enabled=False,
         )
         try:
             env.reset(seed=99200)

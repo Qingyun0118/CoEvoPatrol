@@ -45,7 +45,7 @@
     "name": "pi1_heuristic_tour",
     "transfer_mode": "actor_only"
   },
-  "task_config": "experiments/decision_pipeline/tasks/patrol8.json",
+  "task_config": "experiments/dynamic_benchmark/configs/dynamic_patrol8.json",
   "observation": {
     "profile": "local_goal"
   },

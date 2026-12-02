@@ -59,6 +59,10 @@ class Agent:
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=self.config["actor_lr"])
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=self.config["critic_lr"])
+        self._actor_params = list(self.actor.parameters())
+        self._actor_target_params = list(self.actor_target.parameters())
+        self._critic_params = list(self.critic.parameters())
+        self._critic_target_params = list(self.critic_target.parameters())
         self._exploration_rng = np.random.default_rng(seed)
         self._target_noise_rng = torch.Generator(device=self.device).manual_seed(int(seed) + 1)
         self._buffer_seed = int(seed) + 2
@@ -77,6 +81,19 @@ class Agent:
             action = action + self._exploration_rng.normal(
                 0.0, self.config["exploration_noise"], size=self.action_dim)
         return np.clip(action, -1.0, 1.0).astype(np.float32)
+
+    def act_batch(self, states, deterministic=False):
+        """批量并行前向推理（用于多进程向量化环境），单次 GPU 核函数完成全部动作计算。"""
+        states = np.asarray(states, dtype=np.float32)
+        if states.ndim != 2 or states.shape[1] != self.state_dim:
+            raise ValueError(f"states 的形状必须为 (B, {self.state_dim})")
+        with torch.no_grad():
+            tensor = torch.as_tensor(states, device=self.device)
+            actions = self.actor(tensor).cpu().numpy()
+        if not deterministic and self.config["exploration_noise"] > 0:
+            actions = actions + self._exploration_rng.normal(
+                0.0, self.config["exploration_noise"], size=actions.shape)
+        return np.clip(actions, -1.0, 1.0).astype(np.float32)
 
     def observe(self, transition):
         """接收 trainer 已编码的经验，包括 warmup 随机动作。"""
@@ -124,10 +141,9 @@ class Agent:
                 self.critic.requires_grad_(True)
             losses["actor_loss"] = actor_loss.detach()
             with torch.no_grad():
-                for source, target_network in ((self.actor, self.actor_target),
-                                               (self.critic, self.critic_target)):
-                    for parameter, target_parameter in zip(source.parameters(), target_network.parameters()):
-                        target_parameter.lerp_(parameter, self.config["tau"])
+                tau = self.config["tau"]
+                torch._foreach_lerp_(self._actor_target_params, self._actor_params, tau)
+                torch._foreach_lerp_(self._critic_target_params, self._critic_params, tau)
         return losses
 
     def save(self, path, metadata=None):

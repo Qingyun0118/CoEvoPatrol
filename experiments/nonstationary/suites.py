@@ -53,7 +53,7 @@ def _base_patrol_env_config(
         "clearance": float(clearance),
         "waypoint_boundary_clearance": 5.0,
         "max_sampling_attempts": 10000,
-        "visit_radius": 2.0,
+        "visit_radius": 3.0,
         "max_steps": int(max_steps),
         "sensor_range": 20.0,
         "max_objects": 5,

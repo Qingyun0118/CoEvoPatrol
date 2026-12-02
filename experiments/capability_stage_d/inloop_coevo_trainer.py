@@ -39,6 +39,7 @@ from Decision.capability.features import (
     SAFETY_MARGIN_D0,
     build_corridor_grid,
     compute_leg_safety,
+    compute_leg_safety_from_runtime,
     decode_terminal_state,
     encode_terminal_state,
     extract_leg_features,
@@ -54,7 +55,7 @@ from Decision.capability.train import (
     _spearman_corr,
 )
 from Decision.capability_selector import _ENSEMBLE_CACHE
-from Decision.geometry import ReferencePlanner
+from Decision.geometry import ReferencePlanner, obstacles_signature
 from Decision.pointer.graph import (
     EDGE_FEAT_DIM,
     GLOBAL_FEAT_DIM,
@@ -965,6 +966,7 @@ def _coevo_env_worker(
     pending_online_contexts: list[dict] = []
     use_astar = bool(ens_meta_pack["metadata"].get("use_astar", True))
     planner_cache: list[ReferencePlanner | None] = [None]
+    planner_sig_cache: list = [None]
     bonus_weight = float(coevo_cfg["outperformance_bonus_weight"])
     bonus_mw = np.asarray(coevo_cfg["outperformance_metric_weights"], dtype=np.float64).reshape(5)
     coll_bonus_pen = float(coevo_cfg["collision_bonus_penalty"])
@@ -996,8 +998,11 @@ def _coevo_env_worker(
         valid_reach = True if not is_episode_end else (reached or leg_steps >= 60)
 
         traj_slice = np.asarray(env.trajectory[s_idx : e_idx + 1], dtype=np.float64)
-        if use_astar and planner_cache[0] is None:
-            planner_cache[0] = ReferencePlanner(end_ctx, resolution=2.0, safety_margin=1.0)
+        if use_astar:
+            obs_sig = obstacles_signature(start_ctx["obstacles"])
+            if planner_cache[0] is None or planner_sig_cache[0] != obs_sig:
+                planner_cache[0] = ReferencePlanner(start_ctx, resolution=2.0, safety_margin=1.0)
+                planner_sig_cache[0] = obs_sig
         vec, grid, _ = extract_leg_features(
             start_ctx,
             target_pos,
@@ -1007,13 +1012,22 @@ def _coevo_env_worker(
             planner=planner_cache[0] if use_astar else None,
             use_astar=use_astar,
         )
-        s_hinge, min_clear, leg_collision = compute_leg_safety(
+        t_start_leg = float(start_ctx.get("metrics", {}).get("elapsed_time", 0.0))
+        s_hinge, min_clear, leg_collision = compute_leg_safety_from_runtime(
             traj_slice[:, :2],
+            getattr(env, "_domain_runtime", None),
             start_ctx["obstacles"],
             float(start_ctx["boat_radius"]),
+            t_start=t_start_leg,
             dt=float(start_ctx["dt"]),
             d0=SAFETY_MARGIN_D0,
         )
+        # 刚体位置分离会使分离后轨迹净空略大于 0，须用真实环境 collision_substeps 增量补全碰撞标签
+        coll_sub_delta = int(end_ctx.get("collision_substeps", 0)) - int(start_ctx.get("collision_substeps", 0))
+        if coll_sub_delta > 0:
+            leg_collision = True
+            min_clear = min(float(min_clear), 0.0)
+            s_hinge = max(float(s_hinge), float(coll_sub_delta) * float(start_ctx["dt"]))
         m0, m1 = start_ctx["metrics"], end_ctx["metrics"]
         actual_costs = np.array(
             [

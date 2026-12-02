@@ -102,9 +102,9 @@ def _sample_liu_physical_batch(
     return xy, cost_mats, coll_mats
 
 
-def _make_simpson_train_env(n_waypoints: int) -> USVEnv:
-    """构建与正式闭环任务 patrol8_20_8 同分布的真实 USVEnv（20 障碍 + 8 Rankine 涡旋）。"""
-    return USVEnv(
+def _make_simpson_train_env(n_waypoints: int, *, dynamic_ocean: bool = False) -> USVEnv:
+    """构建与正式闭环任务同分布的真实 USVEnv（支持静态旧分布或全向动态海洋基座）。"""
+    kwargs = dict(
         num_waypoints=int(n_waypoints),
         num_obstacles=20,
         num_vortices=8,
@@ -118,10 +118,21 @@ def _make_simpson_train_env(n_waypoints: int) -> USVEnv:
         vortex_core_radius_range=[5.0, 8.0],
         vortex_edge_speed_range=[1.0, 1.5],
         clearance=10.0,
-        max_sampling_attempts=5000,
-        visit_radius=2.0,
+        max_sampling_attempts=10000,
+        visit_radius=3.0,
         waypoint_boundary_clearance=5.0,
     )
+    if dynamic_ocean:
+        from experiments.dynamic_benchmark.tasks import make_dynamic_ocean_template
+
+        kwargs.update(
+            background_current=[0.35, 0.0],
+            random_background_current={"speed_range": [0.25, 0.65], "angle_range": [0.0, float(2.0 * np.pi)]},
+            initial_heading_range=[0.0, float(0.5 * np.pi)],
+            # t=0 仅用于构建三点 Simpson 边矩阵，无需消耗长时障碍轨迹预积分
+            domain_evolution={**make_dynamic_ocean_template(moving_obstacle_fraction=0.0), "vortex_drift_speed_range": [0.0, 0.0]},
+        )
+    return USVEnv(**kwargs)
 
 
 def _sample_liu_simpson_env_batch(
@@ -130,6 +141,7 @@ def _sample_liu_simpson_env_batch(
     env_pool: dict[int, USVEnv],
     seed_cursor: list[int],
     *,
+    dynamic_ocean: bool = False,
     nominal_speed: float = 2.5,
     c_max: float = 400.0,
     alpha: float = 1.5,
@@ -139,7 +151,7 @@ def _sample_liu_simpson_env_batch(
     n_wp = int(n_waypoints)
     env = env_pool.get(n_wp)
     if env is None:
-        env = _make_simpson_train_env(n_wp)
+        env = _make_simpson_train_env(n_wp, dynamic_ocean=dynamic_ocean)
         env_pool[n_wp] = env
 
     seq_len = n_wp + 2
@@ -205,6 +217,9 @@ def train_single_external_model(
     seed: int = 0,
     device: str = "cuda",
     val_num_scenes: int = 64,
+    dynamic_ocean: bool = False,
+    train_seed_start: int | None = None,
+    val_seed_start: int | None = None,
 ) -> dict:
     """训练单个外部神经组合优化模型并保存自包含检查点。"""
     seed_everything(seed)
@@ -215,8 +230,20 @@ def train_single_external_model(
     t0 = time.perf_counter()
 
     is_simpson = model_name == "liu_gat_pomo_simpson"
-    train_seed_start = 700000 + int(seed) * 100000
-    val_seed_start = 800000
+    if val_seed_start is None:
+        val_seed_start = 800000
+    if train_seed_start is None:
+        # 每个 seed 独享 1,000,000 连续种子段，与验证段 800000+ 及全部评估保护段严格零重叠
+        train_seed_start = 1_000_000 + int(seed) * 1_000_000
+    if is_simpson:
+        bs_eff_check = max(1, min(batch_size, max(16, batch_size // 2))) if batch_size >= 16 else batch_size
+        train_end = int(train_seed_start) + int(steps) * int(bs_eff_check)
+        val_end = int(val_seed_start) + int(val_num_scenes)
+        if not (train_end <= int(val_seed_start) or val_end <= int(train_seed_start)):
+            raise ValueError(
+                f"外部神经模型训练种子区间 [{train_seed_start}, {train_end}) 与验证种子区间 "
+                f"[{val_seed_start}, {val_end}) 重叠，禁止训练/验证样本泄漏"
+            )
     simpson_env_pool: dict[int, USVEnv] = {}
 
     if model_name == "nar4tsp":
@@ -271,7 +298,7 @@ def train_single_external_model(
         if is_simpson:
             val_cursor = [val_seed_start]
             val_xy_np, val_cm_np, val_coll_np = _sample_liu_simpson_env_batch(
-                int(val_num_scenes), val_n, simpson_env_pool, val_cursor
+                int(val_num_scenes), val_n, simpson_env_pool, val_cursor, dynamic_ocean=dynamic_ocean
             )
             val_coll_t = torch.as_tensor(val_coll_np, dtype=torch.float32, device=dev)
         elif model_name == "liu_gat_pomo":
@@ -302,7 +329,7 @@ def train_single_external_model(
             if is_simpson:
                 bs_eff = max(1, min(batch_size, max(16, batch_size // 2))) if batch_size >= 16 else batch_size
                 xy_np, cm_np, coll_np = _sample_liu_simpson_env_batch(
-                    bs_eff, n_wp, simpson_env_pool, train_cursor
+                    bs_eff, n_wp, simpson_env_pool, train_cursor, dynamic_ocean=dynamic_ocean
                 )
                 xy_t = torch.as_tensor(xy_np, dtype=torch.float32, device=dev)
                 cm_t = torch.as_tensor(cm_np, dtype=torch.float32, device=dev)
@@ -434,10 +461,24 @@ def train_single_external_model(
     net.load_state_dict(best_state)
     net.eval()
     ckpt_path = net.save(out_dir / f"{model_name}.pt")
+    data_source = (
+        ("dynamic_usv_env_simpson" if dynamic_ocean else "static_usv_env_simpson")
+        if is_simpson
+        else ("liu_synthetic_physical" if model_name == "liu_gat_pomo" else "synthetic_euclidean")
+    )
     report = {
         "model_name": model_name,
         "checkpoint": str(ckpt_path),
         "steps": int(steps),
+        "batch_size": int(batch_size),
+        "pomo_rollouts": int(pomo_rollouts),
+        "scales_n": [int(x) for x in scales_n],
+        "seed": int(seed),
+        "training_data_source": data_source,
+        "dynamic_ocean": bool(dynamic_ocean) if is_simpson else False,
+        "train_seed_start": int(train_seed_start) if is_simpson else None,
+        "val_seed_start": int(val_seed_start) if is_simpson else None,
+        "val_num_scenes": int(val_num_scenes),
         "best_val_cost": float(best_val_cost),
         "elapsed_seconds": time.perf_counter() - t0,
         "history": history,
