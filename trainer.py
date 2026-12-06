@@ -234,6 +234,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             values["learning_reward"] = copy.deepcopy(learning_reward)
         if decision:
             values["decision"] = copy.deepcopy(decision)
+        if config.get("evaluation_decision"):
+            values["evaluation_decision"] = copy.deepcopy(config["evaluation_decision"])
         if config["evaluation"].get("selection_profile") is not None:
             values["evaluation_selection"] = {key: copy.deepcopy(config["evaluation"][key])
                 for key in ("selection_profile", "cost_reference") if key in config["evaluation"]}

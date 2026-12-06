@@ -430,7 +430,7 @@ def animate_case_evolution(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="绘制全动态海洋场景四时刻演变对比图与 GIF 动画")
-    parser.add_argument("--out-dir", type=Path, default=Path("Results/dynamic_v1_preview"))
+    parser.add_argument("--out-dir", type=Path, default=Path("Results/dynamic_v2_nowall_baselines/preview"))
     parser.add_argument("--animate", action="store_true", help="同时生成连续演变 GIF 动画")
     parser.add_argument("--only-animate", action="store_true", help="仅生成 GIF 动画")
     args = parser.parse_args(argv)
@@ -439,7 +439,7 @@ def main(argv=None):
 
     specs = [
         (
-            "Results/shared_scenes/dynamic_v1/full/core/random_dynamic_8.json",
+            "Results/shared_scenes/dynamic_v2/full/core/random_dynamic_8.json",
             0,
             None,
             (0.0, 60.0, 120.0, 200.0),
@@ -449,7 +449,7 @@ def main(argv=None):
             None,
         ),
         (
-            "Results/shared_scenes/dynamic_v1/full/structured/structured_dynamic_8.json",
+            "Results/shared_scenes/dynamic_v2/full/structured/structured_dynamic_8.json",
             20,
             None,
             (0.0, 60.0, 120.0, 200.0),
@@ -459,7 +459,7 @@ def main(argv=None):
             None,
         ),
         (
-            "Results/shared_scenes/dynamic_v1/full/ood/ood_dynamic_8.json",
+            "Results/shared_scenes/dynamic_v2/full/ood/ood_dynamic_8.json",
             0,
             None,
             (0.0, 40.0, 65.0, 130.0),

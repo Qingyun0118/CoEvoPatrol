@@ -58,13 +58,15 @@ def compute_eval_fingerprint(
     cost_ref: dict | None = None,
     *,
     max_cases: int | None = None,
+    device: str | None = None,
 ) -> dict:
-    """计算单次套件评估的完整身份指纹（控制器、场景套件、全部决策模型权重与核心决策参数）。"""
+    """计算单次套件评估的完整身份指纹（控制器、场景套件、全部决策模型权重、核心决策参数与计时设备）。"""
     dec = copy.deepcopy(decision_cfg or {})
     path_keys = ("model_path", "pointer_model_path", "diffusion_model_path", "head_model_path")
     file_shas = {k: _file_sha256(dec.get(k)) for k in path_keys}
 
-    # 归一化决策配置：设备名与本机路径不影响算法语义，模型文件身份由 SHA256 严格绑定
+    # 设备绑定独立记录到指纹字段以防 CPU/CUDA 混用旧 IT 计时；模型文件身份由 SHA256 严格绑定
+    eff_device = str(device if device is not None else dec.get("device", "") or "")
     dec_norm = copy.deepcopy(dec)
     dec_norm.pop("device", None)
     for k, sha in file_shas.items():
@@ -76,9 +78,10 @@ def compute_eval_fingerprint(
 
     default_visit_r = float(inspect.signature(USVEnv.__init__).parameters["visit_radius"].default)
     return {
-        "version": 2,
+        "version": 3,
         "physics_version": str(ENV_PHYSICS_VERSION),
         "default_visit_radius": default_visit_r,
+        "device": eff_device,
         "controller_sha256": _file_sha256(ckpt_path),
         "suite_sha256": _suite_sha256(suite_path),
         "max_cases": None if max_cases is None else int(max_cases),

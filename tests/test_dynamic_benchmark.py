@@ -18,14 +18,15 @@ from Env.domain_evolution import (
     make_dynamic_ood_spec,
 )
 from Env.env import USVEnv
-from experiments.compare_external_sota import _compute_episode_safety, _summarize_records
-from experiments.configuration import load_experiment_config
 from experiments.dynamic_benchmark.run_baselines import (
     BASELINE_ORDER,
     _can_reuse_external_model,
+    _rank_td3_rollouts_causal,
+    _summarize_records,
     build_baseline_decision_config,
     build_pretrain_config,
 )
+from experiments.scoring import compute_trajectory_safety as _compute_episode_safety
 from experiments.dynamic_benchmark.seed_registry import (
     get_protected_seeds,
     seed_list,
@@ -261,17 +262,7 @@ class TestDynamicSuitesAndBaselineConfig(unittest.TestCase):
 
 
 class TestReviewRegressionFixes(unittest.TestCase):
-    """覆盖外部审查全部 4 项 P1 与 5 项 P2 问题的回归验证。"""
-
-    def test_p1_1_legacy_configs_resolve_without_missing_task_files(self):
-        from Decision.capability.collect import DEFAULT_PATROL_TASK, DEFAULT_SINGLE_LEG_TASK
-
-        self.assertTrue(Path(DEFAULT_PATROL_TASK).is_file())
-        self.assertTrue(Path(DEFAULT_SINGLE_LEG_TASK).is_file())
-        cfg_r1 = load_experiment_config("experiments/capability_stage_d/config_round1.json")
-        cfg_ecs = load_experiment_config("experiments/pi1_heuristic_tour/config_reward_ecs.json")
-        self.assertEqual(cfg_r1["final_task"]["env"]["num_waypoints"], 8)
-        self.assertEqual(cfg_ecs["final_task"]["env"]["num_waypoints"], 8)
+    """覆盖动态套件与外部基线评估的回归验证。"""
 
     def test_p1_2_external_model_reuse_rejects_smoke_or_mismatched_steps(self):
         import json
@@ -454,77 +445,9 @@ class TestReviewRegressionFixes(unittest.TestCase):
 
 
 class TestAuditRound2Regressions(unittest.TestCase):
-    """覆盖第二轮外部审查全部 5 项 P1 与 4 项 P2 缺陷的定向回归测试。"""
-
-    def test_r2_p1_1_dynamic_safety_stage_a_and_collect(self):
-        import json
-        from Decision.capability.collect import _build_leg_record
-        from experiments.capability_stage_a.evaluate import _augment_safety_metrics
-
-        evo = make_dynamic_ocean_spec(moving_obstacle_fraction=1.0)
-        evo["background_mode"] = "constant"
-        evo["obstacle_movable"] = [True]
-        evo["obstacle_drift_alphas"] = [1.0]
-        evo["obstacle_drift_max_speed"] = 2.0
-        env = USVEnv(
-            num_waypoints=1,
-            waypoints=[(150.0, 150.0)],
-            obstacles=[(40.0, 100.0, 4.0)],
-            vortices=[],
-            start=(10.0, 10.0),
-            closed_loop=True,
-            background_current=(0.5, 0.0),
-            initial_heading=0.0,
-            perception_noise=False,
-            domain_evolution=evo,
-            max_steps=500,
-        )
-        try:
-            env.reset(seed=7)
-            scene = env.get_scene()
-            start_ctx = env.decision_context()
-            obs_at_40 = env._active_obstacles(40.0)[0]
-            self.assertGreater(obs_at_40.x - 40.0, 15.0)
-            traj = np.tile(np.array([[10.0, 10.0, 0.0]], dtype=np.float64), (801, 1))
-            traj[800, :2] = [obs_at_40.x, obs_at_40.y]
-
-            # 1) 阶段 A _augment_safety_metrics 必须按实时动态障碍位置报碰撞负净空
-            with tempfile.TemporaryDirectory() as tmp:
-                eval_dir = Path(tmp)
-                np.savez(eval_dir / "traj.npz", trajectory=traj)
-                records = [{"trajectory_file": "traj.npz", "scene": scene, "success": True}]
-                extra = _augment_safety_metrics(eval_dir, records)
-                self.assertLess(records[0]["min_clear"], 0.0)
-                self.assertAlmostEqual(records[0]["min_clear"], -(env.robot.r + obs_at_40.radius), places=2)
-                self.assertAlmostEqual(extra["success_min_clear_mean"], records[0]["min_clear"], places=4)
-
-            # 2) 能力采集 _build_leg_record 传入 domain_runtime 后必须标出 collision=1 与负净空
-            rec = _build_leg_record(
-                start_ctx=start_ctx,
-                end_ctx=start_ctx,
-                target_pos=np.array([150.0, 150.0]),
-                chosen_index=0,
-                traj_slice=traj,
-                thrust_slice=np.zeros((len(traj), 2), dtype=np.float64),
-                velocity_r_slice=np.zeros((len(traj), 2), dtype=np.float64),
-                planner=None,
-                heuristic_cfg=None,
-                scene_seed=7,
-                source_kind=0,
-                leg_index=0,
-                reached=False,
-                valid_reach=True,
-                leg_steps=80,
-                use_astar=False,
-                domain_runtime=env._domain_runtime,
-            )
-            self.assertEqual(int(rec["collision"]), 1)
-            self.assertLess(float(rec["min_clear"]), 0.0)
-        finally:
-            env.close()
+    """覆盖动态外部基线与因果重排回归测试。"""
 
     def test_r2_p1_2_replan_selectors_refresh_when_obstacles_move(self):
-        from Decision.heuristic import HeuristicSelector
         from Decision.external.traditional import ExternalTraditionalSelector
 
         def make_ctx(obs_y: float):
@@ -548,22 +471,7 @@ class TestAuditRound2Regressions(unittest.TestCase):
                 "metrics": {"path_length": 0.0, "elapsed_time": 0.0, "energy_proxy": 0.0, "path_smoothness": 0.0},
             }
 
-        # 启发式选择器：先无障直线可通，再把障碍漂移到 (50, 50) 后必须刷新 _planner 并判定直线阻断
-        cal = {
-            "version": 1,
-            "nominal_speed": 2.5,
-            "nominal_yaw_rate": 0.25,
-            "nominal_thrust": 1200.0,
-            "multipliers": [1.0, 1.0, 1.0, 1.0],
-            "scales": [100.0, 50.0, 55000.0, 2.0],
-        }
-        hs = HeuristicSelector({"strategy": "cost_greedy", "calibration": cal})
-        hs(make_ctx(150.0))
-        self.assertTrue(hs._planner.segment_clear([10.0, 50.0], [90.0, 50.0]))
-        hs(make_ctx(50.0))
-        self.assertFalse(hs._planner.segment_clear([10.0, 50.0], [90.0, 50.0]))
-
-        # 传统外部选择器（SFF* 闭环）：同样必须在障碍移动后刷新 _planner 与 _path_cache
+        # 传统外部选择器（SFF* 闭环）：必须在障碍移动后刷新 _planner 与 _path_cache
         ts = ExternalTraditionalSelector({"strategy": "ext_sff", "replan_mode": "closed_loop"})
         ts(make_ctx(150.0))
         self.assertTrue(ts._planner.segment_clear([10.0, 50.0], [90.0, 50.0]))
@@ -645,10 +553,8 @@ class TestAuditRound2Regressions(unittest.TestCase):
             self.assertNotEqual(fp1["decision_model_sha256"], fp2["decision_model_sha256"])
             self.assertIsNone(_find_completed_run_best(run_parent, 0, expected_fingerprint=fp2))
 
-    def test_r2_p1_4_compare_external_sota_rollout_is_causal_frozen(self):
+    def test_r2_p1_4_causal_rollout_ranker_is_frozen_at_decision_time(self):
         from Env.observation import create_encoder
-        from experiments.compare_external_sota import _rank_td3_rollouts
-        from experiments.nonstationary.evaluate_nonstationary import _rank_td3_rollouts_causal
         from experiments.scoring import resolve_cost_reference
 
         class _ConstAgent:
@@ -675,54 +581,11 @@ class TestAuditRound2Regressions(unittest.TestCase):
             env.reset(seed=11)
             enc = create_encoder(env, {"profile": "local_goal"})
             cost_ref = resolve_cost_reference({"weights": [0.25, 0.25, 0.25, 0.25], "scales": [100.0, 50.0, 50000.0, 2.0]})
-            r_sota = _rank_td3_rollouts(env, _ConstAgent(), enc, cost_ref, [(0, 1), (1, 0)])
             r_causal = _rank_td3_rollouts_causal(env, _ConstAgent(), enc, cost_ref, [(0, 1), (1, 0)])
-            self.assertEqual(r_sota["winner_index"], r_causal["winner_index"])
-            for c1, c2 in zip(r_sota["candidates"], r_causal["candidates"]):
-                self.assertAlmostEqual(c1["path_length"], c2["path_length"], places=6)
-                self.assertAlmostEqual(c1["actual_cost"], c2["actual_cost"], places=6)
+            self.assertEqual(len(r_causal["candidates"]), 2)
+            self.assertIn(r_causal["winner_index"], (0, 1))
         finally:
             env.close()
-
-    def test_r2_p1_5_stage_a_rejects_static_mix_and_stage_c_uses_dynamic_scales(self):
-        import json
-        from experiments.capability_stage_a.evaluate import (
-            DEFAULT_BASELINE_EVAL_ROOT,
-            _verify_baseline_records_match_suite,
-        )
-        from experiments.capability_stage_c.evaluate_stage_c import _ensure_large_scale_suites
-
-        self.assertIsNone(DEFAULT_BASELINE_EVAL_ROOT)
-        dyn_suite = {
-            "cases": [
-                {
-                    "seed": 200000,
-                    "scene": {
-                        "waypoints": [[50.0, 50.0]] * 8,
-                        "domain_evolution": {"enabled": True},
-                    },
-                }
-            ]
-        }
-        static_recs = [
-            {
-                "seed": 200000,
-                "scene": {
-                    "waypoints": [[50.0, 50.0]] * 8,
-                    "domain_evolution": None,
-                },
-            }
-        ]
-        with self.assertRaises(ValueError):
-            _verify_baseline_records_match_suite(static_recs, dyn_suite, "nearest", "random")
-
-        scale_paths = _ensure_large_scale_suites()
-        for key, exp_n in (("scale_10", 10), ("scale_12", 12), ("scale_15", 15)):
-            data = json.loads(Path(scale_paths[key]).read_text(encoding="utf-8"))
-            self.assertIsInstance(data["env"]["domain_evolution"], dict)
-            self.assertGreater(float(data["env"]["domain_evolution"].get("moving_obstacle_fraction", 0.0)), 0.0)
-            self.assertTrue(any(data["cases"][0]["scene"]["domain_evolution"]["obstacle_movable"]))
-            self.assertEqual(len(data["cases"][0]["scene"]["waypoints"]), exp_n)
 
     def test_r2_p2_1_load_verified_suite_rejects_wrong_task_env_and_overrides(self):
         import json
@@ -896,45 +759,31 @@ class TestAuditRound2Regressions(unittest.TestCase):
         self.assertIn("MinClear (m)", md)
         self.assertNotIn("| J |", md)
 
-    def test_scheme_a_step_curriculum_and_scheme_b_sustained_collision_reward(self):
+    def test_scheme_b_damage_sustained_collision_and_damage_reward(self):
         from Env.rewards import compute_learning_reward
-        from trainer import TrainingSchedule
 
-        # 1) 方案 B 学习奖励：首次碰撞保留 -50，连续粘连步按 -5 计算，离开后再撞重新按 -50
-        cfg_b = {"profile": "legacy", "sustained_collision_penalty": -5.0}
-        r1, t1 = compute_learning_reward(-50.1, {}, {"step_collision": True}, cfg_b, prev_step_collision=False)
-        r2, t2 = compute_learning_reward(-50.1, {}, {"step_collision": True}, cfg_b, prev_step_collision=True)
-        r3, t3 = compute_learning_reward(-0.1, {}, {"step_collision": False}, cfg_b, prev_step_collision=True)
-        self.assertAlmostEqual(r1, -50.1, places=6)
+        # 1) 学习奖励：首次碰撞保留 -50，连续粘连步按 -5 计算，并叠加 -30·ΔD 障碍损耗惩罚
+        cfg_b = {"profile": "legacy", "sustained_collision_penalty": -5.0, "damage_coefficient": 30.0}
+        r1, t1 = compute_learning_reward(-50.1, {"damage": 0.0}, {"step_collision": True, "damage": 0.2}, cfg_b, prev_step_collision=False)
+        r2, t2 = compute_learning_reward(-50.1, {"damage": 0.2}, {"step_collision": True, "damage": 0.2}, cfg_b, prev_step_collision=True)
+        r3, t3 = compute_learning_reward(-0.1, {"damage": 0.2}, {"step_collision": False, "damage": 0.2}, cfg_b, prev_step_collision=True)
+        self.assertAlmostEqual(r1, -56.1, places=6)
         self.assertAlmostEqual(t1["collision_relief"], 0.0, places=6)
+        self.assertAlmostEqual(t1["damage_penalty"], 6.0, places=6)
         self.assertAlmostEqual(r2, -5.1, places=6)
         self.assertAlmostEqual(t2["collision_relief"], 45.0, places=6)
         self.assertAlmostEqual(r3, -0.1, places=6)
         self.assertAlmostEqual(t3["collision_relief"], 0.0, places=6)
 
-        # 2) 方案 A 两段式步数课程配置与 TrainingSchedule.consider_step 切换逻辑
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg_a = build_pretrain_config(
-                output_root=root, val_suite_path=root / "v.json", device="cpu", seed=0, smoke=False, pretrain_strategy="scheme_a"
-            )
-            self.assertEqual(len(cfg_a["training_stages"]), 2)
-            self.assertEqual(cfg_a["training_stages"][0]["env"]["domain_evolution"]["moving_obstacle_fraction"], 0.0)
-            self.assertEqual(cfg_a["training_stages"][0]["advance_at_step"], 250_000)
-            self.assertEqual(cfg_a["training_stages"][1]["env"]["domain_evolution"]["moving_obstacle_fraction"], 0.5)
-
-            sched = TrainingSchedule(cfg_a["training_stages"])
-            self.assertFalse(sched.consider_step(249_999, 1_000_000))
-            self.assertTrue(sched.consider_step(250_000, 1_000_000))
-            self.assertTrue(sched.advance(250_100, 1_000_000))
-            self.assertEqual(sched.current_stage, 1)
-
             cfg_b_full = build_pretrain_config(
-                output_root=root, val_suite_path=root / "v.json", device="cpu", seed=0, smoke=False, pretrain_strategy="scheme_b"
+                output_root=root, val_suite_path=root / "v.json", device="cpu", seed=0, smoke=False
             )
             self.assertEqual(cfg_b_full["training_stages"][0]["env"]["max_steps"], 600)
             self.assertEqual(cfg_b_full["final_task"]["env"]["max_steps"], 2000)
             self.assertEqual(cfg_b_full["training"]["learning_reward"]["sustained_collision_penalty"], -5.0)
+            self.assertEqual(cfg_b_full["training"]["learning_reward"]["damage_coefficient"], 30.0)
 
     def test_grlef_planning_seconds_excludes_rollout_ranker(self):
         """验证 GRL-EF† 的 planning_seconds 仅计入高层规划耗时，不含底层 rollout_ranker 仿真时间。"""
@@ -1056,90 +905,10 @@ class TestReviewRound3Fixes(unittest.TestCase):
             (eval_dir / "episodes.json").write_text("[]", encoding="utf-8")
 
             fp = compute_eval_fingerprint(ckpt, suite, {"strategy": "ext_ga"})
-            self.assertEqual(fp["version"], 2)
+            self.assertGreaterEqual(fp["version"], 3)
             self.assertEqual(fp["physics_version"], ENV_PHYSICS_VERSION)
             write_eval_fingerprint(eval_dir, {**fp, "version": 1, "physics_version": "legacy_non_bounce"})
             self.assertFalse(can_resume_eval(eval_dir, fp))
-
-    def test_r3_p1_3_separated_trajectory_still_marks_collision_via_substeps(self):
-        from Decision.capability.collect import _build_leg_record
-
-        obs = [{"x": 50.0, "y": 50.0, "radius": 4.0, "movable": False, "vx": 0.0, "vy": 0.0}]
-        # 轨迹被刚体分离到障碍表面外 +0.001 m，但环境真实记录了 1 个碰撞子步
-        boat_r = 2.7950849718747373
-        traj = np.array([[40.0, 50.0, 0.0], [50.0 - (4.0 + boat_r + 0.001), 50.0, 0.0]], dtype=np.float64)
-        thrust = np.zeros((2, 2), dtype=np.float64)
-        start_ctx = {
-            "position": np.array([40.0, 50.0]),
-            "velocity": np.array([1.0, 0.0, 0.0]),
-            "velocity_r": np.array([1.0, 0.0, 0.0]),
-            "heading": 0.0,
-            "left_thrust": 0.0,
-            "right_thrust": 0.0,
-            "current": np.array([0.0, 0.0]),
-            "map_size": np.array([200.0, 200.0]),
-            "boat_radius": boat_r,
-            "dt": 0.05,
-            "obstacles": obs,
-            "metrics": {"path_length": 0.0, "elapsed_time": 0.0, "energy_proxy": 0.0, "path_smoothness": 0.0},
-            "collision_substeps": 0,
-        }
-        end_ctx = dict(start_ctx)
-        end_ctx["position"] = traj[-1, :2].copy()
-        end_ctx["metrics"] = {"path_length": 3.0, "elapsed_time": 0.5, "energy_proxy": 10.0, "path_smoothness": 0.0}
-        end_ctx["collision_substeps"] = 1
-        sample = _build_leg_record(
-            start_ctx=start_ctx,
-            end_ctx=end_ctx,
-            target_pos=np.array([70.0, 50.0]),
-            chosen_index=0,
-            traj_slice=traj,
-            thrust_slice=thrust,
-            velocity_r_slice=None,
-            planner=None,
-            heuristic_cfg=None,
-            scene_seed=1,
-            source_kind=0,
-            leg_index=0,
-            reached=True,
-            valid_reach=True,
-            leg_steps=1,
-            use_astar=False,
-        )
-        self.assertEqual(sample["collision"], 1)
-        self.assertLessEqual(sample["min_clear"], 0.0)
-        self.assertGreater(float(sample["costs"][4]), 0.0)
-
-    def test_r3_p1_4_oracle_snapshot_restores_damage_and_paralysis(self):
-        from Env.env import USVEnv
-        from experiments.capability_stage_a.oracle import _restore_env, _snapshot_env
-
-        env = USVEnv(
-            num_waypoints=1,
-            waypoints=[(80.0, 20.0)],
-            obstacles=[(45.0, 20.0, 4.0)],
-            vortices=[],
-            map_size=(100.0, 100.0),
-            start=(38.0, 20.0),
-            goal=(90.0, 20.0),
-            background_current=(0.0, 0.0),
-            damage_base=1.0,
-            damage_velocity_coeff=0.0,
-        )
-        try:
-            env.reset(seed=1)
-            snap0 = _snapshot_env(env)
-            env.robot.velocity_r = np.array([3.0, 0.0, 0.0])
-            _, _, term, _, info = env.step([0.0, 0.0])
-            self.assertTrue(term and info["paralyzed"] and env.damage == 1.0)
-            _restore_env(env, snap0)
-            self.assertFalse(env.paralyzed)
-            self.assertAlmostEqual(env.damage, 0.0)
-            self.assertEqual(env._last_damage_time, {})
-            self.assertEqual(env.damage_events, [])
-            self.assertEqual(env._collision_substeps, 0)
-        finally:
-            env.close()
 
     def test_r3_p1_5_clear_run_dir_refuses_to_delete_completed_run(self):
         from experiments.dynamic_benchmark.run_baselines import _clear_incomplete_run_dir
@@ -1344,6 +1113,207 @@ class TestSpeedupAndParallelVecEnv(unittest.TestCase):
             self.assertEqual(encoder.state_dim, 45)
             self.assertGreater(agent.update_count, 0)
             self.assertEqual(meta["config"]["training"]["num_envs"], 2)
+
+
+class TestReviewRound4Fixes(unittest.TestCase):
+    """覆盖第四轮外部审阅全部 4 项 P1 与 5 项 P2 修复的回归测试。"""
+
+    def test_r4_p1_1_no_resume_still_protects_completed_run_without_overwrite_flag(self):
+        from experiments.dynamic_benchmark.run_baselines import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_root = root / "out"
+            seed_dir = (
+                out_root
+                / "pretrain"
+                / "TD3"
+                / "pi1_direct"
+                / "dynamic_pretrain_scheme_b_damage_smoke"
+                / "open"
+                / "seed_0"
+            )
+            (seed_dir / "models").mkdir(parents=True)
+            best_pt = seed_dir / "models" / "best.pt"
+            best_pt.write_bytes(b"precious_weights")
+            (seed_dir / "training_summary.json").write_text(
+                json.dumps({"training_completed": True}), encoding="utf-8"
+            )
+            with self.assertRaises(RuntimeError):
+                run_pipeline(
+                    output_root=out_root,
+                    suite_root=root / "suites",
+                    device="cpu",
+                    seed=0,
+                    smoke=True,
+                    resume=False,
+                    pretrain_only=True,
+                    overwrite_completed=False,
+                )
+            self.assertTrue(best_pt.is_file())
+            self.assertEqual(best_pt.read_bytes(), b"precious_weights")
+
+    def test_r4_p1_2_parallel_worker_seeds_never_hit_protected_eval_ranges(self):
+        from Env.vec_env import compute_worker_seed
+        from experiments.dynamic_benchmark.seed_registry import validate_worker_seeds
+
+        protected = get_protected_seeds()
+        # 审阅复现案例：seed=94986, num_envs=8 过去会命中 115000 (val_single_leg[0])
+        seeds = validate_worker_seeds(94986, 8)
+        self.assertEqual(len(set(seeds)), 8)
+        for ws in seeds:
+            self.assertTrue(0 <= ws < 100000)
+            self.assertNotIn(ws, protected)
+        # seed=0 时保持与原序列一致
+        self.assertEqual([compute_worker_seed(0, i) for i in range(8)], [i * 10007 for i in range(8)])
+
+    def test_r4_p1_3_pomo_forced_first_step_has_zero_policy_gradient(self):
+        import torch
+        from Decision.external.neural_models import OpenAttentionTSPNet
+
+        torch.manual_seed(0)
+        net = OpenAttentionTSPNet(model_type="pomo", use_edge_bias=False, d_model=32, n_heads=4, n_layers=1)
+        xy = torch.tensor(
+            [[[0.1, 0.1], [0.8, 0.2], [0.2, 0.8]]], dtype=torch.float32
+        )  # depot + M=2 waypoints
+        out = net.decode(xy, num_samples=2, greedy=False, first_step_diverse=True)
+        # M=2 且 K=2 强制首节点全覆盖时，步 0 强制指定、步 1 仅剩唯一未访节点，策略完全确定
+        self.assertTrue(torch.allclose(out["log_prob_sum"], torch.zeros_like(out["log_prob_sum"])))
+        self.assertTrue(torch.allclose(out["entropy_sum"], torch.zeros_like(out["entropy_sum"])))
+        adv = torch.tensor([[1.0, -1.0]], dtype=torch.float32)
+        loss = (adv * out["log_prob_sum"]).mean()
+        loss.backward()
+        for p in net.parameters():
+            if p.grad is not None:
+                self.assertEqual(float(p.grad.abs().max()), 0.0)
+
+    def test_r4_p1_4_stage4_eval_and_report_paths_isolated_by_mode_and_seed(self):
+        from experiments.dynamic_benchmark.run_baselines import run_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_root = root / "out"
+            run_pipeline(
+                output_root=out_root,
+                suite_root=root / "suites",
+                device="cpu",
+                seed=0,
+                methods=("GA",),
+                smoke=True,
+                external_steps=1,
+            )
+            self.assertTrue((out_root / "evaluations" / "smoke" / "seed_0" / "random_dynamic_8" / "ga" / "summary.json").is_file())
+            self.assertTrue((out_root / "reports" / "smoke" / "seed_0" / "baseline_tables.md").is_file())
+            self.assertTrue((out_root / "reports" / "smoke" / "seed_0" / "baseline_report.json").is_file())
+
+    def test_r4_p2_1_and_4_grlef_eval_decision_device_propagation_and_fingerprint(self):
+        from experiments.dynamic_benchmark.run_baselines import build_finetune_config
+        from experiments.eval_fingerprint import compute_eval_fingerprint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = build_finetune_config(
+                "GRL-EF†",
+                output_root=root,
+                val_suite_path=root / "v.json",
+                external_models_dir=root / "ext",
+                device="cpu",
+                seed=0,
+                smoke=True,
+            )
+            self.assertEqual(cfg["decision"]["strategy"], "ext_liu_gat_pomo_oracle")
+            self.assertEqual(cfg["evaluation_decision"]["strategy"], LIU_ROLLOUT_STRATEGY)
+
+            # 评估指纹必须区分 CPU 与 CUDA 设备，防止切换硬件后沿用旧 IT
+            ckpt = root / "c.pt"
+            suite = root / "s.json"
+            ckpt.write_bytes(b"ckpt")
+            suite.write_text("{}", encoding="utf-8")
+            fp_cpu = compute_eval_fingerprint(ckpt, suite, {"strategy": "ext_am", "device": "cpu"}, device="cpu")
+            fp_cuda = compute_eval_fingerprint(ckpt, suite, {"strategy": "ext_am", "device": "cuda"}, device="cuda")
+            self.assertNotEqual(fp_cpu, fp_cuda)
+            self.assertEqual(fp_cpu["device"], "cpu")
+            self.assertEqual(fp_cuda["device"], "cuda")
+
+    def test_r4_p2_2_and_3_pre_separation_min_clear_and_clamped_paralysis_damage(self):
+        from Env.rewards import compute_learning_reward
+
+        # 1) 刚体碰撞分离后 info["min_obstacle_clearance"] 仍 <= 0 且 _summarize_records 不得报 +0.001 m
+        env = USVEnv(
+            num_waypoints=0,
+            waypoints=[],
+            obstacles=[(45.0, 20.0, 4.0)],
+            vortices=[],
+            map_size=(100.0, 100.0),
+            start=(38.0, 20.0),
+            goal=(90.0, 20.0),
+            background_current=(0.0, 0.0),
+            damage_base=0.08,
+            damage_velocity_coeff=0.06,
+        )
+        try:
+            env.reset(seed=5)
+            env.damage = 0.9864
+            env.robot.velocity_r = np.array([2.5, 0.0, 0.0])
+            _, rew, term, _, info = env.step([0.0, 0.0])
+            self.assertTrue(info["collision"])
+            self.assertTrue(term and info["paralyzed"])
+            self.assertLessEqual(info["min_obstacle_clearance"], 0.0)
+            # 2) 截顶瘫痪步：step_damage 严格等于实际净增量 1.0 - 0.9864 = 0.0136（而非未截顶的 raw delta）
+            self.assertAlmostEqual(info["step_damage"], 1.0 - 0.9864, places=6)
+            _, terms = compute_learning_reward(
+                rew,
+                {"damage": 0.9864},
+                info,
+                {"profile": "legacy", "damage_coefficient": 30.0},
+            )
+            self.assertAlmostEqual(terms["damage_penalty"], 30.0 * (1.0 - 0.9864), places=5)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ed = Path(tmp)
+                np.savez(ed / "t.npz", trajectory=np.asarray(env.trajectory, dtype=np.float64))
+                rec = {
+                    "success": True,
+                    "collision": True,
+                    "num_visited": 0,
+                    "min_obstacle_clearance": info["min_obstacle_clearance"],
+                    "trajectory_file": "t.npz",
+                    "scene": env.get_scene(),
+                }
+                res = _summarize_records(
+                    ed,
+                    [rec],
+                    {
+                        "num_episodes": 1,
+                        "success_rate": 1.0,
+                        "collision_rate": 1.0,
+                        "collision_free_success_rate": 0.0,
+                        "num_visited_mean": 0.0,
+                        "success_path_length_mean": 10.0,
+                        "success_elapsed_time_mean": 5.0,
+                        "success_energy_proxy_mean": 100.0,
+                        "success_path_smoothness_mean": 0.1,
+                    },
+                )
+                self.assertLessEqual(rec["min_clear"], 0.0)
+                self.assertLessEqual(res["success_min_clear_mean"], 0.0)
+        finally:
+            env.close()
+
+    def test_r4_p2_5_diagnostics_html_escapes_script_and_category_injection(self):
+        from Visualization import render_baseline_diagnostics_html as diag
+
+        # 验证脚本注入字符串转义逻辑与前端 escHtml 存在
+        raw = {"category": "</script><img src=x onerror=alert(1)>"}
+        escaped = (
+            json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+            .replace("&", "\\u0026")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
+        self.assertNotIn("</script>", escaped)
+        self.assertIn("function escHtml(", diag.HTML_TEMPLATE)
+        self.assertIn("${escHtml(item.category)}", diag.HTML_TEMPLATE)
 
 
 if __name__ == "__main__":

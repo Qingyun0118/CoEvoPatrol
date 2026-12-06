@@ -17,7 +17,7 @@ from Env.domain_evolution import make_dynamic_ocean_spec
 
 from .seed_registry import seed_list
 
-DEFAULT_DYNAMIC_SUITE_ROOT = "Results/shared_scenes/dynamic_v1"
+DEFAULT_DYNAMIC_SUITE_ROOT = "Results/shared_scenes/dynamic_v2"
 
 
 def make_dynamic_ocean_template(*, moving_obstacle_fraction: float = 0.5) -> dict[str, Any]:

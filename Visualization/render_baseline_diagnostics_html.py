@@ -1,7 +1,7 @@
 """生成全动态海洋基准 7 大外部基线失败（碰撞）病例交互式 HTML5 轨迹动画诊断页。
 
 功能特点：
-  1. 直接读取 Results/dynamic_v1_baselines/evaluations/ 下真实评估轨迹（trajectory.npz + record.json）
+  1. 直接读取 Results/dynamic_v2_nowall_baselines/evaluations/ 下真实评估轨迹（trajectory.npz + record.json）
      与对应全动态场景快照，100% 还原物理评估结果，无任何重跑偏差；
   2. 单文件离线自包含 HTML5 + Canvas + SVG（零外部 CDN 依赖），支持 60fps 流畅播放、
      倍速切换（1×–16×）、进度条拖动、键盘控制（Space/←/→）与「一键定位撞击前 6 秒慢放」；
@@ -953,6 +953,12 @@ const speedSel = document.getElementById("speedSel");
 
 function curCase() { return DATA.cases[currentCaseIdx]; }
 
+function escHtml(v) {
+  return String(v ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[ch]));
+}
+
 function buildGlobalBadges() {
   const r = DATA.stats.random_dynamic_8;
   const o = DATA.stats.ood_dynamic_8;
@@ -970,7 +976,7 @@ function buildTabs() {
     const nColl = c.methods.filter(m => m.collision).length;
     const btn = document.createElement("button");
     btn.className = "tab-btn" + (idx === currentCaseIdx ? " active" : "");
-    btn.innerHTML = `<span>#${idx + 1} ${c.tag}</span><span class="tab-pill">${nColl}/7 撞</span>`;
+    btn.innerHTML = `<span>#${idx + 1} ${escHtml(c.tag)}</span><span class="tab-pill">${nColl}/7 撞</span>`;
     btn.onclick = () => selectCase(idx);
     wrap.appendChild(btn);
   });
@@ -1004,12 +1010,12 @@ function renderCaseStaticInfo() {
   const maxDisp = Math.max(0, ...c.methods.map(m => (m.first_coll ? m.first_coll.obs_disp : 0)));
   const stageStr = c.stages && c.stages.length > 1 ? `OOD 触发 t=${c.stages[1][0]}s` : "常态全动态演化";
   document.getElementById("diagChips").innerHTML = `
-    <span class="chip">套件: ${c.suite}</span>
-    <span class="chip">工况: ${c.category}</span>
-    <span class="chip">Seed: ${c.seed}</span>
+    <span class="chip">套件: ${escHtml(c.suite)}</span>
+    <span class="chip">工况: ${escHtml(c.category)}</span>
+    <span class="chip">Seed: ${escHtml(c.seed)}</span>
     <span class="chip alert">碰撞: ${nColl}/7 (漂移障 ${driftHits})</span>
     <span class="chip warn">撞击障最大漂移: ${maxDisp.toFixed(1)} m</span>
-    <span class="chip">${stageStr}</span>
+    <span class="chip">${escHtml(stageStr)}</span>
   `;
 }
 
@@ -1571,9 +1577,9 @@ function renderBottomStats() {
   oodEl.innerHTML = oodCats.map(item => {
     const col = item.cr >= 40 ? "#dc2626" : (item.cr >= 25 ? "#f59e0b" : "#0284c7");
     return `<div class="bar-row">
-      <div class="mono" style="text-align:right;color:#334155;">${item.category}</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${item.cr}%;background:${col};"></div></div>
-      <div class="mono" style="font-weight:700;color:${col};">${item.cr.toFixed(1)}%</div>
+      <div class="mono" style="text-align:right;color:#334155;">${escHtml(item.category)}</div>
+      <div class="bar-track"><div class="bar-fill" style="width:${Number(item.cr)}%;background:${col};"></div></div>
+      <div class="mono" style="font-weight:700;color:${col};">${Number(item.cr).toFixed(1)}%</div>
     </div>`;
   }).join("");
 
@@ -1583,7 +1589,7 @@ function renderBottomStats() {
   mEl.innerHTML = Object.keys(rCR).map(mname => {
     const rv = rCR[mname], ov = oCR[mname];
     return `<div class="bar-row" style="grid-template-columns:76px 1fr 112px;">
-      <div style="font-weight:700;">${mname}</div>
+      <div style="font-weight:700;">${escHtml(mname)}</div>
       <div style="display:flex;flex-direction:column;gap:3px;">
         <div class="bar-track" style="height:8px;"><div class="bar-fill" style="width:${rv}%;background:#0284c7;"></div></div>
         <div class="bar-track" style="height:8px;"><div class="bar-fill" style="width:${ov}%;background:#dc2626;"></div></div>
@@ -1722,7 +1728,15 @@ def build_diagnostics_html(
         ],
         "stats": _compute_global_stats(eval_root, suite_root),
     }
-    html = HTML_TEMPLATE.replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    payload_json = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+    html = HTML_TEMPLATE.replace("__PAYLOAD_JSON__", payload_json)
     output_html.parent.mkdir(parents=True, exist_ok=True)
     output_html.write_text(html, encoding="utf-8")
     return output_html
@@ -1730,12 +1744,12 @@ def build_diagnostics_html(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="生成 7 大外部基线失败病例交互式 HTML5 轨迹动画诊断页")
-    p.add_argument("--eval-root", default="Results/dynamic_v1_baselines/evaluations")
-    p.add_argument("--suite-root", default="Results/shared_scenes/dynamic_v1/full")
-    p.add_argument("--baselines-root", default="Results/dynamic_v1_baselines")
+    p.add_argument("--eval-root", default="Results/dynamic_v2_nowall_baselines/evaluations")
+    p.add_argument("--suite-root", default="Results/shared_scenes/dynamic_v2/full")
+    p.add_argument("--baselines-root", default="Results/dynamic_v2_nowall_baselines")
     p.add_argument("--live-rigid", action="store_true", help="在全局刚体弹性碰撞+损耗瘫痪物理下现场推演并渲染 WAM-V 动画")
     p.add_argument("--device", default="cpu")
-    p.add_argument("--output", default="Results/dynamic_v1_baselines/diagnostics/baseline_failure_diagnostics.html")
+    p.add_argument("--output", default="Results/dynamic_v2_nowall_baselines/diagnostics/baseline_failure_diagnostics.html")
     return p.parse_args()
 
 

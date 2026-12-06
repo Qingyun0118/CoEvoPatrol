@@ -76,6 +76,22 @@ def validate_training_seed(seed: int) -> int:
     return int(seed)
 
 
+def validate_worker_seeds(base_seed: int, num_envs: int) -> list[int]:
+    """校验主种子及全部并行 worker 派生种子均严格处于训练段且与受保护评估/测试段零重叠。"""
+    from Env.vec_env import compute_worker_seed
+
+    validate_training_seed(int(base_seed))
+    n = int(num_envs)
+    if n < 1:
+        raise ValueError(f"num_envs 必须为正整数，收到：{num_envs!r}")
+    seeds = [compute_worker_seed(int(base_seed), idx) for idx in range(n)]
+    for ws in seeds:
+        validate_training_seed(ws)
+    if len(set(seeds)) != len(seeds):
+        raise ValueError(f"并行 worker 种子存在重复：{seeds}")
+    return seeds
+
+
 def validate_seed_disjointness(extra_ranges: dict[str, Iterable[int]] | None = None) -> None:
     """校验全局注册表（以及可选附加种子集合）严格两两互不相交。"""
     items = [(k, set(range(lo, hi))) for k, (lo, hi) in DYNAMIC_SEED_RANGES.items()]

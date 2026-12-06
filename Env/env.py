@@ -742,6 +742,21 @@ class USVEnv(gym.Env):
         self.collision_steps = 0
         self._collision_substeps = 0
         self.wall_collisions = 0
+        self.min_obstacle_clearance = 100.0
+        if self._domain_runtime is not None and self._domain_runtime.has_moving_obstacles:
+            obs_pos0, _, obs_rad0 = self._domain_runtime.evaluate_obstacles_arrays(0.0)
+            if len(obs_pos0) > 0:
+                diff0 = self.start[None, :] - obs_pos0
+                self.min_obstacle_clearance = float(
+                    np.min(np.hypot(diff0[:, 0], diff0[:, 1]) - (self.robot.r + obs_rad0))
+                )
+        elif self.obstacles:
+            self.min_obstacle_clearance = float(
+                min(
+                    float(np.linalg.norm(self.start - self._center(o))) - (self.robot.r + o.radius)
+                    for o in self.obstacles
+                )
+            )
         self.damage = 0.0
         self.step_damage = 0.0
         self.paralyzed = False
@@ -928,6 +943,7 @@ class USVEnv(gym.Env):
         fork.collision = fork.step_collision = fork.out_of_bounds = False
         fork.collision_steps = 0
         fork._collision_substeps = 0
+        fork.min_obstacle_clearance = 100.0
         fork.damage = float(self.damage)
         fork.step_damage = 0.0
         fork.paralyzed = bool(self.paralyzed)
@@ -990,6 +1006,7 @@ class USVEnv(gym.Env):
         dom = self._current_domain_state()
         return {"success": self._reason == "success", "collision": self.collision,
                 "step_collision": self.step_collision, "collision_steps": self.collision_steps,
+                "min_obstacle_clearance": float(self.min_obstacle_clearance),
                 "closed_loop": self.closed_loop,
                 "target_index": self._target_index,
                 "out_of_bounds": self.out_of_bounds, "termination_reason": self._reason,
@@ -1030,14 +1047,17 @@ class USVEnv(gym.Env):
         delta = float(weight) * (self.damage_base + self.damage_velocity_coeff * (float(v_imp) ** 2))
         if delta <= 0.0:
             return
+        prev_damage = self.damage
         self.damage = float(min(1.0, self.damage + delta))
-        self.step_damage += delta
+        actual_delta = float(self.damage - prev_damage)
+        self.step_damage += actual_delta
         self._last_damage_time[source_key] = float(now_t)
         self.damage_events.append({
             "t": float(now_t),
             "source": str(source_key),
             "v_imp": float(v_imp),
-            "delta_damage": float(delta),
+            "delta_damage": actual_delta,
+            "raw_delta_damage": float(delta),
             "damage": float(self.damage),
             "x": float(position[0]),
             "y": float(position[1]),
@@ -1121,6 +1141,10 @@ class USVEnv(gym.Env):
                 obs_pos, obs_vel, obs_rad = self._domain_runtime.evaluate_obstacles_arrays(eval_t)
                 diff = position[None, :] - obs_pos
                 dist_sq = diff[:, 0] ** 2 + diff[:, 1] ** 2
+                if len(obs_rad) > 0:
+                    pre_sep_clr = float(np.min(np.sqrt(dist_sq) - (self.robot.r + obs_rad)))
+                    if pre_sep_clr < self.min_obstacle_clearance:
+                        self.min_obstacle_clearance = pre_sep_clr
                 hit_indices = np.flatnonzero(dist_sq <= (self.robot.r + obs_rad) ** 2)
                 if len(hit_indices) > 0:
                     self.step_collision = True
@@ -1153,6 +1177,9 @@ class USVEnv(gym.Env):
                 for oi, o in enumerate(self.obstacles):
                     d_vec = position - self._center(o)
                     dist_o = float(np.linalg.norm(d_vec))
+                    pre_sep_clr = dist_o - (self.robot.r + o.radius)
+                    if pre_sep_clr < self.min_obstacle_clearance:
+                        self.min_obstacle_clearance = pre_sep_clr
                     if dist_o <= self.robot.r + o.radius:
                         hit_obs.append((oi, o, d_vec, dist_o))
                 if hit_obs:

@@ -35,18 +35,17 @@ from Decision.external import LIU_ROLLOUT_STRATEGY
 from Decision.external.train_neural import train_single_external_model
 from Env.env import ENV_PHYSICS_VERSION
 from evaluator import evaluate_suite, summarize_records
-from experiments.compare_external_sota import _summarize_records
 from experiments.eval_fingerprint import (
     can_resume_eval,
     compute_eval_fingerprint,
     invalidate_eval_fingerprint,
     write_eval_fingerprint,
 )
-from experiments.nonstationary.evaluate_nonstationary import _bind_causal_grlef_ranker
-from runtime import load_checkpoint, project_path, write_json
+from experiments.scoring import METRICS, SAFETY_MARGIN_D0, actual_cost, compute_trajectory_safety
+from runtime import load_checkpoint, project_path, resolve_device, write_json
 from trainer import train as run_td3_train
 
-from .seed_registry import seed_list, validate_training_seed
+from .seed_registry import seed_list, validate_training_seed, validate_worker_seeds
 from .suites import (
     DEFAULT_DYNAMIC_SUITE_ROOT,
     ensure_all_dynamic_suites,
@@ -54,7 +53,7 @@ from .suites import (
 )
 from .tasks import make_dynamic_patrol_task, make_dynamic_single_leg_task
 
-DEFAULT_OUT_ROOT = "Results/dynamic_v1_baselines"
+DEFAULT_OUT_ROOT = "Results/dynamic_v2_nowall_baselines"
 
 BASELINE_ORDER: tuple[str, ...] = (
     "GA",
@@ -106,10 +105,191 @@ def _ecs_learning_reward() -> dict[str, Any]:
         "energy_coefficient": 0.00005,
         "smoothness_coefficient": 1.499683,
         "sustained_collision_penalty": -5.0,
+        "damage_coefficient": 30.0,
     }
 
 
-PRETRAIN_STRATEGIES: tuple[str, ...] = ("legacy", "scheme_a", "scheme_b", "scheme_b_damage")
+PRETRAIN_STRATEGIES: tuple[str, ...] = ("scheme_b_damage",)
+
+
+def _summarize_records(eval_dir: Path, records: list[dict], summary: dict, cost_ref: dict | None = None) -> dict:
+    """聚合单套件多目标原始物理指标、动态最小表面净空及分机制子集统计。"""
+    s_succ, mc_succ, j_succ = [], [], []
+    default_boat_r = float(np.hypot(5.0, 2.5) / 2.0)
+    for rec in records:
+        if cost_ref is not None:
+            rec["actual_cost"] = actual_cost(rec, cost_ref)
+        traj_rel = rec.get("trajectory_file")
+        mc = rec.get("min_obstacle_clearance")
+        if traj_rel:
+            npz_path = eval_dir / traj_rel
+            if npz_path.is_file():
+                traj = np.load(npz_path)["trajectory"]
+                boat_r = float(rec.get("scene", {}).get("boat_radius", default_boat_r))
+                s_h, traj_mc, _ = compute_trajectory_safety(
+                    traj[:, :2], rec["scene"], boat_r, dt=0.05, d0=SAFETY_MARGIN_D0
+                )
+                rec["safety_hinge10"] = float(s_h)
+                mc = float(traj_mc) if mc is None else min(float(mc), float(traj_mc))
+        if mc is not None:
+            # 刚体碰撞分离会把坐标推离至表面外 +1 mm；若环境记录真实碰撞，最小净空不得报正值
+            if bool(rec.get("collision", False)):
+                mc = min(float(mc), 0.0)
+            rec["min_clear"] = float(mc)
+        if rec["success"]:
+            if cost_ref is not None and "actual_cost" in rec:
+                j_succ.append(float(rec["actual_cost"]))
+            if "safety_hinge10" in rec:
+                s_succ.append(float(rec["safety_hinge10"]))
+            if "min_clear" in rec:
+                mc_succ.append(float(rec["min_clear"]))
+
+    dec_sum = summary.get("decision") or {}
+    sec_per_dec = dec_sum.get("seconds_per_decision")
+    dec_num_ep = dec_sum.get("num_episodes") or summary.get("num_episodes")
+    total_plan_sec = dec_sum.get("planning_seconds")
+    if total_plan_sec is not None and dec_num_ep:
+        sec_per_ep = float(total_plan_sec) / float(dec_num_ep)
+    else:
+        sec_per_ep = dec_sum.get("planning_seconds_mean")
+    dec_per_ep = (
+        float(dec_sum["decision_count"]) / float(dec_num_ep)
+        if "decision_count" in dec_sum and dec_num_ep
+        else None
+    )
+    if records and all("num_visited" in rec for rec in records):
+        per_ep_tsr = []
+        for rec in records:
+            sc = rec.get("scene") or {}
+            n_wp = int(sc["num_waypoints"]) if "num_waypoints" in sc else len(sc.get("waypoints", []))
+            per_ep_tsr.append(min(1.0, float(rec["num_visited"]) / float(max(1, n_wp))))
+        tsr = float(np.mean(per_ep_tsr))
+    elif records:
+        sc0 = records[0].get("scene") or {}
+        n_wp = int(sc0["num_waypoints"]) if "num_waypoints" in sc0 else max(1, len(sc0.get("waypoints", [])))
+        tsr = min(1.0, float(summary["num_visited_mean"]) / float(max(1, n_wp)))
+    else:
+        tsr = 0.0
+
+    def _rec_category(r: dict) -> str | None:
+        if r.get("category"):
+            return str(r["category"])
+        cid = str(r.get("case_id") or "")
+        for cat in ("order", "turn", "detour"):
+            if cid.startswith(cat):
+                return cat
+        return None
+
+    subgroups = {}
+    if records and any(_rec_category(r) is not None for r in records):
+        for cat in ("order", "turn", "detour"):
+            sub = [r for r in records if _rec_category(r) == cat]
+            if not sub:
+                continue
+            sub_succ = [r for r in sub if r["success"]]
+            subgroups[cat] = {
+                "n": len(sub),
+                "success_rate": float(np.mean([r["success"] for r in sub])),
+                "collision_rate": float(np.mean([r["collision"] for r in sub])),
+                "collision_free_success_rate": float(np.mean([r["success"] and not r["collision"] for r in sub])),
+                "path_length": float(np.mean([r["path_length"] for r in sub_succ])) if sub_succ else None,
+                "elapsed_time": float(np.mean([r["elapsed_time"] for r in sub_succ])) if sub_succ else None,
+                "energy_proxy": float(np.mean([r["energy_proxy"] for r in sub_succ])) if sub_succ else None,
+                "path_smoothness": float(np.mean([r["path_smoothness"] for r in sub_succ])) if sub_succ else None,
+                "min_clear": (
+                    float(np.mean([r["min_clear"] for r in sub_succ if "min_clear" in r]))
+                    if any("min_clear" in r for r in sub_succ)
+                    else None
+                ),
+                "actual_cost": (
+                    float(np.mean([r["actual_cost"] for r in sub_succ if "actual_cost" in r]))
+                    if cost_ref is not None and any("actual_cost" in r for r in sub_succ)
+                    else None
+                ),
+            }
+
+    return {
+        "num_episodes": int(summary["num_episodes"]),
+        "success_rate": float(summary["success_rate"]),
+        "tsr": tsr,
+        "collision_rate": float(summary["collision_rate"]),
+        "collision_free_success_rate": float(summary["collision_free_success_rate"]),
+        "paralysis_rate": float(summary.get("paralysis_rate", 0.0)),
+        "damage_mean": float(summary.get("damage_mean", 0.0)),
+        "num_visited_mean": float(summary["num_visited_mean"]),
+        "success_path_length_mean": summary["success_path_length_mean"],
+        "success_elapsed_time_mean": summary["success_elapsed_time_mean"],
+        "success_energy_proxy_mean": summary["success_energy_proxy_mean"],
+        "success_path_smoothness_mean": summary["success_path_smoothness_mean"],
+        "success_actual_cost_mean": float(np.mean(j_succ)) if j_succ else None,
+        "success_safety_hinge10_mean": float(np.mean(s_succ)) if s_succ else None,
+        "success_min_clear_mean": float(np.mean(mc_succ)) if mc_succ else None,
+        "decisions_per_episode": dec_per_ep,
+        "seconds_per_decision": sec_per_dec,
+        "planning_seconds_per_episode": sec_per_ep,
+        "subgroups": subgroups,
+    }
+
+
+def _rank_td3_rollouts_causal(env, agent, encoder, cost_ref, routes):
+    """公平因果开环仿真重排：在决策时刻 t0 冻结非平稳域，不泄露未来演化信息。"""
+    before = {key: getattr(env, key) for key in METRICS}
+    candidates = []
+    for route in dict.fromkeys(routes):
+        def next_target(context):
+            return next((index for index in route if not context["visited"][index]), -1)
+
+        fork, obs, info = env.fork_for_rollout(next_target, freeze_domain_at_current_time=True)
+        try:
+            while info["termination_reason"] is None:
+                action = agent.act(encoder(obs), deterministic=True)
+                obs, _, _, _, info = fork.step(action)
+        finally:
+            fork.close()
+
+        metrics = {key: info[key] - before[key] for key in METRICS}
+        candidates.append({
+            "planned_sequence": [*route, -1],
+            "success": info["success"],
+            "collision": info["collision"],
+            "collision_steps": info["collision_steps"],
+            "num_visited": info["num_visited"],
+            "termination_reason": info["termination_reason"],
+            "control_steps": info["step_count"] - env.step_count,
+            "actual_cost": actual_cost(metrics, cost_ref) if cost_ref is not None else float(metrics["path_length"]),
+            **metrics,
+        })
+
+    def selection_key(index):
+        run = candidates[index]
+        if cost_ref is None:
+            return (
+                not (run["success"] and not run["collision"]),
+                not run["success"],
+                -run["num_visited"],
+                run["path_length"],
+            )
+        return (
+            not run["success"],
+            not (run["success"] and not run["collision"]),
+            -run["num_visited"],
+            run["actual_cost"],
+        )
+
+    return {
+        "num_generated": len(routes),
+        "candidates": candidates,
+        "winner_index": min(range(len(candidates)), key=selection_key),
+    }
+
+
+def _bind_causal_grlef_ranker(agent, encoder, cost_ref, env):
+    """为 GRL-EF† 绑定因果冻结 t0 域的仿真重排器及 t0 全图流场查询。"""
+    env.target_selector.rollout_ranker = partial(_rank_td3_rollouts_causal, env, agent, encoder, cost_ref)
+    if hasattr(env.target_selector, "set_oracle_flow_fn") and env.target_selector.config.get("oracle_current"):
+        env.target_selector.set_oracle_flow_fn(
+            lambda x, y, _e=env: _e.get_current_velocity(x, y, t=float(_e.elapsed_time))
+        )
 
 
 def build_pretrain_config(
@@ -119,17 +299,11 @@ def build_pretrain_config(
     device: str,
     seed: int,
     smoke: bool,
-    pretrain_strategy: str = "legacy",
+    pretrain_strategy: str = "scheme_b_damage",
     num_envs: int = 1,
 ) -> dict[str, Any]:
-    """构造动态 single_leg 预训练完整配置（直接驱动根目录 trainer.py）。
-
-    支持三种预训练策略：
-      - legacy   : 单阶段全动态（50% 漂流障碍）+ 原生 legacy 奖励
-      - scheme_a : 两段式步数课程（前 25w 步冻结障碍漂移起飞，后 75w 步切回 50% 漂流障碍）+ 原生 legacy 奖励
-      - scheme_b : 全程全动态 + 单航段 max_steps=600 + 学习奖励首撞 -50 / 持续粘连 -5（评估与物理不变）
-    """
-    validate_training_seed(int(seed))
+    """构造动态 single_leg 预训练完整配置（仅保留已验证最佳的 scheme_b_damage 底层控制配置）。"""
+    validate_worker_seeds(int(seed), int(num_envs))
     if pretrain_strategy not in PRETRAIN_STRATEGIES:
         raise ValueError(f"未知预训练策略：{pretrain_strategy}（可选 {PRETRAIN_STRATEGIES}）")
     task_cfg = make_dynamic_single_leg_task()
@@ -144,46 +318,16 @@ def build_pretrain_config(
     train_env_cfg = copy.deepcopy(env_cfg)
     if smoke:
         train_env_cfg["max_steps"] = 64
-
-    learning_reward: dict[str, Any] = {"profile": "legacy"}
-    if pretrain_strategy == "scheme_a":
-        # 方案 A：前 25w 步（smoke 120 步）冻结障碍漂移，先学会动态海流中的导航与避障，再切全动态 50% 漂流障碍
-        stage0_env = copy.deepcopy(train_env_cfg)
-        stage0_de = copy.deepcopy(stage0_env["domain_evolution"])
-        stage0_de["moving_obstacle_fraction"] = 0.0
-        stage0_de["obstacle_movable"] = None
-        stage0_env["domain_evolution"] = stage0_de
-        training_stages = [
-            {
-                "name": "single_leg_static_obs",
-                "task": "open",
-                "env": stage0_env,
-                "advance_at_step": 120 if smoke else 250_000,
-            },
-            {
-                "name": "single_leg_full_dynamic",
-                "task": "open",
-                "env": train_env_cfg,
-            },
-        ]
-    elif pretrain_strategy == "scheme_b":
-        # 方案 B：全程全动态（50% 漂流障碍），缩短训练单航段上限至 600 步，学习奖励区分首撞 -50 与持续粘连 -5
-        if not smoke:
-            train_env_cfg["max_steps"] = 600
-        learning_reward = {"profile": "legacy", "sustained_collision_penalty": -5.0}
-        training_stages = [{"name": "single_leg_sustained_cap", "task": "open", "env": train_env_cfg}]
-    elif pretrain_strategy == "scheme_b_damage":
-        # 方案 B+损耗：全程全动态刚体物理 + max_steps=600 + 首撞 -50 / 持续粘连 -5 + 损耗增量惩罚 -30·ΔD
-        if not smoke:
-            train_env_cfg["max_steps"] = 600
-        learning_reward = {
-            "profile": "legacy",
-            "sustained_collision_penalty": -5.0,
-            "damage_coefficient": 30.0,
-        }
-        training_stages = [{"name": "single_leg_rigid_damage", "task": "open", "env": train_env_cfg}]
     else:
-        training_stages = [{"name": "single_leg", "task": "open", "env": train_env_cfg}]
+        train_env_cfg["max_steps"] = 600
+
+    # 全程全动态刚体物理 + max_steps=600 + 首撞 -50 / 持续粘连 -5 + 障碍损耗增量惩罚 -30·ΔD
+    learning_reward: dict[str, Any] = {
+        "profile": "legacy",
+        "sustained_collision_penalty": -5.0,
+        "damage_coefficient": 30.0,
+    }
+    training_stages = [{"name": "single_leg_rigid_damage", "task": "open", "env": train_env_cfg}]
 
     num_envs = int(num_envs)
     if num_envs < 1:
@@ -317,7 +461,7 @@ def build_finetune_config(
     num_envs: int = 1,
 ) -> dict[str, Any]:
     """构造单个基线的仅 Actor 迁移微调配置（直接驱动根目录 trainer.py，按无碰撞成功率选模，无 J 标定）。"""
-    validate_training_seed(int(seed))
+    validate_worker_seeds(int(seed), int(num_envs))
     task_cfg = make_dynamic_patrol_task(num_waypoints=8, max_steps=2000)
     total_steps = 240 if smoke else 1_000_000
     learning_starts = 40 if smoke else 25_000
@@ -336,6 +480,13 @@ def build_finetune_config(
         external_models_dir=external_models_dir,
         device=device,
         for_evaluation=False,
+        replan_mode="open_loop",
+    )
+    eval_decision_cfg = build_baseline_decision_config(
+        method_name,
+        external_models_dir=external_models_dir,
+        device=device,
+        for_evaluation=True,
         replan_mode="open_loop",
     )
 
@@ -386,6 +537,11 @@ def build_finetune_config(
             "transfer_mode": "actor_only",
         },
         "decision": decision_cfg,
+        **(
+            {"evaluation_decision": eval_decision_cfg}
+            if eval_decision_cfg != decision_cfg
+            else {}
+        ),
         "evaluation": {
             "frequency": int(eval_freq),
             "include_sketch": False,
@@ -564,52 +720,54 @@ def _evaluate_single_suite(
     resume: bool,
     smoke: bool,
 ) -> dict[str, Any]:
-    fp = compute_eval_fingerprint(str(ckpt_path), str(suite_path), decision_cfg, None)
-    if resume and can_resume_eval(eval_dir, fp):
-        summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
-        records = json.loads((eval_dir / "episodes.json").read_text(encoding="utf-8"))
+    resolved_dev = str(resolve_device(device))
+    fp = compute_eval_fingerprint(str(ckpt_path), str(suite_path), decision_cfg, None, device=resolved_dev)
+    with _acquire_run_lock(eval_dir / ".eval.lock"):
+        if resume and can_resume_eval(eval_dir, fp):
+            summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+            records = json.loads((eval_dir / "episodes.json").read_text(encoding="utf-8"))
+            res = _summarize_records(eval_dir, records, summary, None)
+            if any(r.get("category") not in (None, "order", "turn", "detour") for r in records):
+                res["ood_breakdown"] = _summarize_ood_breakdown(records)
+            return res
+
+        suite = json.loads(suite_path.read_text(encoding="utf-8"))
+        if smoke:
+            suite = copy.deepcopy(suite)
+            suite["env"]["max_steps"] = min(int(suite["env"].get("max_steps", 2000)), 80)
+            for c in suite["cases"]:
+                if "env_overrides" in c and "max_steps" in c["env_overrides"]:
+                    c["env_overrides"]["max_steps"] = min(int(c["env_overrides"]["max_steps"]), 80)
+
+        agent, encoder, _ = load_checkpoint(ckpt_path, device=resolved_dev)
+        invalidate_eval_fingerprint(eval_dir)
+        prepare_env = (
+            partial(_bind_causal_grlef_ranker, agent, encoder, None)
+            if decision_cfg.get("strategy") == LIU_ROLLOUT_STRATEGY
+            else None
+        )
+        summary, records = evaluate_suite(
+            agent,
+            encoder,
+            suite,
+            output_dir=eval_dir,
+            save_trajectories=True,
+            decision_config=decision_cfg,
+            cost_reference=None,
+            prepare_env=prepare_env,
+        )
+        # 补充 category 字段方便分机制/分 OOD 工况聚合
+        cat_by_id = {c["case_id"]: c.get("category") for c in suite["cases"]}
+        for rec in records:
+            if "category" not in rec and rec.get("case_id") in cat_by_id:
+                rec["category"] = cat_by_id[rec["case_id"]]
+        write_json(eval_dir / "episodes.json", records)
+        write_eval_fingerprint(eval_dir, fp)
+
         res = _summarize_records(eval_dir, records, summary, None)
         if any(r.get("category") not in (None, "order", "turn", "detour") for r in records):
             res["ood_breakdown"] = _summarize_ood_breakdown(records)
         return res
-
-    suite = json.loads(suite_path.read_text(encoding="utf-8"))
-    if smoke:
-        suite = copy.deepcopy(suite)
-        suite["env"]["max_steps"] = min(int(suite["env"].get("max_steps", 2000)), 80)
-        for c in suite["cases"]:
-            if "env_overrides" in c and "max_steps" in c["env_overrides"]:
-                c["env_overrides"]["max_steps"] = min(int(c["env_overrides"]["max_steps"]), 80)
-
-    agent, encoder, _ = load_checkpoint(ckpt_path, device=device)
-    invalidate_eval_fingerprint(eval_dir)
-    prepare_env = (
-        partial(_bind_causal_grlef_ranker, agent, encoder, None)
-        if decision_cfg.get("strategy") == LIU_ROLLOUT_STRATEGY
-        else None
-    )
-    summary, records = evaluate_suite(
-        agent,
-        encoder,
-        suite,
-        output_dir=eval_dir,
-        save_trajectories=True,
-        decision_config=decision_cfg,
-        cost_reference=None,
-        prepare_env=prepare_env,
-    )
-    # 补充 category 字段方便分机制/分 OOD 工况聚合
-    cat_by_id = {c["case_id"]: c.get("category") for c in suite["cases"]}
-    for rec in records:
-        if "category" not in rec and rec.get("case_id") in cat_by_id:
-            rec["category"] = cat_by_id[rec["case_id"]]
-    write_json(eval_dir / "episodes.json", records)
-    write_eval_fingerprint(eval_dir, fp)
-
-    res = _summarize_records(eval_dir, records, summary, None)
-    if any(r.get("category") not in (None, "order", "turn", "detour") for r in records):
-        res["ood_breakdown"] = _summarize_ood_breakdown(records)
-    return res
 
 
 def _evaluate_continual_tracks(
@@ -624,76 +782,78 @@ def _evaluate_continual_tracks(
     smoke: bool,
 ) -> dict[str, Any]:
     summary_cache = eval_dir / "continual_summary.json"
-    fp = compute_eval_fingerprint(str(ckpt_path), list(track_paths), decision_cfg, None)
-    if resume and summary_cache.is_file() and can_resume_eval(eval_dir, fp):
-        return json.loads(summary_cache.read_text(encoding="utf-8"))
+    resolved_dev = str(resolve_device(device))
+    fp = compute_eval_fingerprint(str(ckpt_path), list(track_paths), decision_cfg, None, device=resolved_dev)
+    with _acquire_run_lock(eval_dir / ".eval.lock"):
+        if resume and summary_cache.is_file() and can_resume_eval(eval_dir, fp):
+            return json.loads(summary_cache.read_text(encoding="utf-8"))
 
-    agent, encoder, _ = load_checkpoint(ckpt_path, device=device)
-    invalidate_eval_fingerprint(eval_dir)
-    all_records: list[dict[str, Any]] = []
-    for t_idx, tp in enumerate(track_paths):
-        suite = json.loads(tp.read_text(encoding="utf-8"))
-        if smoke:
-            suite = copy.deepcopy(suite)
-            suite["env"]["max_steps"] = min(int(suite["env"].get("max_steps", 2400)), 80)
-            for c in suite["cases"]:
-                if "env_overrides" in c and "max_steps" in c["env_overrides"]:
-                    c["env_overrides"]["max_steps"] = min(int(c["env_overrides"]["max_steps"]), 80)
-        prepare_env = (
-            partial(_bind_causal_grlef_ranker, agent, encoder, None)
-            if decision_cfg.get("strategy") == LIU_ROLLOUT_STRATEGY
-            else None
-        )
-        track_sub = f"track_{t_idx:02d}"
-        t_dir = eval_dir / track_sub
-        _, recs = evaluate_suite(
-            agent,
-            encoder,
-            suite,
-            output_dir=t_dir,
-            save_trajectories=True,
-            decision_config=decision_cfg,
-            cost_reference=None,
-            prepare_env=prepare_env,
-        )
-        cat_by_id = {c["case_id"]: c.get("category") for c in suite["cases"]}
-        for r in recs:
-            r_copy = copy.deepcopy(r)
-            r_copy["category"] = cat_by_id.get(r_copy.get("case_id"), r_copy.get("category"))
-            if r_copy.get("trajectory_file"):
-                r_copy["trajectory_file"] = str(Path(track_sub) / r_copy["trajectory_file"])
-            all_records.append(r_copy)
+        agent, encoder, _ = load_checkpoint(ckpt_path, device=resolved_dev)
+        invalidate_eval_fingerprint(eval_dir)
+        all_records: list[dict[str, Any]] = []
+        for t_idx, tp in enumerate(track_paths):
+            suite = json.loads(tp.read_text(encoding="utf-8"))
+            if smoke:
+                suite = copy.deepcopy(suite)
+                suite["env"]["max_steps"] = min(int(suite["env"].get("max_steps", 2400)), 80)
+                for c in suite["cases"]:
+                    if "env_overrides" in c and "max_steps" in c["env_overrides"]:
+                        c["env_overrides"]["max_steps"] = min(int(c["env_overrides"]["max_steps"]), 80)
+            prepare_env = (
+                partial(_bind_causal_grlef_ranker, agent, encoder, None)
+                if decision_cfg.get("strategy") == LIU_ROLLOUT_STRATEGY
+                else None
+            )
+            track_sub = f"track_{t_idx:02d}"
+            t_dir = eval_dir / track_sub
+            _, recs = evaluate_suite(
+                agent,
+                encoder,
+                suite,
+                output_dir=t_dir,
+                save_trajectories=True,
+                decision_config=decision_cfg,
+                cost_reference=None,
+                prepare_env=prepare_env,
+            )
+            cat_by_id = {c["case_id"]: c.get("category") for c in suite["cases"]}
+            for r in recs:
+                r_copy = copy.deepcopy(r)
+                r_copy["category"] = cat_by_id.get(r_copy.get("case_id"), r_copy.get("category"))
+                if r_copy.get("trajectory_file"):
+                    r_copy["trajectory_file"] = str(Path(track_sub) / r_copy["trajectory_file"])
+                all_records.append(r_copy)
 
-    overall_summary = summarize_records(all_records)
-    write_json(eval_dir / "summary.json", overall_summary)
-    write_json(eval_dir / "episodes.json", all_records)
-    base_res = _summarize_records(eval_dir, all_records, overall_summary, None)
+        overall_summary = summarize_records(all_records)
+        write_json(eval_dir / "summary.json", overall_summary)
+        write_json(eval_dir / "episodes.json", all_records)
+        base_res = _summarize_records(eval_dir, all_records, overall_summary, None)
 
-    def _phase_stats(phase: str) -> dict[str, Any]:
-        sub = [r for r in all_records if r.get("category") == phase]
-        succ = [r for r in sub if r["success"]]
-        return {
-            "n": len(sub),
-            "sr": float(np.mean([r["success"] for r in sub])) if sub else 0.0,
-            "cf_sr": float(np.mean([r["success"] and not r["collision"] for r in sub])) if sub else 0.0,
-            "path_length": float(np.mean([r["path_length"] for r in succ])) if succ else None,
-            "elapsed_time": float(np.mean([r["elapsed_time"] for r in succ])) if succ else None,
-            "energy_proxy": float(np.mean([r["energy_proxy"] for r in succ])) if succ else None,
-            "path_smoothness": float(np.mean([r["path_smoothness"] for r in succ])) if succ else None,
+        def _phase_stats(phase: str) -> dict[str, Any]:
+            sub = [r for r in all_records if r.get("category") == phase]
+            succ = [r for r in sub if r["success"]]
+            return {
+                "n": len(sub),
+                "sr": float(np.mean([r["success"] for r in sub])) if sub else 0.0,
+                "cf_sr": float(np.mean([r["success"] and not r["collision"] for r in sub])) if sub else 0.0,
+                "path_length": float(np.mean([r["path_length"] for r in succ])) if succ else None,
+                "elapsed_time": float(np.mean([r["elapsed_time"] for r in succ])) if succ else None,
+                "energy_proxy": float(np.mean([r["energy_proxy"] for r in succ])) if succ else None,
+                "path_smoothness": float(np.mean([r["path_smoothness"] for r in succ])) if succ else None,
+            }
+
+        p_init = _phase_stats("nominal_init")
+        p_nonstat = _phase_stats("nonstationary")
+        p_ret = _phase_stats("nominal_return")
+        base_res["continual_phases"] = {
+            "nominal_init": p_init,
+            "nonstationary": p_nonstat,
+            "nominal_return": p_ret,
+            "forgetting_cf_drop": float(max(0.0, p_init["cf_sr"] - p_ret["cf_sr"])),
         }
-
-    p_init = _phase_stats("nominal_init")
-    p_nonstat = _phase_stats("nonstationary")
-    p_ret = _phase_stats("nominal_return")
-    base_res["continual_phases"] = {
-        "nominal_init": p_init,
-        "nonstationary": p_nonstat,
-        "nominal_return": p_ret,
-        "forgetting_cf_drop": float(max(0.0, p_init["cf_sr"] - p_ret["cf_sr"])),
-    }
-    write_json(summary_cache, base_res)
-    write_eval_fingerprint(eval_dir, fp)
-    return base_res
+        write_json(summary_cache, base_res)
+        write_eval_fingerprint(eval_dir, fp)
+        return base_res
 
 
 def _render_markdown_tables(results: dict[str, dict[str, dict[str, Any]]]) -> str:
@@ -703,7 +863,7 @@ def _render_markdown_tables(results: dict[str, dict[str, dict[str, Any]]]) -> st
         "> 全部场景均含**全向随机动态背景流 + 全涡旋平流漂移 + 50% 静态岛礁 / 50% 随流漂移障碍**；",
         "> 所有基线均从同一动态 `single_leg` 预训练 $\\pi_a$ 出发，仅迁移在线 Actor 结合各自高层决策器在动态 `patrol8` 微调；",
         "> 选模统一按**无碰撞成功率（CF-SR）**优先，不使用与控制器耦合的综合代价 $J$，直接报告全部原始多目标物理指标；",
-        "> `GRL-EF†` 遵循原论文在 $t=0$ 使用瞬时全图流场三点 Simpson 边矩阵并执行因果冻结 $t=0$ 的 TD3 仿真重排；",
+        "> `GRL-EF†` 微调/验证选模阶段使用解析边代价 `ext_liu_gat_pomo_oracle` 以控制计算开销，正式评估及 `evaluator.py --decision-mode eval` 遵循原论文执行因果冻结 $t=0$ 的 TD3 仿真重排（`ext_liu_gat_pomo_rollout`）；",
         "> 所有方法的推理耗时 `IT/ep` / `IT/dec` 仅计入高层决策规划耗时（`GRL-EF†` 不计入底层控制器仿真重排运行时间，以公平对比高层规划延迟）。",
         "",
     ]
@@ -767,8 +927,9 @@ def run_pipeline(
     smoke: bool = False,
     resume: bool = True,
     external_steps: int | None = None,
-    pretrain_strategy: str = "scheme_b",
+    pretrain_strategy: str = "scheme_b_damage",
     pretrain_only: bool = False,
+    external_only: bool = False,
     finetune_only: bool = False,
     pretrained_checkpoint: Path | None = None,
     overwrite_completed: bool = False,
@@ -825,7 +986,7 @@ def run_pipeline(
             pretrain_best = _find_completed_run_best(pretrain_parent, seed, expected_fingerprint=pre_fp) if resume else None
             if pretrain_best is None:
                 _clear_incomplete_run_dir(
-                    pretrain_parent, seed, allow_overwrite_completed=(not resume or overwrite_completed)
+                    pretrain_parent, seed, allow_overwrite_completed=bool(overwrite_completed)
                 )
                 print(
                     f"[Stage 1] 开始动态 single_leg 预训练 π_a "
@@ -863,44 +1024,73 @@ def run_pipeline(
     ext_models_dir = out_root / "external_models" / run_tag / f"seed_{int(seed)}_steps_{int(ext_steps)}"
     ext_models_dir.mkdir(parents=True, exist_ok=True)
     ext_reports: dict[str, Any] = {}
-    with _acquire_run_lock(ext_models_dir / ".ext_models.lock"):
+    ext_expected_map: dict[str, dict[str, Any]] = {}
+    for model_name in EXTERNAL_NEURAL_MODELS:
+        is_simpson_model = (model_name == "liu_gat_pomo_simpson")
+        ext_expected_map[model_name] = {
+            "model_name": model_name,
+            "steps": int(ext_steps),
+            "batch_size": int(ext_bs),
+            "pomo_rollouts": int(ext_pomo),
+            "scales_n": list(ext_scales),
+            "seed": int(seed),
+            "training_data_source": "dynamic_usv_env_simpson" if is_simpson_model else "synthetic_euclidean",
+            "dynamic_ocean": bool(is_simpson_model),
+            "train_seed_start": int(ext_train_seed) if is_simpson_model else None,
+            "val_seed_start": int(ext_val_seed) if is_simpson_model else None,
+            "val_num_scenes": int(ext_val_n),
+        }
+    all_ext_reusable = resume and all(
+        _can_reuse_external_model(
+            ext_models_dir / f"{m}.pt", ext_models_dir / f"{m}_report.json", ext_expected_map[m]
+        )
+        for m in EXTERNAL_NEURAL_MODELS
+    )
+    if all_ext_reusable:
         for model_name in EXTERNAL_NEURAL_MODELS:
             ckpt_file = ext_models_dir / f"{model_name}.pt"
             rep_file = ext_models_dir / f"{model_name}_report.json"
-            is_simpson_model = (model_name == "liu_gat_pomo_simpson")
-            expected_ext = {
-                "model_name": model_name,
-                "steps": int(ext_steps),
-                "batch_size": int(ext_bs),
-                "pomo_rollouts": int(ext_pomo),
-                "scales_n": list(ext_scales),
-                "seed": int(seed),
-                "training_data_source": "dynamic_usv_env_simpson" if is_simpson_model else "synthetic_euclidean",
-                "dynamic_ocean": bool(is_simpson_model),
-                "train_seed_start": int(ext_train_seed) if is_simpson_model else None,
-                "val_seed_start": int(ext_val_seed) if is_simpson_model else None,
-                "val_num_scenes": int(ext_val_n),
-            }
-            if resume and _can_reuse_external_model(ckpt_file, rep_file, expected_ext):
-                print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
-                ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
-            else:
-                src_desc = "dynamic_ocean=True" if is_simpson_model else "synthetic_euclidean"
-                print(f"[Stage 2] 重训外部神经高层模型 {model_name} (steps={ext_steps}, {src_desc})...", flush=True)
-                ext_reports[model_name] = train_single_external_model(
-                    model_name,
-                    ext_models_dir,
-                    steps=ext_steps,
-                    batch_size=ext_bs,
-                    pomo_rollouts=ext_pomo,
-                    scales_n=tuple(ext_scales),
-                    seed=seed,
-                    device=device,
-                    val_num_scenes=ext_val_n,
-                    dynamic_ocean=True,
-                    train_seed_start=ext_train_seed,
-                    val_seed_start=ext_val_seed,
-                )
+            print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
+            ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+    else:
+        with _acquire_run_lock(ext_models_dir / ".ext_models.lock"):
+            for model_name in EXTERNAL_NEURAL_MODELS:
+                ckpt_file = ext_models_dir / f"{model_name}.pt"
+                rep_file = ext_models_dir / f"{model_name}_report.json"
+                is_simpson_model = (model_name == "liu_gat_pomo_simpson")
+                expected_ext = ext_expected_map[model_name]
+                if resume and _can_reuse_external_model(ckpt_file, rep_file, expected_ext):
+                    print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
+                    ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+                else:
+                    src_desc = "dynamic_ocean=True" if is_simpson_model else "synthetic_euclidean"
+                    print(f"[Stage 2] 重训外部神经高层模型 {model_name} (steps={ext_steps}, {src_desc})...", flush=True)
+                    ext_reports[model_name] = train_single_external_model(
+                        model_name,
+                        ext_models_dir,
+                        steps=ext_steps,
+                        batch_size=ext_bs,
+                        pomo_rollouts=ext_pomo,
+                        scales_n=tuple(ext_scales),
+                        seed=seed,
+                        device=device,
+                        val_num_scenes=ext_val_n,
+                        dynamic_ocean=True,
+                        train_seed_start=ext_train_seed,
+                        val_seed_start=ext_val_seed,
+                    )
+
+    if external_only:
+        print(f"\n[Stage 2 完成] 外部神经高层模型已就绪：{ext_models_dir}", flush=True)
+        return {
+            "mode": run_tag,
+            "seed": int(seed),
+            "device": str(device),
+            "external_neural_models": {
+                k: {"path": str((ext_models_dir / f"{k}.pt").resolve()), "best_val_cost": ext_reports[k]["best_val_cost"]}
+                for k in EXTERNAL_NEURAL_MODELS
+            },
+        }
 
     # Stage 3: 7 组仅 Actor 迁移微调（各自 100w 步 / smoke 240 步，按无碰撞成功率选模，进程锁 + 指纹强绑定）
     finetune_root = out_root / "finetune"
@@ -938,7 +1128,7 @@ def run_pipeline(
             best_pt = _find_completed_run_best(run_parent, seed, expected_fingerprint=ft_fp) if resume else None
             if best_pt is None:
                 _clear_incomplete_run_dir(
-                    run_parent, seed, allow_overwrite_completed=(not resume or overwrite_completed)
+                    run_parent, seed, allow_overwrite_completed=bool(overwrite_completed)
                 )
                 print(f"[Stage 3] 仅 Actor 迁移微调 {m_name} (run_id={run_id}, 选模=collision_free_success)...", flush=True)
                 run_dir = run_td3_train(ft_cfg, "closed", seed, run_id=run_id, device=device, pretrained=pretrain_best)
@@ -959,8 +1149,10 @@ def run_pipeline(
             },
         }
 
-    # Stage 4: 7 组各自 best.pt 在全部五大动态测试套件上全量评估（纯多目标原始物理指标，无 J）
-    eval_root = out_root / "evaluations"
+    # Stage 4: 7 组各自 best.pt 在全部五大动态测试套件上全量评估（按 mode 与 seed 严格隔离，防跨运行覆写与并发冲突）
+    eval_root = out_root / "evaluations" / run_tag / f"seed_{int(seed)}"
+    report_dir = out_root / "reports" / run_tag / f"seed_{int(seed)}"
+    report_dir.mkdir(parents=True, exist_ok=True)
     single_suites = [
         ("random_dynamic_8", suites["random_dynamic_8"]),
         ("structured_dynamic_8", suites["structured_dynamic_8"]),
@@ -1034,10 +1226,11 @@ def run_pipeline(
         "suite_checks": suite_checks,
         "results": results,
     }
-    write_json(out_root / "baseline_report.json", report)
-    (out_root / "baseline_tables.md").write_text(_render_markdown_tables(results), encoding="utf-8")
-    _write_csv_summary(out_root / "baseline_metrics.csv", results)
-    print(f"\n完成！报告已保存至：{out_root / 'baseline_tables.md'}", flush=True)
+    with _acquire_run_lock(report_dir / ".report.lock"):
+        write_json(report_dir / "baseline_report.json", report)
+        (report_dir / "baseline_tables.md").write_text(_render_markdown_tables(results), encoding="utf-8")
+        _write_csv_summary(report_dir / "baseline_metrics.csv", results)
+    print(f"\n完成！报告已保存至：{report_dir / 'baseline_tables.md'}", flush=True)
     return report
 
 
@@ -1049,15 +1242,16 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--methods", nargs="+", choices=list(BASELINE_ORDER), default=list(BASELINE_ORDER))
     parser.add_argument("--smoke-test", action="store_true", help="小预算端到端全链路验收模式")
-    parser.add_argument("--no-resume", action="store_true", help="禁用断点续跑，从头覆盖执行")
+    parser.add_argument("--no-resume", action="store_true", help="禁用断点续跑（不复用旧权重；覆盖已完成目录仍须显式传入 --overwrite-completed）")
     parser.add_argument("--external-steps", type=int, default=None, help="覆盖外部神经高层训练步数")
     parser.add_argument(
         "--pretrain-strategy",
         choices=list(PRETRAIN_STRATEGIES),
-        default="scheme_b",
-        help="Stage 1 预训练策略（legacy / scheme_a / scheme_b，默认 scheme_b）",
+        default="scheme_b_damage",
+        help="Stage 1 预训练策略（当前固定采用已验证最佳的 scheme_b_damage）",
     )
     parser.add_argument("--pretrain-only", action="store_true", help="仅运行 Stage 0 与 Stage 1 预训练对照")
+    parser.add_argument("--external-only", action="store_true", help="仅运行至 Stage 2 外部神经高层模型训练")
     parser.add_argument("--finetune-only", action="store_true", help="仅运行至 Stage 3 微调（不写 Stage 4 汇总报告，供多进程并行微调）")
     parser.add_argument("--pretrained", type=Path, default=None, help="直接复用已有动态 single_leg 预训练 best.pt，跳过 Stage 1")
     parser.add_argument("--overwrite-completed", action="store_true", help="显式允许覆盖同目录下指纹不匹配的已完成训练目录")
@@ -1074,6 +1268,7 @@ def main(argv=None):
         external_steps=args.external_steps,
         pretrain_strategy=args.pretrain_strategy,
         pretrain_only=bool(args.pretrain_only),
+        external_only=bool(args.external_only),
         finetune_only=bool(args.finetune_only),
         pretrained_checkpoint=args.pretrained,
         overwrite_completed=bool(args.overwrite_completed),

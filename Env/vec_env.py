@@ -16,6 +16,20 @@ from typing import Any
 import numpy as np
 
 
+WORKER_SEED_STRIDE = 10007
+TRAIN_SEED_MODULUS = 100000
+
+
+def compute_worker_seed(base_seed: int, worker_index: int) -> int:
+    """为并行 worker 生成确定性且互异的种子；主种子位于训练段 [0, 100000) 时严格回绕在训练段内。"""
+    base = int(base_seed)
+    idx = int(worker_index)
+    if 0 <= base < TRAIN_SEED_MODULUS:
+        # 10007 与 100000 互质，确保最多 100000 个 worker 种子严格落在训练段且不触碰受保护验证/测试段
+        return (base + idx * WORKER_SEED_STRIDE) % TRAIN_SEED_MODULUS
+    return base + idx * WORKER_SEED_STRIDE
+
+
 def _worker_loop(
     conn,
     stage_cfg: dict[str, Any],
@@ -192,7 +206,7 @@ class ParallelVecEnv:
                     decision_cfg,
                     learning_reward_cfg,
                     bool(augment_reward),
-                    int(base_seed) + idx * 10007,
+                    compute_worker_seed(base_seed, idx),
                 ),
                 daemon=True,
             )
@@ -253,7 +267,7 @@ class ParallelVecEnv:
     def rebuild_stage(self, stage_cfg: dict[str, Any], base_seed: int) -> np.ndarray:
         """课程切换时同步重建全部 worker 环境。"""
         for idx, conn in enumerate(self._conns):
-            conn.send(("rebuild", (stage_cfg, int(base_seed) + idx * 10007)))
+            conn.send(("rebuild", (stage_cfg, compute_worker_seed(base_seed, idx))))
         states = []
         for conn in self._conns:
             tag, st = conn.recv()
