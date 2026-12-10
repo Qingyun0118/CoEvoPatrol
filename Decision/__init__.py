@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from .coevo import COEVO_STRATEGIES
 from .external import EXTERNAL_NEURAL_STRATEGIES, EXTERNAL_TRADITIONAL_STRATEGIES
 
 
@@ -24,6 +25,10 @@ def resolve_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
         from .external.neural_selectors import resolve_external_neural_config
 
         return resolve_external_neural_config(settings)
+    if strategy in COEVO_STRATEGIES:
+        from .coevo import resolve_coevo_config
+
+        return resolve_coevo_config(settings)
     raise ValueError(f"未知决策策略：{strategy}")
 
 
@@ -41,6 +46,10 @@ def make_selector(config: dict[str, Any] | None = None):
         from .external.neural_selectors import ExternalNeuralSelector
 
         return ExternalNeuralSelector(resolved)
+    if strategy in COEVO_STRATEGIES:
+        from .coevo import CoEvoDreamSelector
+
+        return CoEvoDreamSelector(resolved)
     raise ValueError(f"未知决策策略：{strategy}")
 
 

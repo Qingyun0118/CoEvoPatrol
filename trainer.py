@@ -147,7 +147,9 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
         if config["decision"]["strategy"] != HEURISTIC_EXPERIMENTS[name]:
             raise ValueError("实验与决策策略不一致")
     decision = config.get("decision")
-    decision_kwargs = {"decision_config": decision} if decision else {}
+    # 支持训练期与周期验证期显式分离决策器（缺省严格回落至 decision，保持既有调用 100% 等价）
+    validation_decision = config["validation_decision"] if "validation_decision" in config else decision
+    decision_kwargs = {"decision_config": validation_decision} if validation_decision else {}
     if config["evaluation"].get("selection_profile") == "task_cost":
         decision_kwargs["cost_reference"] = config["evaluation"]["cost_reference"]
     device = resolve_device(device or config.get("device", "auto"))
@@ -234,6 +236,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             values["learning_reward"] = copy.deepcopy(learning_reward)
         if decision:
             values["decision"] = copy.deepcopy(decision)
+        if "validation_decision" in config:
+            values["validation_decision"] = copy.deepcopy(validation_decision)
         if config.get("evaluation_decision"):
             values["evaluation_decision"] = copy.deepcopy(config["evaluation_decision"])
         if config["evaluation"].get("selection_profile") is not None:
@@ -286,7 +290,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
             write_scalars(writer, f"validation/stage_{index}", stage_summary, step)
             if schedule.consider(stage_summary["success_rate"], step, total_steps):
                 print(f"课程达标：stage={index}，将在当前回合结束后进入 {schedule.pending_stage}", flush=True)
-        score = validation_score(summary, decision, final_task["env"]["num_waypoints"]
+        score = validation_score(summary, validation_decision, final_task["env"]["num_waypoints"]
                                  if final_task is not None else initial_num_waypoints,
                                  selection_profile=config["evaluation"].get("selection_profile"),
                                  cost_reference=config["evaluation"].get("cost_reference"))
