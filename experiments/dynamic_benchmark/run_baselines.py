@@ -77,6 +77,16 @@ BASELINE_SLUGS: dict[str, str] = {
 
 EXTERNAL_NEURAL_MODELS: tuple[str, ...] = ("am", "pomo", "nar4tsp", "liu_gat_pomo_simpson")
 
+METHOD_REQUIRED_NEURAL_MODELS: dict[str, tuple[str, ...]] = {
+    "GA": (),
+    "LKH-3": (),
+    "SFF*": (),
+    "POMO": ("pomo",),
+    "AM": ("am",),
+    "NAR4TSP": ("nar4tsp",),
+    "GRL-EF†": ("liu_gat_pomo_simpson",),
+}
+
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -932,6 +942,7 @@ def run_pipeline(
     external_only: bool = False,
     finetune_only: bool = False,
     pretrained_checkpoint: Path | None = None,
+    external_models_dir: Path | None = None,
     overwrite_completed: bool = False,
     num_envs: int = 1,
 ) -> dict[str, Any]:
@@ -1012,7 +1023,8 @@ def run_pipeline(
         print(f"\n[Stage 1 完成] 预训练模型：{pretrain_best}", flush=True)
         return report
 
-    # Stage 2: 在新动态分布 + 严格零重叠种子段上重训 4 个外部神经高层模型（按 mode/seed/steps 物理隔离 + 进程锁 + 严格核验）
+    # Stage 2: 外部神经高层模型（支持通过 --external-models-dir 解耦高层权重与 Stage 3 微调种子；
+    #          若仅运行传统启发式基线 GA/LKH-3/SFF* 且非 --external-only，则跳过 Stage 2 神经模型重训）
     ext_steps = external_steps if external_steps is not None else (6 if smoke else 800)
     ext_bs = 8 if smoke else 64
     ext_pomo = 8 if smoke else 16
@@ -1021,64 +1033,87 @@ def run_pipeline(
     # 验证段固定 800000+，每个 seed 独享 1,000,000 连续训练种子段，彻底杜绝跨 seed/步数重叠
     ext_val_seed = 800000
     ext_train_seed = 1_000_000 + int(seed) * 1_000_000
-    ext_models_dir = out_root / "external_models" / run_tag / f"seed_{int(seed)}_steps_{int(ext_steps)}"
-    ext_models_dir.mkdir(parents=True, exist_ok=True)
-    ext_reports: dict[str, Any] = {}
-    ext_expected_map: dict[str, dict[str, Any]] = {}
-    for model_name in EXTERNAL_NEURAL_MODELS:
-        is_simpson_model = (model_name == "liu_gat_pomo_simpson")
-        ext_expected_map[model_name] = {
-            "model_name": model_name,
-            "steps": int(ext_steps),
-            "batch_size": int(ext_bs),
-            "pomo_rollouts": int(ext_pomo),
-            "scales_n": list(ext_scales),
-            "seed": int(seed),
-            "training_data_source": "dynamic_usv_env_simpson" if is_simpson_model else "synthetic_euclidean",
-            "dynamic_ocean": bool(is_simpson_model),
-            "train_seed_start": int(ext_train_seed) if is_simpson_model else None,
-            "val_seed_start": int(ext_val_seed) if is_simpson_model else None,
-            "val_num_scenes": int(ext_val_n),
-        }
-    all_ext_reusable = resume and all(
-        _can_reuse_external_model(
-            ext_models_dir / f"{m}.pt", ext_models_dir / f"{m}_report.json", ext_expected_map[m]
-        )
-        for m in EXTERNAL_NEURAL_MODELS
+    required_ext_models: tuple[str, ...] = (
+        EXTERNAL_NEURAL_MODELS
+        if external_only
+        else tuple(dict.fromkeys(m for method_name in methods for m in METHOD_REQUIRED_NEURAL_MODELS[method_name]))
     )
-    if all_ext_reusable:
-        for model_name in EXTERNAL_NEURAL_MODELS:
+    ext_reports: dict[str, Any] = {}
+    if external_models_dir is not None:
+        ext_models_dir = project_path(external_models_dir).resolve()
+        if not ext_models_dir.is_dir():
+            raise FileNotFoundError(f"指定的外部神经模型目录不存在：{ext_models_dir}")
+        for model_name in required_ext_models:
             ckpt_file = ext_models_dir / f"{model_name}.pt"
+            if not ckpt_file.is_file():
+                raise FileNotFoundError(f"外部神经模型目录缺少 {model_name}.pt：{ckpt_file}")
             rep_file = ext_models_dir / f"{model_name}_report.json"
-            print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
-            ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+            if rep_file.is_file():
+                ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+            print(f"[Stage 2] 复用外部指定神经高层模型：{ckpt_file}", flush=True)
+        if not required_ext_models:
+            print(f"[Stage 2] 当前基线 {list(methods)} 无需神经高层权重，跳过 Stage 2（external_models_dir={ext_models_dir}）", flush=True)
+    elif not required_ext_models:
+        ext_models_dir = out_root / "external_models" / run_tag / f"seed_{int(seed)}_steps_{int(ext_steps)}"
+        print(f"[Stage 2] 当前基线 {list(methods)} 均为启发式规划器，跳过 Stage 2 神经高层重训", flush=True)
     else:
-        with _acquire_run_lock(ext_models_dir / ".ext_models.lock"):
+        ext_models_dir = out_root / "external_models" / run_tag / f"seed_{int(seed)}_steps_{int(ext_steps)}"
+        ext_models_dir.mkdir(parents=True, exist_ok=True)
+        ext_expected_map: dict[str, dict[str, Any]] = {}
+        for model_name in EXTERNAL_NEURAL_MODELS:
+            is_simpson_model = (model_name == "liu_gat_pomo_simpson")
+            ext_expected_map[model_name] = {
+                "model_name": model_name,
+                "steps": int(ext_steps),
+                "batch_size": int(ext_bs),
+                "pomo_rollouts": int(ext_pomo),
+                "scales_n": list(ext_scales),
+                "seed": int(seed),
+                "training_data_source": "dynamic_usv_env_simpson" if is_simpson_model else "synthetic_euclidean",
+                "dynamic_ocean": bool(is_simpson_model),
+                "train_seed_start": int(ext_train_seed) if is_simpson_model else None,
+                "val_seed_start": int(ext_val_seed) if is_simpson_model else None,
+                "val_num_scenes": int(ext_val_n),
+            }
+        all_ext_reusable = resume and all(
+            _can_reuse_external_model(
+                ext_models_dir / f"{m}.pt", ext_models_dir / f"{m}_report.json", ext_expected_map[m]
+            )
+            for m in EXTERNAL_NEURAL_MODELS
+        )
+        if all_ext_reusable:
             for model_name in EXTERNAL_NEURAL_MODELS:
                 ckpt_file = ext_models_dir / f"{model_name}.pt"
                 rep_file = ext_models_dir / f"{model_name}_report.json"
-                is_simpson_model = (model_name == "liu_gat_pomo_simpson")
-                expected_ext = ext_expected_map[model_name]
-                if resume and _can_reuse_external_model(ckpt_file, rep_file, expected_ext):
-                    print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
-                    ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
-                else:
-                    src_desc = "dynamic_ocean=True" if is_simpson_model else "synthetic_euclidean"
-                    print(f"[Stage 2] 重训外部神经高层模型 {model_name} (steps={ext_steps}, {src_desc})...", flush=True)
-                    ext_reports[model_name] = train_single_external_model(
-                        model_name,
-                        ext_models_dir,
-                        steps=ext_steps,
-                        batch_size=ext_bs,
-                        pomo_rollouts=ext_pomo,
-                        scales_n=tuple(ext_scales),
-                        seed=seed,
-                        device=device,
-                        val_num_scenes=ext_val_n,
-                        dynamic_ocean=True,
-                        train_seed_start=ext_train_seed,
-                        val_seed_start=ext_val_seed,
-                    )
+                print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
+                ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+        else:
+            with _acquire_run_lock(ext_models_dir / ".ext_models.lock"):
+                for model_name in EXTERNAL_NEURAL_MODELS:
+                    ckpt_file = ext_models_dir / f"{model_name}.pt"
+                    rep_file = ext_models_dir / f"{model_name}_report.json"
+                    is_simpson_model = (model_name == "liu_gat_pomo_simpson")
+                    expected_ext = ext_expected_map[model_name]
+                    if resume and _can_reuse_external_model(ckpt_file, rep_file, expected_ext):
+                        print(f"[Stage 2] 复用已校验外部神经模型：{ckpt_file}", flush=True)
+                        ext_reports[model_name] = json.loads(rep_file.read_text(encoding="utf-8"))
+                    else:
+                        src_desc = "dynamic_ocean=True" if is_simpson_model else "synthetic_euclidean"
+                        print(f"[Stage 2] 重训外部神经高层模型 {model_name} (steps={ext_steps}, {src_desc})...", flush=True)
+                        ext_reports[model_name] = train_single_external_model(
+                            model_name,
+                            ext_models_dir,
+                            steps=ext_steps,
+                            batch_size=ext_bs,
+                            pomo_rollouts=ext_pomo,
+                            scales_n=tuple(ext_scales),
+                            seed=seed,
+                            device=device,
+                            val_num_scenes=ext_val_n,
+                            dynamic_ocean=True,
+                            train_seed_start=ext_train_seed,
+                            val_seed_start=ext_val_seed,
+                        )
 
     if external_only:
         print(f"\n[Stage 2 完成] 外部神经高层模型已就绪：{ext_models_dir}", flush=True)
@@ -1217,8 +1252,11 @@ def run_pipeline(
         "elapsed_seconds": time.perf_counter() - t_start,
         "pretrain_checkpoint": {"path": str(pretrain_best), "sha256": _sha256(pretrain_best)},
         "external_neural_models": {
-            k: {"path": str((ext_models_dir / f"{k}.pt").resolve()), "best_val_cost": ext_reports[k]["best_val_cost"]}
-            for k in EXTERNAL_NEURAL_MODELS
+            k: {
+                "path": str((ext_models_dir / f"{k}.pt").resolve()),
+                "best_val_cost": ext_reports[k].get("best_val_cost"),
+            }
+            for k in ext_reports
         },
         "baseline_checkpoints": {
             m: {"path": str(p), "sha256": _sha256(p)} for m, p in baseline_checkpoints.items()
@@ -1254,6 +1292,12 @@ def main(argv=None):
     parser.add_argument("--external-only", action="store_true", help="仅运行至 Stage 2 外部神经高层模型训练")
     parser.add_argument("--finetune-only", action="store_true", help="仅运行至 Stage 3 微调（不写 Stage 4 汇总报告，供多进程并行微调）")
     parser.add_argument("--pretrained", type=Path, default=None, help="直接复用已有动态 single_leg 预训练 best.pt，跳过 Stage 1")
+    parser.add_argument(
+        "--external-models-dir",
+        type=Path,
+        default=None,
+        help="直接复用已有 Stage 2 外部神经高层模型目录（解耦高层权重与 Stage 3 微调种子）",
+    )
     parser.add_argument("--overwrite-completed", action="store_true", help="显式允许覆盖同目录下指纹不匹配的已完成训练目录")
     parser.add_argument("--num-envs", type=int, default=1, help="多进程并行环境采样数（>1 时自动启用批量更新与异步重叠加速）")
     args = parser.parse_args(argv)
@@ -1271,6 +1315,7 @@ def main(argv=None):
         external_only=bool(args.external_only),
         finetune_only=bool(args.finetune_only),
         pretrained_checkpoint=args.pretrained,
+        external_models_dir=args.external_models_dir,
         overwrite_completed=bool(args.overwrite_completed),
         num_envs=int(args.num_envs),
     )
