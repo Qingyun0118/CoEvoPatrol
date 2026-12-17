@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 from pathlib import Path
 
+from Env.env import ENV_PHYSICS_VERSION, USVEnv
 from runtime import json_value, write_json
 
 FINGERPRINT_FILE = "eval_fingerprint.json"
@@ -25,20 +27,46 @@ def _file_sha256(path: str | Path | None) -> str | None:
     return h.hexdigest()
 
 
+def _suite_sha256(suite_spec: str | Path | list | tuple | None) -> str | None:
+    """计算单个套件文件、文件序列或目录内全部 JSON 套件的确定性聚合 SHA256。"""
+    if not suite_spec:
+        return None
+    if isinstance(suite_spec, (list, tuple)):
+        files = [Path(p) for p in suite_spec]
+        if not files or not all(p.is_file() for p in files):
+            return None
+        entries = [(p.name, _file_sha256(p)) for p in files]
+        payload = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+    p = Path(suite_spec)
+    if p.is_file():
+        return _file_sha256(p)
+    if p.is_dir():
+        files = sorted(f for f in p.glob("*.json") if f.is_file())
+        if not files:
+            return None
+        entries = [(f.name, _file_sha256(f)) for f in files]
+        payload = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+    return None
+
+
 def compute_eval_fingerprint(
     ckpt_path: str | Path,
-    suite_path: str | Path,
+    suite_path: str | Path | list | tuple,
     decision_cfg: dict | None,
     cost_ref: dict | None = None,
     *,
     max_cases: int | None = None,
+    device: str | None = None,
 ) -> dict:
-    """计算单次套件评估的完整身份指纹（控制器、场景套件、全部决策模型权重与核心决策参数）。"""
+    """计算单次套件评估的完整身份指纹（控制器、场景套件、全部决策模型权重、核心决策参数与计时设备）。"""
     dec = copy.deepcopy(decision_cfg or {})
     path_keys = ("model_path", "pointer_model_path", "diffusion_model_path", "head_model_path")
     file_shas = {k: _file_sha256(dec.get(k)) for k in path_keys}
 
-    # 归一化决策配置：设备名与本机路径不影响算法语义，模型文件身份由 SHA256 严格绑定
+    # 设备绑定独立记录到指纹字段以防 CPU/CUDA 混用旧 IT 计时；模型文件身份由 SHA256 严格绑定
+    eff_device = str(device if device is not None else dec.get("device", "") or "")
     dec_norm = copy.deepcopy(dec)
     dec_norm.pop("device", None)
     for k, sha in file_shas.items():
@@ -48,10 +76,14 @@ def compute_eval_fingerprint(
     dec_json = json.dumps(json_value(dec_norm), sort_keys=True, ensure_ascii=False)
     ref_json = json.dumps(json_value(cost_ref or {}), sort_keys=True, ensure_ascii=False)
 
+    default_visit_r = float(inspect.signature(USVEnv.__init__).parameters["visit_radius"].default)
     return {
-        "version": 1,
+        "version": 3,
+        "physics_version": str(ENV_PHYSICS_VERSION),
+        "default_visit_radius": default_visit_r,
+        "device": eff_device,
         "controller_sha256": _file_sha256(ckpt_path),
-        "suite_sha256": _file_sha256(suite_path),
+        "suite_sha256": _suite_sha256(suite_path),
         "max_cases": None if max_cases is None else int(max_cases),
         "model_sha256": file_shas["model_path"],
         "pointer_model_sha256": file_shas["pointer_model_path"],

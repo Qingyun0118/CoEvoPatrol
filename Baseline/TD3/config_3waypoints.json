@@ -33,7 +33,7 @@
     "vortex_edge_speed_range": [1.0, 1.5],
     "clearance": 10.0,
     "max_sampling_attempts": 5000,
-    "visit_radius": 2.0,
+    "visit_radius": 3.0,
     "waypoint_boundary_clearance": 5.0,
     "max_steps": 2000,
     "sensor_range": 20.0,

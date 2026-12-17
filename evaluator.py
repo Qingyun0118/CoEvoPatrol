@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 from datetime import datetime
 import json
 from pathlib import Path
@@ -132,6 +133,10 @@ def summarize_records(records):
         "collision_steps_mean": (float(np.mean([r["collision_steps"] for r in records]))
                                  if all("collision_steps" in r for r in records) else None),
         "timeout_count": sum(r["termination_reason"] == "time_limit" for r in records),
+        "paralysis_episodes": sum(bool(r.get("paralyzed")) or r.get("termination_reason") == "paralyzed" for r in records),
+        "paralysis_rate": sum(bool(r.get("paralyzed")) or r.get("termination_reason") == "paralyzed" for r in records) / len(records),
+        "damage_mean": (float(np.mean([r["damage"] for r in records]))
+                        if all("damage" in r for r in records) else None),
         "num_visited_mean": float(np.mean([r["num_visited"] for r in records])),
         "episode_return_mean": float(np.mean([r["episode_return"] for r in records])),
         "failure_counts": dict(Counter(str(r["termination_reason"]) for r in records if not r["success"])),
@@ -176,7 +181,7 @@ def evaluate(agent, eval_env, encoder, seeds, *, output_dir=None, save_trajector
     cost_kwargs = ({} if cost_reference is None else
                    {"cost_reference": resolve_cost_reference(cost_reference)})
     if decision_config is not None:
-        from Decision.heuristic import make_selector
+        from Decision import make_selector
         from runtime import resolve_decision_config
 
         selector = make_selector(resolve_decision_config(decision_config))
@@ -231,13 +236,17 @@ def evaluate_suite(agent, encoder, suite, *, output_dir=None, save_trajectories=
 
 def main(argv=None):
     """从检查点恢复策略和编码配置，在独立目录中执行评估。"""
+    from functools import partial
     from torch.utils.tensorboard import SummaryWriter
-    from runtime import PROJECT_ROOT, build_env, load_checkpoint, write_json, write_scalars
+    from Decision.external import LIU_ROLLOUT_STRATEGY
+    from runtime import PROJECT_ROOT, build_env, load_checkpoint, resolve_device, write_json, write_scalars
 
     parser = argparse.ArgumentParser(description="FlowPatrol-RL 独立策略评估")
     parser.add_argument("--checkpoint", required=True, type=Path, help="模型检查点路径")
     parser.add_argument("--device", default="auto", help="auto、cpu 或 cuda")
     parser.add_argument("--split", choices=("validation", "test"), default="test", help="评估种子集合")
+    parser.add_argument("--decision-mode", choices=("eval", "train"), default="eval",
+                        help="当检查点包含独立评估期高层决策器（如 GRL-EF†）时，选择使用评估期还是训练期决策配置")
     parser.add_argument("--output-dir", type=Path, help="独立评估输出目录")
     parser.add_argument("--no-trajectories", action="store_true", help="只保存数值结果，不保存逐步轨迹")
     args = parser.parse_args(argv)
@@ -245,29 +254,59 @@ def main(argv=None):
     if not checkpoint.is_absolute():
         checkpoint = PROJECT_ROOT / checkpoint
     checkpoint = checkpoint.resolve()
-    agent, encoder, metadata = load_checkpoint(checkpoint, args.device)
+    resolved_device = str(resolve_device(args.device))
+    agent, encoder, metadata = load_checkpoint(checkpoint, resolved_device)
     config, task = metadata["config"], metadata["task"]
-    decision_config = metadata.get("decision", config.get("decision"))
+    train_decision = metadata.get("decision", config.get("decision"))
+    eval_decision = metadata.get("evaluation_decision", config.get("evaluation_decision"))
+    if (
+        args.decision_mode == "eval"
+        and eval_decision is None
+        and isinstance(train_decision, dict)
+        and train_decision.get("strategy") == "ext_liu_gat_pomo_oracle"
+        and config.get("experiment", {}).get("baseline_method") == "GRL-EF†"
+    ):
+        eval_decision = {**copy.deepcopy(train_decision), "strategy": LIU_ROLLOUT_STRATEGY}
+    decision_config = eval_decision if (args.decision_mode == "eval" and eval_decision is not None) else train_decision
+    if decision_config is not None:
+        decision_config = copy.deepcopy(decision_config)
+        # 同步传播 CLI --device 到高层神经决策器，避免 --device cpu 时高层仍尝试加载 CUDA
+        if isinstance(decision_config, dict) and "device" in decision_config:
+            decision_config["device"] = resolved_device
     decision_kwargs = {} if decision_config is None else {"decision_config": decision_config}
     cost_reference = config.get("evaluation", {}).get("cost_reference")
-    if cost_reference is not None:
-        decision_kwargs["cost_reference"] = resolve_cost_reference(cost_reference)
+    resolved_cost_ref = resolve_cost_reference(cost_reference) if cost_reference is not None else None
+    if resolved_cost_ref is not None:
+        decision_kwargs["cost_reference"] = resolved_cost_ref
+    if isinstance(decision_config, dict) and decision_config.get("strategy") == LIU_ROLLOUT_STRATEGY:
+        from experiments.dynamic_benchmark.run_baselines import _bind_causal_grlef_ranker
+
+        decision_kwargs["prepare_env"] = partial(_bind_causal_grlef_ranker, agent, encoder, resolved_cost_ref)
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S_%f")
     output_dir = args.output_dir or checkpoint.parent.parent / "evaluations" / f"standalone_{stamp}"
     if not output_dir.is_absolute():
         output_dir = PROJECT_ROOT / output_dir
     if "final_task" in metadata:
-        from experiments.scenes import load_or_create_suite
+        from experiments.scenes import load_or_create_suite, load_verified_suite
 
         final_task = metadata["final_task"]
         evaluation = metadata.get("evaluation", final_task.get("evaluation", config["evaluation"]))
         seeds = evaluation[f"{args.split}_seeds"]
-        suite_path = evaluation.get("suite_path")
-        if isinstance(suite_path, dict):
-            suite_path = suite_path[args.split]
-        if suite_path is None:
-            suite_path = Path(evaluation["suite_root"]) / f"{args.split}.json"
-        suite = load_or_create_suite(final_task, seeds, suite_path)
+        explicit_suite_path = evaluation.get(f"{args.split}_suite_path") or config.get("evaluation", {}).get(f"{args.split}_suite_path")
+        if explicit_suite_path:
+            suite = load_verified_suite(
+                explicit_suite_path,
+                final_task["task"],
+                seeds,
+                expected_env=final_task.get("env"),
+            )
+        else:
+            suite_path = evaluation.get("suite_path")
+            if isinstance(suite_path, dict):
+                suite_path = suite_path[args.split]
+            if suite_path is None:
+                suite_path = Path(evaluation["suite_root"]) / f"{args.split}.json"
+            suite = load_or_create_suite(final_task, seeds, suite_path)
         logging = config.get("logging", {})
         writer = SummaryWriter(str(output_dir / "tensorboard"),
                                flush_secs=logging.get("flush_secs", 30),

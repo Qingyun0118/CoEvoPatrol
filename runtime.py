@@ -61,84 +61,10 @@ def seed_everything(seed):
 
 
 def resolve_decision_config(settings=None, calibration_path=None, pretrained=None):
-    """读取并冻结启发式参数；检查点内嵌参数优先于原标定文件路径。"""
-    settings = copy.deepcopy(settings or {"strategy": "nearest"})
-    if not isinstance(settings, dict):
-        raise ValueError("decision 必须是字典")
-    strategy = settings.get("strategy", "nearest")
-    if strategy == "nearest":
-        return {"strategy": "nearest"}
-    if strategy == "distance_tour":
-        from Decision.distance import resolve_distance_config
+    """校验并规范化高层决策配置；外部基线配置直接冻结入检查点。"""
+    from Decision import resolve_config
 
-        return resolve_distance_config(settings)
-    if strategy in ("capability_greedy", "capability_tour"):
-        from Decision.capability_selector import resolve_capability_config
-
-        return resolve_capability_config(settings)
-    if strategy in ("diffusion_greedy", "diffusion_tour"):
-        from Decision.diffusion_selector import resolve_diffusion_config
-
-        return resolve_diffusion_config(settings)
-    if strategy in ("hybrid_cphi_tour", "hybrid_mc_tour"):
-        from Decision.diffusion.hybrid import resolve_hybrid_config
-
-        return resolve_hybrid_config(settings)
-    from Decision.external import EXTERNAL_NEURAL_STRATEGIES, EXTERNAL_TRADITIONAL_STRATEGIES
-
-    if strategy in EXTERNAL_TRADITIONAL_STRATEGIES:
-        from Decision.external.traditional import resolve_traditional_config
-
-        return resolve_traditional_config(settings)
-    if strategy in EXTERNAL_NEURAL_STRATEGIES:
-        from Decision.external.neural_selectors import resolve_external_neural_config
-
-        return resolve_external_neural_config(settings)
-    if strategy in ("pointer_greedy", "pointer_tour"):
-        from Decision.pointer_selector import resolve_pointer_config
-
-        return resolve_pointer_config(settings)
-    if strategy not in ("cost_greedy", "cost_tour"):
-        raise ValueError(f"未知决策策略：{strategy}")
-    from Decision.heuristic import DEFAULT_SETTINGS, resolve_config
-
-    resolved = copy.deepcopy(DEFAULT_SETTINGS)
-    resolved.update(settings)
-    resolved["version"] = 1
-    if settings.get("version", 1) != 1:
-        raise ValueError("不支持的决策配置版本")
-    embedded = settings.get("calibration")
-    requested = calibration_path or (settings.get("calibration_file") if embedded is None else None)
-    if requested is not None:
-        path = project_path(requested).resolve()
-        embedded = json.loads(path.read_text(encoding="utf-8"))
-        resolved["calibration_path"] = str(path)
-    if not isinstance(embedded, dict) or embedded.get("version") != 1:
-        raise ValueError("启发式决策必须提供 version=1 的标定文件或内嵌标定数据")
-    for key in ("nominal_speed", "nominal_yaw_rate", "nominal_thrust"):
-        value = embedded.get(key)
-        if isinstance(value, bool) or not isinstance(value, Number) or not np.isfinite(value) or value <= 0:
-            raise ValueError(f"标定参数 {key} 必须为正数")
-    for key in ("multipliers", "scales"):
-        values = np.asarray(embedded.get(key), dtype=float)
-        if values.shape != (4,) or not np.all(np.isfinite(values)) or np.any(values <= 0):
-            raise ValueError(f"标定 {key} 必须包含4个正数，顺序PL/PT/EC/S")
-    weights = np.asarray(resolved.get("weights"), dtype=float)
-    if (weights.shape != (4,) or not np.all(np.isfinite(weights)) or np.any(weights < 0)
-            or not np.isclose(weights.sum(), 1.)):
-        raise ValueError("决策weights必须为4个非负数且总和为1")
-    if pretrained is not None:
-        expected = embedded.get("source_checkpoint", {}).get("sha256")
-        actual = hashlib.sha256(project_path(pretrained).read_bytes()).hexdigest()
-        if expected != actual:
-            raise ValueError("标定来源SHA256与 --pretrained 不一致，请使用同一pi_a的标定")
-    # 原始标定样本独立留档，检查点只嵌入重建决策器需要的数值和来源。
-    resolved["calibration"] = {key: copy.deepcopy(embedded[key]) for key in
-                               ("version", "nominal_speed", "nominal_yaw_rate", "nominal_thrust",
-                                "multipliers", "scales", "source_checkpoint", "seeds", "summary")
-                               if key in embedded}
-    resolved.pop("calibration_file", None)
-    return resolve_config(resolved)
+    return resolve_config(settings)
 
 
 def build_env(config, task, scene=None):
@@ -152,9 +78,11 @@ def build_env(config, task, scene=None):
         scene = sketch_scene(closed_loop=task == "closed")
     if scene is not None:
         kwargs.update(copy.deepcopy(scene))
-        # 快照已经确定端点和初始艏向，不能重新应用训练时的随机初始化。
+        # 快照已经确定端点、背景流和初始艏向，不能重新应用训练时的随机初始化。
         kwargs["endpoint_sampling"] = None
         kwargs["random_initial_heading"] = False
+        kwargs["initial_heading_range"] = None
+        kwargs["random_background_current"] = None
         # 固定快照的数量由列表推导，避免与随机场景数量发生冲突。
         for list_name, count_name in (("waypoints", "num_waypoints"),
                                        ("obstacles", "num_obstacles"), ("vortices", "num_vortices")):
@@ -164,12 +92,21 @@ def build_env(config, task, scene=None):
     kwargs["render_mode"] = None
     decision = config.get("decision")
     if decision and decision.get("strategy", "nearest") != "nearest":
-        from Decision.heuristic import make_selector
+        from Decision import make_selector
 
         kwargs["target_selector"] = make_selector(resolve_decision_config(decision))
     env = USVEnv(**kwargs)
     if env.closed_loop != (task == "closed"):
         raise ValueError("起终点配置与请求的 open/closed 任务不一致")
+    if (
+        env.target_selector is not None
+        and hasattr(env.target_selector, "set_oracle_flow_fn")
+        and getattr(env.target_selector, "config", {}).get("oracle_current")
+    ):
+        # 严格因果：仅查询当前决策时刻的瞬时全图流场，不泄露 t > elapsed_time 的未来演化
+        env.target_selector.set_oracle_flow_fn(
+            lambda x, y, _e=env: _e.get_current_velocity(x, y, t=float(_e.elapsed_time))
+        )
     return env
 
 
@@ -192,7 +129,7 @@ def load_checkpoint(path, device="auto"):
     decision = metadata.get("decision", metadata["config"].get("decision"))
     if decision is None and metadata.get("experiment") in (
             "pi1_distance_tour", "pi1_heuristic_greedy", "pi1_heuristic_tour",
-            "pi1_capability_tour", "pi1_capability_tour_coevo"):
+            "pi1_external_baseline", "pi1_capability_tour", "pi1_capability_tour_coevo"):
         raise ValueError("目标决策检查点缺少冻结决策配置，不能退回最近邻")
     if decision is not None:
         metadata["decision"] = resolve_decision_config(decision)

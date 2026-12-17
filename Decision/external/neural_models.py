@@ -257,6 +257,7 @@ class OpenAttentionTSPNet(nn.Module):
             ent = -(probs * log_probs.clamp(min=-1e4)).sum(dim=-1)
 
             sample_ids = torch.arange(k_samples, device=device)[None, :].expand(bsz, k_samples).reshape(bk)
+            forced_mask = None
             if step_t == 0 and first_step_diverse and k_samples >= m:
                 # 开放变体 POMO 首步全覆盖：前 m 路强制覆盖全部首节点 1..M，其余路按分布采样
                 forced_mask = sample_ids < m
@@ -275,6 +276,10 @@ class OpenAttentionTSPNet(nn.Module):
                 nxt_idx = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
             chosen_lp = log_probs[batch_ar, nxt_idx]
+            if forced_mask is not None:
+                # 强制指定的 POMO 首节点属于确定性探索构造而非策略采样，不计入 REINFORCE 梯度与熵
+                chosen_lp = torch.where(forced_mask, torch.zeros_like(chosen_lp), chosen_lp)
+                ent = torch.where(forced_mask, torch.zeros_like(ent), ent)
             log_prob_sum = log_prob_sum + chosen_lp
             entropy_sum = entropy_sum + ent
 

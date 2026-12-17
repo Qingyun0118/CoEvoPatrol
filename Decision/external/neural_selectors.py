@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 from numbers import Number
+from pathlib import Path
 from time import perf_counter
 from typing import Callable
 
@@ -18,22 +20,31 @@ from .cost_models import build_liu_sr_matrix, eval_open_tour_cost
 from .neural_models import NAR4TSPNet, OpenAttentionTSPNet
 
 BASE_ENV_METRICS = ("path_length", "elapsed_time", "energy_proxy", "path_smoothness")
-_EXTERNAL_NET_CACHE: dict[tuple[str, str], torch.nn.Module] = {}
+_EXTERNAL_NET_CACHE: dict[tuple[str, str], tuple[str, torch.nn.Module]] = {}
+
+
+def _file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _load_cached_external_net(strategy: str, model_path: str, device: str) -> torch.nn.Module:
     from runtime import project_path
 
     resolved = str(project_path(model_path).resolve())
+    file_sha = _file_sha256(resolved)
     key = (resolved, str(device))
     cached = _EXTERNAL_NET_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == file_sha:
+        return cached[1]
     if strategy == "ext_nar4tsp":
         net = NAR4TSPNet.load(resolved, device=device)
     else:
         net = OpenAttentionTSPNet.load(resolved, device=device)
-    _EXTERNAL_NET_CACHE[key] = net
+    _EXTERNAL_NET_CACHE[key] = (file_sha, net)
     return net
 
 
@@ -120,6 +131,7 @@ class ExternalNeuralSelector:
         self._counts = {
             "decision_count": 0,
             "planning_seconds": 0.0,
+            "rollout_seconds": 0.0,
             "infeasible_candidates": 0,
             "fallback_count": 0,
             "infeasible_tours": 0,
@@ -261,11 +273,16 @@ class ExternalNeuralSelector:
                 generator=local_gen,
             )
             seqs = out["seq"][0].cpu().numpy()  # (K, m)
+            rollout_elapsed = 0.0
             if self.strategy == LIU_ROLLOUT_STRATEGY:
                 if self.rollout_ranker is None:
                     raise RuntimeError("GRL-EF 仿真重排需要评估入口绑定共享控制器和仿真环境")
                 routes = [tuple(remaining[int(node) - 1] for node in seq) for seq in seqs]
+                # GRL-EF 的规划推理耗时仅计入高层规划（边矩阵构建 + GAT-POMO 解码与候选提取），
+                # 不计入底层控制器仿真重排运行时间，以便与其余外部基线公平比较高层决策规划耗时。
+                t_rollout_start = perf_counter()
                 rollout = self.rollout_ranker(routes)
+                rollout_elapsed = perf_counter() - t_rollout_start
                 winner = rollout["candidates"][rollout["winner_index"]]
                 planned = winner["planned_sequence"]
                 best_cost = winner["actual_cost"]
@@ -315,12 +332,13 @@ class ExternalNeuralSelector:
                         best_seq = s_list
 
         if rollout is None:
+            rollout_elapsed = 0.0
             assert best_seq is not None
             planned = [remaining[u - 1] for u in best_seq] + [-1]
         if self.config.get("replan_mode") == "open_loop":
             self._open_loop_plan = [int(x) for x in planned]
         chosen = planned[0]
-        elapsed = perf_counter() - started
+        elapsed = max(0.0, (perf_counter() - started) - rollout_elapsed)
         event = {
             "chosen_index": int(chosen),
             "planned_sequence": planned,
@@ -333,10 +351,12 @@ class ExternalNeuralSelector:
             "forced_goal": False,
         }
         if rollout is not None:
+            event["rollout_seconds"] = rollout_elapsed
             event["rollout_rerank"] = rollout
         self.trace.append(event)
         self._pending = (len(self.trace) - 1, [float(context["metrics"][k]) for k in BASE_ENV_METRICS])
         self._counts["decision_count"] += 1
         self._counts["planning_seconds"] += elapsed
+        self._counts["rollout_seconds"] += rollout_elapsed
         self._counts["infeasible_candidates"] += infeas
         return int(chosen)

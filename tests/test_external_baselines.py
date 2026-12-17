@@ -11,7 +11,7 @@ import numpy as np
 from Decision.external.cost_models import build_liu_sr_matrix, segment_hits_any_obstacle
 from Decision.external.neural_selectors import ExternalNeuralSelector
 from Decision.external.train_neural import train_single_external_model
-from Decision.heuristic import make_selector
+from Decision import make_selector
 from Env.env import USVEnv
 from runtime import resolve_decision_config
 

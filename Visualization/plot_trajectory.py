@@ -31,9 +31,17 @@ def plot_episode(episode_dir, output=None):
     env.reset(seed=int(record.get("seed", 0)))
     env.trajectory = trajectory
     env.robot.x, env.robot.y, env.robot.theta = map(float, trajectory[-1])
+    # 同步恢复终止时刻物理时间，使流场、漂移涡旋、漂移障碍与终点艇姿处于同一时刻
+    env.elapsed_time = float(record.get("elapsed_time", max(0, len(trajectory) - 1) * float(env.robot.dt)))
     if "visited" in record:
         env.visited = np.asarray(record["visited"], dtype=np.int8)
         env.visit_order = list(record.get("visit_order", []))
+    if "damage" in record:
+        env.damage = float(record["damage"])
+    if "paralyzed" in record:
+        env.paralyzed = bool(record["paralyzed"])
+    if "damage_events" in record:
+        env.damage_events = list(record["damage_events"])
     output = Path(output) if output is not None else episode_dir / "trajectory.png"
     output.parent.mkdir(parents=True, exist_ok=True)
     figure = None
