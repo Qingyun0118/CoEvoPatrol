@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from Env.env import Robot, USVEnv
+from .comm import CommunicationSpec, CommunicationTracker
 from .ocean import FLOW_TOPIC, Ocean, add_stations, evolution
 from .scene import decorate, gui_config
 from .sea import PHYSICS_DT, Sea, SETTLE_STEPS, VRX
@@ -28,7 +29,12 @@ PREFIX = BASE / "garden"
 
 
 class VrxTask(USVEnv):
-    """保持任务逻辑不变，使观测与 Gazebo 使用同一采样时刻的分段漂移速度。"""
+    """保持训练任务接口不变；对齐分段漂移时刻，并支持可选的断点续传到站判定。"""
+
+    def __init__(self, *args, communication: CommunicationSpec | None = None, **kwargs):
+        self.communication_spec = communication
+        self.communication_tracker: CommunicationTracker | None = None
+        super().__init__(*args, **kwargs)
 
     def _active_obstacles(self, t=None):
         if t is None and self._domain_runtime is not None:
@@ -36,14 +42,172 @@ class VrxTask(USVEnv):
             t = round(self.elapsed_time / self.robot.dt) * self.robot.dt
         return super()._active_obstacles(t)
 
+    def reset(self, *, seed=None, options=None):
+        if self.communication_spec is not None and self.communication_spec.enabled:
+            self.communication_tracker = CommunicationTracker(
+                self.num_waypoints, self.communication_spec, self.robot.dt
+            )
+        else:
+            self.communication_tracker = None
+        return super().reset(seed=seed, options=options)
+
+    def fork_for_rollout(self, target_selector, *, freeze_domain_at_current_time=False):
+        saved = self.communication_tracker
+        if saved is None:
+            return super().fork_for_rollout(
+                target_selector, freeze_domain_at_current_time=freeze_domain_at_current_time
+            )
+        self.communication_tracker = saved.copy()
+        try:
+            return super().fork_for_rollout(
+                target_selector, freeze_domain_at_current_time=freeze_domain_at_current_time
+            )
+        finally:
+            self.communication_tracker = saved
+
+    def _advance_control_step(self, action, first_substep=0):
+        """未启用通信时长判定时直接复用父类；启用时按采样窗推进建链与断点续传。"""
+        if self.communication_tracker is None:
+            return super()._advance_control_step(action, first_substep=first_substep)
+        if self.rigid_body_collision or self.collision_damage_enabled or self.allow_midleg_replan:
+            raise ValueError("VRX 通信任务判定不启用训练端刚体反弹、损耗或中途重规划")
+        target = self._target_position().copy()
+        distance_before = np.linalg.norm(target - self.robot.position)
+        newly_visited = []
+        self.step_collision = self.out_of_bounds = False
+        self.step_damage = 0.0
+        self.step_midleg_replan = False
+
+        for substep in range(first_substep, self.robot.N):
+            previous = self.robot.position
+            dom = self._current_domain_state()
+            current = self.get_current_velocity(*previous)
+            if dom is None:
+                self.robot.update_state(action, current, is_new_action=substep == 0)
+            else:
+                self.robot.update_state(
+                    action, current, is_new_action=substep == 0,
+                    thruster_efficiency=(float(dom["thruster_efficiency"][0]),
+                                         float(dom["thruster_efficiency"][1])),
+                    damping_scale=float(dom["damping_scale"]),
+                )
+            substep_thrust_abs = abs(self.robot.left_thrust) + abs(self.robot.right_thrust)
+            t_next = self.elapsed_time + self.robot.dt
+            position = self.robot.position
+
+            clipped = np.clip(position, self.robot.r, self.map_size - self.robot.r)
+            if np.any(position != clipped):
+                hits = int(position[0] != clipped[0]) + int(position[1] != clipped[1])
+                self.out_of_bounds = True
+                self.wall_collisions += hits
+                position = clipped
+                self.robot.x, self.robot.y = float(position[0]), float(position[1])
+
+            if self._domain_runtime is not None and self._domain_runtime.has_moving_obstacles:
+                eval_t = self._frozen_domain_time if self._frozen_domain_time is not None else t_next
+                obs_pos, _, obs_rad = self._domain_runtime.evaluate_obstacles_arrays(eval_t)
+                if len(obs_rad) > 0:
+                    diff = position[None, :] - obs_pos
+                    dist_sq = diff[:, 0] ** 2 + diff[:, 1] ** 2
+                    clr = float(np.min(np.sqrt(dist_sq) - (self.robot.r + obs_rad)))
+                    if clr < self.min_obstacle_clearance:
+                        self.min_obstacle_clearance = clr
+                    if np.any(dist_sq <= (self.robot.r + obs_rad) ** 2):
+                        self.step_collision = True
+                        self._collision_substeps += 1
+            elif self.obstacles:
+                hit = False
+                for obstacle in self.obstacles:
+                    dist_o = float(np.linalg.norm(position - self._center(obstacle)))
+                    clr = dist_o - (self.robot.r + obstacle.radius)
+                    if clr < self.min_obstacle_clearance:
+                        self.min_obstacle_clearance = clr
+                    if dist_o <= self.robot.r + obstacle.radius:
+                        hit = True
+                if hit:
+                    self.step_collision = True
+                    self._collision_substeps += 1
+
+            displacement = position - previous
+            distance = np.linalg.norm(displacement)
+            self.path_length += distance
+            self.elapsed_time = t_next
+            self.energy_proxy += substep_thrust_abs * self.robot.dt
+            if distance > 1e-9:
+                direction = np.arctan2(displacement[1], displacement[0])
+                if self._last_path_direction is not None:
+                    turn = (direction - self._last_path_direction + np.pi) % (2 * np.pi) - np.pi
+                    self.path_smoothness += turn**2
+                self._last_path_direction = direction
+            self.trajectory.append(np.array([*position, self.robot.theta]))
+            self.velocity_r_trajectory.append(self.robot.velocity_r[:2].copy())
+
+            # 仅在建链并完成规定累计传输时长后标记 visited，未完成前保持当前目标锁定。
+            if self.num_waypoints:
+                ranges = np.linalg.norm(self.waypoints - position, axis=1)
+                t_grid = round(round(t_next / self.robot.dt) * self.robot.dt, 9)
+                reached = self.communication_tracker.step(ranges <= self.visit_radius, t_grid, ranges)
+            else:
+                reached = ()
+            for index in reached:
+                self.visited[index] = 1
+                self.visit_order.append(int(index))
+                newly_visited.append(int(index))
+            if self.target_selection == "nearest_on_reach":
+                self._next_control_substep = substep + 1
+                self._update_target()
+            if np.all(self.visited) and np.linalg.norm(self.goal - position) <= self.visit_radius:
+                self._reason, self._terminated = "success", True
+                break
+
+        final_current = self.get_current_velocity(*self.robot.position)
+        self.robot.update_velocity(final_current)
+        last_xy = self.flow_history[-1][:2]
+        if float(np.hypot(self.robot.x - last_xy[0], self.robot.y - last_xy[1])) >= 5.0:
+            self.flow_history.append(
+                np.array([self.robot.x, self.robot.y, final_current[0], final_current[1]], dtype=np.float32)
+            )
+            self.flow_history_times.append(float(self.elapsed_time))
+            if len(self.flow_history) > 256:
+                self.flow_history = self.flow_history[-256:]
+                self.flow_history_times = self.flow_history_times[-256:]
+        self._next_control_substep = self.robot.N
+        self._update_target()
+        self._next_control_substep = None
+        self.step_count += 1
+        self.collision = self.collision or self.step_collision
+        self.collision_steps += int(self.step_collision)
+        if not self._terminated and self.step_count >= self.max_steps:
+            self._reason, self._truncated = "time_limit", True
+        reward = (self.timestep_penalty + self.progress_weight *
+                  (distance_before - np.linalg.norm(target - self.robot.position)) +
+                  self.waypoint_reward * len(newly_visited))
+        if self._reason == "success":
+            reward += self.goal_reward
+        if self.step_collision:
+            reward += self.collision_penalty
+        if self.out_of_bounds:
+            reward += self.boundary_penalty
+        if ((self._terminated or self._truncated) and self.target_selector is not None
+                and hasattr(self.target_selector, "finish")):
+            self.target_selector.finish(self.decision_context())
+        observation, info = self._get_observation(), self._get_info(newly_visited)
+        if self.render_mode == "human":
+            self.render()
+        return observation, float(reward), bool(self._terminated), bool(self._truncated), info
+
 
 def make_task(*, start, waypoints, obstacles, initial_heading=0.0, goal=None, max_steps=600,
-              sea=Sea(), vortices=(), domain_evolution=None, communication_radius_m=None, stations=False):
+              sea=Sea(), vortices=(), domain_evolution=None, communication_radius_m=None, stations=False,
+              communication=None):
     """固定地图，缺省终点为基地。所有坐标均为世界系米，艏向为弧度。"""
     if start is None or waypoints is None or obstacles is None or initial_heading is None:
         raise ValueError("VRX 需要显式的固定航点、障碍和艏向")
     if stations and (goal is None or communication_radius_m is None):
         raise ValueError("站点任务须指定通信半径和独立的返航基站坐标")
+    comm_spec = CommunicationSpec.from_config(communication)
+    if comm_spec is not None and comm_spec.enabled and communication_radius_m is None:
+        raise ValueError("启用通信传输任务判定须同时指定 communication_radius_m")
     n_stations = len(waypoints) + 1 if stations else 0
     spec, drifters = evolution(domain_evolution, len(obstacles), n_stations, len(vortices))
     env = VrxTask(
@@ -51,7 +215,7 @@ def make_task(*, start, waypoints, obstacles, initial_heading=0.0, goal=None, ma
         waypoints=waypoints, obstacles=obstacles, vortices=vortices, background_current=sea.current_mps,
         domain_evolution=spec, visit_radius=3.0 if communication_radius_m is None else communication_radius_m,
         target_selection="nearest_on_reach", perception_noise=False, max_steps=max_steps,
-        rigid_body_collision=False, collision_damage_enabled=False,
+        rigid_body_collision=False, collision_damage_enabled=False, communication=comm_spec,
     )
     if any(o.movable or o.vx or o.vy for o in env._fixed_obstacles):
         raise ValueError("障碍漂移由 domain_evolution 统一设置，不能另外指定 movable 或初速")

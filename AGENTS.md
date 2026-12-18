@@ -55,6 +55,7 @@ transition 为字典，包含 `state`/`action`/`reward`/`next_state`/`terminated
 - 省略 `--sea` 时为静水。`breeze.json` 中 `current_mps` 是世界系东、北分量（m/s）。由水动力插件在世界系扣除均匀流速后计算阻力，艇体观测保留 Gazebo 对地速度，禁止重复叠加海流。`wind_deg` 和 `wave_deg` 均从正东逆时针量到风或波的传播方向，单位为度。风速和阵风增益单位为 m/s，时间常数和波周期单位为 s，`wave_gain` 是无量纲波谱增益。双浮筒与可视水面共享三分量 PMS 波谱和起浪时刻。
 - `--dynamic` 使用 `drift.json` 和 `offshore.json`。8 座黄色监测浮标和 1 座红白返航基站均位于通信圈圆心，按半径 1.2 m 的固定障碍接入观测和物理碰撞。艇体中心首次进入通信半径即记访问，不要求停留。全部访问后须回到基站通信圈才算任务成功。通信按平面距离建模，未模拟射频链路。艇从 (45, 55) 出发，基站位于 (39, 55)，两者坐标不同，通用评估器的 `closed_loop` 字段为 false。
 - 动态场景默认通信半径 12 m。`--communication-radius-m` 同步改变任务、SafeStep、绿色虚线圈和回放的半径。项目的漂移障碍保护区也随到达半径调整，因此不同半径对照的障碍轨迹可能不同。用 `station_visits` 核对首次到站时刻和距离，区分全部站点已访问与成功返航。两套预设的 `max_steps=600` 表示 300 s 仿真时间上限，超时记 `time_limit`。这是场景评估参数，与窗口倍速、SafeStep 墙钟预算独立。
+- `comm.py` 提供可选的站点建链与断点续传判定（按 0.05 s 采样窗独立追踪各监测站，不模拟射频信道、丢包或返航基站上传），由 `VrxTask` 与 `render.py` 共用。未指定时保持进圈即达基线不变；通过 `--handshake-s`、`--transfer-s`、`--no-resume` 或场景 JSON 的 `communication` 字段启用，并支持 `--max-steps` 覆盖时限（仅改变截断步数，不改变 300 s 内漂移障碍轨迹）。离圈立即断链并重置建链进度，默认保留已传输时长，重入重新建链后续传；未完成前不标记 `visited`，从而保持当前目标锁定且不触发高层重规划。`drift.json` 默认保留 `max_steps=600`（300 s）用于进圈即达对照；启用 `handshake_s=0.5, transfer_s=8.0` 时，建议断点续传至少使用 `--max-steps 1080`（540 s，约 1.5× 实测最坏耗时 357 s），与 `--no-resume` 配对对照（最坏 498.9 s）或预留后续信道扩展时使用 `--max-steps 1200`（600 s）。
 - `ocean.py` 复用 `Env/domain_evolution.py` 的时变背景流、两个漂移脉动 Rankine 涡及障碍运动。4 个橙色障碍固定，4 个红色障碍随流漂移。每 0.05 s 向水动力插件同步窗初艇位的局地总流速，在 5 个物理步中插值追踪外生障碍坐标。与艇碰撞有接触响应，下一步仍按外生轨迹运动。只统计涉及艇体的接触。配对对照含固定障碍和均匀流、连续变化、流向反转及阵流振荡，四组均保留相同风浪。
 - 评估使用无噪声真值，未模拟训练端损耗。分别报告外接圆净空、碰撞步数和 Gazebo 接触采样窗。同步步进不用于证明实时性能。单次运行默认 SafeStep 墙钟预算 8 ms，配对对照设为 0 以关闭截止时间，仍执行安全检查。
 - 构建产物、每回合世界、艇体模型、检查点和插件指纹、遥测 `gazebo.npz` 及评估结果均保存在 `Results/vrx/`。使用新输出目录，不覆盖旧实验。世界按绝对路径引用本机资源，回放需保留原目录和 VRX 素材。每次改动 C++ 或 Xacro 后重新构建。
@@ -66,6 +67,7 @@ bash experiments/vrx/build.sh
 # 站体居中的动态通信任务，运行三个种子和四种海况时用新的输出目录
 python -m experiments.vrx.run --dynamic --gui --speed 3 --shield-timeout-ms 0
 python -m experiments.vrx.compare --dynamic --communication-radius-m 12 --output Results/vrx/radio_trial
+python -m experiments.vrx.compare --dynamic --communication-radius-m 12 --handshake-s 0.5 --transfer-s 8.0 --max-steps 1080 --output Results/vrx/comm_trial
 python -m experiments.vrx.render Results/vrx/radio_trial/continuous/seed_0 --speed 6
 # 带窗口的单次巡航，--speed 是显示时的目标仿真倍速
 python -m experiments.vrx.run --seed 0 --sea experiments/vrx/breeze.json --gui --speed 3 --shield-timeout-ms 0

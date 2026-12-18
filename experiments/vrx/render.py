@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .comm import CommunicationSpec, replay_telemetry
 from .garden import BUILD, PREFIX, garden_settings
 
 
@@ -39,7 +40,12 @@ def telemetry(data, manifest, stride):
     points = np.asarray(manifest["scene"]["waypoints"]).reshape(-1, 2)
     inside = np.linalg.norm(poses[:, None, 1:3] - points, axis=2) <= manifest.get("visit_radius_m", 3.0)
     inside[0] = False  # 对齐评估器，静浮末帧不结算访问。
-    visited = np.logical_or.accumulate(inside, axis=0)
+    comm_raw = manifest["communication"] if "communication" in manifest else manifest["scene"].get("communication")
+    spec = CommunicationSpec.from_config(comm_raw)
+    if spec is not None and spec.enabled:
+        visited, _, _ = replay_telemetry(inside, poses[:, 0] - poses[0, 0], spec, manifest["sample_dt"])
+    else:
+        visited = np.logical_or.accumulate(inside, axis=0)
     camera = camera_path(poses[indices], bool(manifest.get("stations")))
     return camera, visited[indices], np.hypot(data["vx"], data["vy"])[indices]
 
@@ -140,7 +146,7 @@ def render(folder, output, stride):
     with np.load(folder / "gazebo.npz") as data:
         frames, visited, speed = telemetry(data, manifest, stride)
         frames, ocean = ocean_frames(data, manifest, frames)
-    if sum(visited[-1]) != len(result["visit_order"]):
+    if sum(visited[-1]) != len(result["visit_order"]) or set(np.flatnonzero(visited[-1]).tolist()) != set(result["visit_order"]):
         raise ValueError("真值与访问记录不符")
     video = [PREFIX / "bin/ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
              "-video_size", f"{WIDTH}x{HEIGHT}", "-framerate", str(1 / manifest["sample_dt"]), "-i", "-",

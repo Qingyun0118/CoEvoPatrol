@@ -13,6 +13,7 @@ import numpy as np
 
 from evaluator import evaluate
 from experiments.coevo_benchmark.eval_coevo import ShieldedControlAgent, make_coevo_decision_config
+from experiments.vrx.comm import CommunicationSpec, resolve_communication_override
 from experiments.vrx.garden import BASE, BUILD, ROOT, Sample, VrxRobot, make_task, simulation
 from experiments.vrx.sea import PHYSICS_DT, Sea, START_TIME
 from runtime import load_checkpoint, write_json
@@ -46,12 +47,16 @@ def archived_pair(seed):
 
 
 def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0, timeout_ms=8.0,
-        communication_radius_m=None):
+        communication_radius_m=None, communication=None, max_steps=None):
     if not np.isfinite(timeout_ms) or timeout_ms < 0:
         raise ValueError("SafeStep 墙钟预算须非负，0 表示关闭截止时间")
     config = json.loads(scene.read_text(encoding="utf-8"))
     if communication_radius_m is not None:
         config["communication_radius_m"] = communication_radius_m
+    if communication is not None:
+        config["communication"] = CommunicationSpec.from_config(communication).to_dict()
+    if max_steps is not None:
+        config["max_steps"] = int(max_steps)
     env = make_task(**config, sea=sea)
     actor, encoder, _ = load_checkpoint(td3, "cpu")
     if getattr(encoder, "profile", None) != "local_goal" or encoder.state_dim != 45:
@@ -86,6 +91,10 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
                 "observation": "ground_truth", "current": sea.current_mps, "damage_enabled": False,
                 "collision_metric": "circumscribed_circle", "physics_dt": PHYSICS_DT,
                 "visit_radius_m": env.visit_radius, "gui_speed": speed if gui else None,
+                "communication": (env.communication_spec.to_dict()
+                                  if env.communication_spec is not None and env.communication_spec.enabled
+                                  else None),
+                "max_steps": env.max_steps, "time_limit_s": env.max_steps * robot.dt * robot.N,
                 "sample_dt": robot.dt, "control_dt": robot.dt * robot.N,
                 "shield": shield,
             })
@@ -115,14 +124,35 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
     result["heave_std_m"] = float(np.std(data[:, 3]))
     result["peak_abs_roll_deg"] = float(np.degrees(np.max(np.abs(data[:, 4]))))
     result["peak_abs_pitch_deg"] = float(np.degrees(np.max(np.abs(data[:, 5]))))
+    result["time_limit_s"] = float(env.max_steps * robot.dt * robot.N)
     if env.communication:
         result["communication_radius_m"] = env.visit_radius
-        result["station_visits"] = []
-        for i in env.visit_order:
-            distances = np.linalg.norm(data[1:, 1:3] - env.waypoints[i], axis=1)
-            j = int(np.flatnonzero(distances <= env.visit_radius)[0])
-            result["station_visits"].append(dict(index=int(i), time_s=float(data[j+1, 0] - START_TIME),
-                                                range_m=float(distances[j])))
+        if env.communication_tracker is not None:
+            comm = env.communication_tracker.summary()
+            by_index = {row["index"]: row for row in comm["stations"]}
+            result["station_visits"] = [
+                {
+                    "index": int(i),
+                    "time_s": by_index[int(i)]["first_entry_s"],
+                    "range_m": by_index[int(i)]["first_entry_range_m"],
+                    "completed_s": by_index[int(i)]["completed_s"],
+                    "completed_range_m": by_index[int(i)]["completed_range_m"],
+                    "entries": by_index[int(i)]["entries"],
+                    "disconnects": by_index[int(i)]["disconnects"],
+                    "resumes": by_index[int(i)]["resumes"],
+                    "in_range_s": by_index[int(i)]["in_range_s"],
+                    "transferred_s": by_index[int(i)]["transferred_s"],
+                }
+                for i in env.visit_order
+            ]
+            result["communication"] = comm
+        else:
+            result["station_visits"] = []
+            for i in env.visit_order:
+                distances = np.linalg.norm(data[1:, 1:3] - env.waypoints[i], axis=1)
+                j = int(np.flatnonzero(distances <= env.visit_radius)[0])
+                result["station_visits"].append(dict(index=int(i), time_s=float(data[j+1, 0] - START_TIME),
+                                                    range_m=float(distances[j])))
         if env.station_ids:
             centers = np.vstack([env.waypoints, env.goal])
             ranges = np.linalg.norm(data[:, None, 1:3] - centers, axis=2)
@@ -155,18 +185,35 @@ def main():
     parser.add_argument("--capflow", type=Path)
     parser.add_argument("--sea", type=Path, help="独立风浪和基础海流 JSON，覆盖预设")
     parser.add_argument("--communication-radius-m", type=float, help="监测站与返航基站的通信半径（米）")
+    parser.add_argument("--handshake-s", type=float, help="单次建链耗时（秒），如 0.5")
+    parser.add_argument("--transfer-s", type=float, help="单站累计传输耗时（秒），如 8.0")
+    parser.add_argument("--no-resume", action="store_true", help="出圈断链后清空未完成传输进度；默认断点续传")
+    parser.add_argument("--max-steps", type=int, help="覆盖场景最大控制步数（每步 0.5 s，例如 900 表示 450 s）")
     parser.add_argument("--gui", action="store_true", help="在 Gazebo Garden 窗口观察本次巡航")
     parser.add_argument("--speed", type=float, default=1, help="GUI 目标仿真倍速")
     parser.add_argument("--shield-timeout-ms", type=float, default=8, help="设为 0 时关闭 SafeStep 墙钟截止")
     args = parser.parse_args()
     if (args.td3 is None) != (args.capflow is None):
         parser.error("--td3 与 --capflow 需成对指定")
+    if args.max_steps is not None and args.max_steps <= 0:
+        parser.error("--max-steps 须为正整数")
+    scene_path = DYNAMIC_SCENE if args.dynamic else args.scene
+    scene_cfg = json.loads(scene_path.read_text(encoding="utf-8"))
+    try:
+        comm = resolve_communication_override(
+            scene_cfg.get("communication"),
+            handshake_s=args.handshake_s, transfer_s=args.transfer_s, no_resume=args.no_resume,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     pair = archived_pair(args.seed) if args.td3 is None else (args.td3.resolve(), args.capflow.resolve())
     weather = args.sea or (OFFSHORE if args.dynamic else None)
     sea = Sea(**json.loads(weather.read_text(encoding="utf-8"))) if weather else Sea()
-    run(DYNAMIC_SCENE if args.dynamic else args.scene, args.output.resolve(), *pair, seed=args.seed, sea=sea,
+    run(scene_path, args.output.resolve(), *pair, seed=args.seed, sea=sea,
         gui=args.gui, speed=args.speed, timeout_ms=args.shield_timeout_ms,
-        communication_radius_m=args.communication_radius_m)
+        communication_radius_m=args.communication_radius_m,
+        communication=comm if (args.handshake_s is not None or args.transfer_s is not None or args.no_resume) else None,
+        max_steps=args.max_steps)
 
 
 if __name__ == "__main__":

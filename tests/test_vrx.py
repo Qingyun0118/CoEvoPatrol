@@ -12,6 +12,9 @@ import numpy as np
 
 from Env.env import Robot
 from Env.observation import create_encoder
+from experiments.vrx.comm import (
+    CommunicationSpec, CommunicationTracker, replay_telemetry, resolve_communication_override,
+)
 from experiments.vrx.garden import (
     Garden, Sample, SETTLE_STEPS, VrxRobot, make_task, simulation, write_world,
 )
@@ -258,6 +261,220 @@ class VrxInterfaceTests(unittest.TestCase):
         runtime.evaluate_obstacles_arrays(113.95)
         observed = env._active_obstacles()
         np.testing.assert_array_equal([[o.vx, o.vy] for o in observed], velocities)
+
+    def test_communication_spec_validation_and_override(self):
+        for bad in (dict(handshake_s=-0.1), dict(transfer_s=math.nan), dict(handshake_s=math.inf),
+                    dict(handshake_s=True), dict(resumable=1), dict(unknown=0)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                CommunicationSpec.from_config(bad)
+        self.assertIsNone(CommunicationSpec.from_config(None))
+        self.assertFalse(CommunicationSpec().enabled)
+        self.assertTrue(CommunicationSpec(handshake_s=0.5).enabled)
+        self.assertTrue(CommunicationSpec(transfer_s=8.0).enabled)
+        base = {"handshake_s": 0.5, "transfer_s": 8.0, "resumable": True}
+        self.assertEqual(resolve_communication_override(base), CommunicationSpec(0.5, 8.0, True))
+        self.assertEqual(
+            resolve_communication_override(base, transfer_s=4.0, no_resume=True),
+            CommunicationSpec(0.5, 4.0, False),
+        )
+        self.assertFalse(resolve_communication_override(base, handshake_s=0.0, transfer_s=0.0).enabled)
+        with self.assertRaises(ValueError):
+            resolve_communication_override(None, no_resume=True)
+        with self.assertRaises(ValueError):
+            make_task(start=[45, 55], goal=[39, 55], waypoints=[[90, 55]], obstacles=[],
+                      communication={"handshake_s": 0.5, "transfer_s": 8.0})
+
+    def test_communication_tracker_resumable_and_non_resumable(self):
+        dt = 0.05
+        # 1) 建链 0.5 s（10 窗）+ 传输 8.0 s（160 窗）= 170 窗（8.5 s）连续完成。
+        spec = CommunicationSpec(handshake_s=0.5, transfer_s=8.0, resumable=True)
+        tracker = CommunicationTracker(1, spec, dt)
+        for k in range(1, 170):
+            self.assertEqual(tracker.step([True], round(k * dt, 9), [10.0]), [])
+        self.assertEqual(tracker.step([True], 8.5, [9.5]), [0])
+        # 完成后继续停留或离圈不再计入计数或断链。
+        self.assertEqual(tracker.step([True], 8.55, [9.0]), [])
+        self.assertEqual(tracker.step([False], 8.60, [15.0]), [])
+        row = tracker.station_records()[0]
+        self.assertEqual((row["first_entry_s"], row["completed_s"]), (0.05, 8.5))
+        self.assertEqual((row["first_entry_range_m"], row["completed_range_m"]), (10.0, 9.5))
+        self.assertEqual((row["entries"], row["handshakes_completed"], row["disconnects"], row["resumes"]),
+                         (1, 1, 0, 0))
+        self.assertEqual((row["in_range_s"], row["handshake_s"], row["transferred_s"], row["progress"]),
+                         (8.5, 0.5, 8.0, 1.0))
+
+        # 2) 建链中断 + 建链刚完即离圈 + 传输中断后续传。
+        t2 = CommunicationTracker(1, spec, dt)
+        # 5 窗后建链中断，1 窗离圈；10 窗完成建链（未传输），1 窗离圈；10 窗建链 + 40 窗传输（2.0 s），2 窗离圈；
+        # 10 窗重连续传 + 120 窗传输（6.0 s）完成。
+        seq = ([True] * 5 + [False] * 1
+               + [True] * 10 + [False] * 1
+               + [True] * 50 + [False] * 2
+               + [True] * 130)
+        done_at = None
+        for k, flag in enumerate(seq, 1):
+            if t2.step([flag], round(k * dt, 9)):
+                done_at = k
+        self.assertEqual(done_at, len(seq))
+        r2 = t2.station_records()[0]
+        self.assertEqual((r2["entries"], r2["handshake_aborts"], r2["disconnects"],
+                          r2["handshakes_completed"], r2["resumes"]), (4, 1, 2, 3, 1))
+        self.assertEqual((r2["handshake_s"], r2["transferred_s"], r2["discarded_transfer_s"], r2["in_range_s"]),
+                         (1.75, 8.0, 0.0, 9.75))
+
+        # 3) 非断点续传：中途离圈丢弃 2.0 s 已传进度，需重新连续完成 8.5 s。
+        nr = CommunicationTracker(1, CommunicationSpec(0.5, 8.0, resumable=False), dt)
+        for k, flag in enumerate([True] * 50 + [False] + [True] * 169, 1):
+            self.assertEqual(nr.step([flag], round(k * dt, 9)), [])
+        self.assertEqual(nr.step([True], round(221 * dt, 9)), [0])
+        r3 = nr.station_records()[0]
+        self.assertEqual((r3["disconnects"], r3["resumes"], r3["discarded_transfer_s"], r3["transferred_s"]),
+                         (1, 0, 2.0, 8.0))
+        self.assertEqual(nr.in_range_steps[0],
+                         nr.total_handshake_steps[0] + nr.transferred_steps[0] + nr.discarded_transfer_steps[0])
+
+        # 4) 边界时长：零时长、仅传输、仅建链、非整倍步长向上取整、零站点。
+        instant = CommunicationTracker(1, CommunicationSpec(0.0, 0.0), dt)
+        self.assertEqual(instant.step([True], 0.05), [0])
+        tx_only = CommunicationTracker(1, CommunicationSpec(0.0, 0.15), dt)
+        self.assertEqual([tx_only.step([True], k * dt) for k in (1, 2, 3)], [[], [], [0]])
+        hs_only = CommunicationTracker(1, CommunicationSpec(0.15, 0.0), dt)
+        self.assertEqual([hs_only.step([True], k * dt) for k in (1, 2, 3)], [[], [], [0]])
+        ceil_hs = CommunicationTracker(1, CommunicationSpec(0.03, 0.0), dt)
+        self.assertEqual(ceil_hs.handshake_steps, 1)
+        self.assertEqual(ceil_hs.step([True], 0.05), [0])
+        empty = CommunicationTracker(0, spec, dt).summary()
+        self.assertEqual((empty["data_completion_ratio"], empty["all_stations_completed_s"]), (1.0, None))
+
+    def test_vrx_task_resumable_locking_timeout_and_parity(self):
+        # 建链 0.10 s（2 窗）+ 传输 0.15 s（3 窗）；目标未完成前持续锁定且不重复触发高层选点。
+        calls = []
+
+        def selector(ctx):
+            calls.append(ctx["visited"].tolist())
+            return 0 if ctx["visited"][0] == 0 else (1 if ctx["visited"][1] == 0 else -1)
+
+        env = make_task(
+            start=[45, 55], goal=[39, 55], waypoints=[[90, 55], [140, 55]], obstacles=[],
+            communication_radius_m=12., stations=True,
+            communication={"handshake_s": 0.10, "transfer_s": 0.15, "resumable": True},
+        )
+        env.target_selector = selector
+        # 站 0：进圈 3 窗（建链 2 + 传输 1）→ 离圈 2 窗 → 进圈 4 窗（重连 2 + 传输 2，第 9 窗完成）→ 离圈 1 窗。
+        seq1 = [sample(80, 55)] * 3 + [sample(60, 55)] * 2 + [sample(80, 55)] * 4 + [sample(60, 55)]
+        # 站 1：进圈 5 窗（第 5 窗完成）→ 立即返航到基站通信圈（第 6 窗成功）。
+        seq2 = [sample(130, 55)] * 5 + [sample(50, 55)]
+        garden = Mock()
+        garden.step.side_effect = [sample(45, 55)] * SETTLE_STEPS + seq1 + seq2
+        env.robot = VrxRobot(garden, env.map_size)
+        env.reset(seed=0)
+        self.assertEqual(calls, [[0, 0]])
+        _, _, done, trunc, info = env.step([0, 0])
+        self.assertFalse(done or trunc)
+        self.assertEqual(info["visit_order"], [0])
+        self.assertEqual(info["target_index"], 1)
+        self.assertEqual(calls, [[0, 0], [1, 0]])
+        _, _, done, trunc, info = env.step([0, 0])
+        self.assertTrue(done and info["success"] and not trunc)
+        self.assertEqual(info["visit_order"], [0, 1])
+        self.assertAlmostEqual(info["elapsed_time"], 0.80)
+        summary = env.communication_tracker.summary()
+        self.assertEqual((summary["total_disconnects"], summary["total_resumes"]), (1, 1))
+        self.assertEqual(summary["all_stations_completed_s"], 0.75)
+        self.assertEqual(summary["stations"][0]["completed_s"], 0.45)
+
+        # 超时保留部分进度，不标记 visited。
+        short = make_task(
+            start=[45, 55], goal=[39, 55], waypoints=[[90, 55]], obstacles=[], max_steps=1,
+            communication_radius_m=12., stations=True,
+            communication={"handshake_s": 0.25, "transfer_s": 0.50, "resumable": True},
+        )
+        g_short = Mock()
+        g_short.step.side_effect = [sample(45, 55)] * SETTLE_STEPS + [sample(80, 55)] * 10
+        short.robot = VrxRobot(g_short, short.map_size)
+        short.reset(seed=0)
+        _, _, done, trunc, info = short.step([0, 0])
+        self.assertFalse(done)
+        self.assertTrue(trunc and info["termination_reason"] == "time_limit")
+        self.assertEqual(info["visit_order"], [])
+        self.assertEqual(short.communication_tracker.station_records()[0]["transferred_s"], 0.25)
+
+        # 零时长通信路径与 USVEnv 父类在指标与奖励上保持一致。
+        base_env = make_task(start=[45, 55], goal=[39, 55], waypoints=[[90, 55]], obstacles=[[67, 61, 4]],
+                             communication_radius_m=12., stations=True)
+        comm_env = make_task(start=[45, 55], goal=[39, 55], waypoints=[[90, 55]], obstacles=[[67, 61, 4]],
+                             communication_radius_m=12., stations=True)
+        steps = [sample(60, 55)] * 5 + [sample(80, 55)] * 5 + [sample(60, 55)] * 10 + [sample(50, 55)]
+        for e in (base_env, comm_env):
+            g = Mock()
+            g.step.side_effect = [sample(45, 55)] * SETTLE_STEPS + steps
+            e.robot = VrxRobot(g, e.map_size)
+            e.reset(seed=0)
+        comm_env.communication_tracker = CommunicationTracker(1, CommunicationSpec(0.0, 0.0), 0.05)
+        for act in ([0.5, 0.5], [-0.5, -0.5], [0.0, 0.0]):
+            o1, r1, d1, t1, i1 = base_env.step(act)
+            o2, r2, d2, t2, i2 = comm_env.step(act)
+            self.assertAlmostEqual(r1, r2)
+            self.assertEqual((d1, t1), (d2, t2))
+            for k in ("elapsed_time", "path_length", "energy_proxy", "path_smoothness",
+                      "min_obstacle_clearance", "collision_steps", "visit_order", "target_index"):
+                self.assertEqual(i1[k], i2[k], msg=k)
+            for k in o1:
+                np.testing.assert_allclose(o1[k], o2[k])
+
+    def test_replay_and_summary_support_resumable_communication(self):
+        from experiments.vrx.compare import dynamic_scenes, summarize
+        from experiments.vrx.render import telemetry
+        dt = 0.05
+        # 帧 0（静浮）虽在圈内也不计入；帧 1..3 入圈（建链 2 + 传输 1），帧 4 离圈，帧 5..8 续传完成。
+        xs = [80, 80, 80, 80, 50, 80, 80, 80, 80, 50]
+        data = {k: np.zeros(len(xs)) for k in Sample.__annotations__}
+        data.update(time=START_TIME + np.arange(len(xs)) * dt, x=np.asarray(xs, dtype=float), y=np.full(len(xs), 55.))
+        manifest = dict(
+            scene={"waypoints": [[90, 55]]}, sample_dt=dt, visit_radius_m=12.,
+            communication={"handshake_s": 0.10, "transfer_s": 0.15, "resumable": True},
+        )
+        _, visited, _ = telemetry(data, manifest, 1)
+        np.testing.assert_array_equal(visited[:, 0], [False, False, False, False, False, False, False, False, True, True])
+        # 非断点续传在帧 8 尚未完成。
+        manifest["communication"] = {"handshake_s": 0.10, "transfer_s": 0.15, "resumable": False}
+        _, visited_nr, _ = telemetry(data, manifest, 1)
+        self.assertFalse(visited_nr[-1, 0])
+        # manifest 显式 communication=None 时覆盖 scene 配置，回退为进圈即达。
+        manifest["scene"]["communication"] = {"handshake_s": 1.0, "transfer_s": 8.0, "resumable": True}
+        manifest["communication"] = None
+        _, visited_inst, _ = telemetry(data, manifest, 1)
+        self.assertTrue(visited_inst[1, 0])
+        # 增大 max_steps 不改变 300 s 内漂移障碍轨迹，且 fork_for_rollout 隔离通信状态。
+        cfg = dynamic_scenes()["continuous"]
+        e_short = make_task(**cfg, sea=Sea(current_mps=[0.35, -0.2]))
+        e_long = make_task(**dict(cfg, max_steps=1600), sea=Sea(current_mps=[0.35, -0.2]))
+        e_short.reset(seed=0)
+        e_long.reset(seed=0)
+        for t in (0., 12.5, 114., 299.5, 300.):
+            p1, v1, _ = e_short._domain_runtime.evaluate_obstacles_arrays(t)
+            p2, v2, _ = e_long._domain_runtime.evaluate_obstacles_arrays(t)
+            np.testing.assert_array_equal(p1, p2)
+            np.testing.assert_array_equal(v1, v2)
+        parent = make_task(start=[80, 55], goal=[39, 55], waypoints=[[90, 55]], obstacles=[],
+                           communication_radius_m=12., communication={"handshake_s": 0.1, "transfer_s": 0.5})
+        parent.reset(seed=0)
+        parent.communication_tracker.step([True], 0.05)
+        fork, _, _ = parent.fork_for_rollout(None)
+        fork.communication_tracker.step([True], 0.10)
+        self.assertEqual(parent.communication_tracker.handshake_progress[0], 1)
+        self.assertEqual(fork.communication_tracker.handshake_progress[0], 2)
+        # compare.summarize 汇总通信指标。
+        _, _, tracker = replay_telemetry(np.array([[False], [True], [True], [True], [False], [True], [True], [True], [True]]),
+                                         np.arange(9) * dt, CommunicationSpec(0.1, 0.15), dt)
+        row = dict(success=True, collision_steps=0, gazebo_contact_windows=0, path_length=10,
+                   elapsed_time=20., energy_proxy=100, min_obstacle_clearance=2., heave_std_m=0.1,
+                   peak_abs_roll_deg=1., peak_abs_pitch_deg=1., visit_order=[0],
+                   termination_reason="success", communication=tracker.summary())
+        agg = summarize([row], waypoint_count=1)
+        self.assertEqual((agg["time_min_s"], agg["time_max_s"]), (20., 20.))
+        self.assertEqual(agg["communication"]["disconnects_total"], 1)
+        self.assertEqual(agg["communication"]["resumes_total"], 1)
 
 
 @unittest.skipUnless(os.environ.get("RUN_VRX") == "1", "设置 RUN_VRX=1 运行 Garden 验证")
