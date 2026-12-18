@@ -37,6 +37,9 @@ class VrxTask(USVEnv):
         super().__init__(*args, **kwargs)
 
     def _active_obstacles(self, t=None):
+        # 观测和高层上下文共用感知结果。碰撞与净空仍由原始物理轨迹计算。
+        if getattr(self.robot, "tracker", None) is not None:
+            return self.robot.tracker.obstacles(self.robot.samples[-1].time)
         if t is None and self._domain_runtime is not None:
             # 累加 0.05 s 可能略小于 0.5 s 的分段边界。按采样号求值，避免提前取上一段速度。
             t = round(self.elapsed_time / self.robot.dt) * self.robot.dt
@@ -230,7 +233,7 @@ def make_task(*, start, waypoints, obstacles, initial_heading=0.0, goal=None, ma
     return env
 
 
-def write_world(env, path, gui=False):
+def write_world(env, path, gui=False, *, lidar=False):
     """为本次运行写入独立 SDF。Gazebo 与任务使用相同的坐标、圆柱位置及半径。"""
     root = ET.Element("sdf", version="1.9")
     world = ET.SubElement(root, "world", name="patrol")
@@ -238,6 +241,10 @@ def write_world(env, path, gui=False):
     ET.SubElement(physics, "max_step_size").text = str(PHYSICS_DT)
     ET.SubElement(physics, "real_time_factor").text = "0"
     ET.SubElement(world, "plugin", filename="gz-sim-physics-system", name="gz::sim::systems::Physics")
+    if lidar:
+        sensors = ET.SubElement(world, "plugin", filename="gz-sim-sensors-system",
+                                name="gz::sim::systems::Sensors")
+        ET.SubElement(sensors, "render_engine").text = "ogre2"
     ship = ET.SubElement(world, "include")
     ET.SubElement(ship, "uri").text = (path.parent / "wamv.urdf").resolve().as_uri()
     ET.SubElement(ship, "name").text = "wamv"
@@ -291,7 +298,7 @@ class Sample:
 class Garden:
     """一次下发两桨绝对推力，等待 50 ms 仿真时间，再向策略返回同步状态。"""
 
-    def __init__(self, process, log, viewer=None, speed=1.0, ocean=None):
+    def __init__(self, process, log, viewer=None, speed=1.0, ocean=None, scanner=None):
         self.process = process
         self.log = log
         self.steps = 0
@@ -299,13 +306,16 @@ class Garden:
         self.speed = speed
         self.next_frame = 0.0
         self.ocean = ocean
+        self.scanner = scanner
+        self.async_pacing = False
 
     def step(self, left, right):
         if self.viewer:
             if self.viewer.poll() is not None:
                 raise RuntimeError("Gazebo 窗口已关闭或启动失败，请检查 gui.log")
-            time.sleep(max(0, self.next_frame - time.monotonic()))
-            self.next_frame = time.monotonic() + 0.05 / self.speed
+            if not self.async_pacing:
+                time.sleep(max(0, self.next_frame - time.monotonic()))
+                self.next_frame = time.monotonic() + 0.05 / self.speed
         extra = self.ocean.command(self.steps) if self.ocean else ()
         command = " ".join(map(str, (left, right, *extra)))
         self.process.stdin.write((command + "\n").encode())
@@ -314,7 +324,7 @@ class Garden:
             raise TimeoutError(f"等待 Gazebo 状态超时，详见 {self.log}")
         fields = self.process.stdout.readline().split()
         count = len(self.ocean.ids) if self.ocean else 0
-        if len(fields) != 12 + 2*count or fields[0] != b"VRX":
+        if len(fields) != 12 + 2*count + (7 if self.scanner else 0) or fields[0] != b"VRX":
             raise RuntimeError(f"Gazebo 状态帧缺失或格式错误，详见 {self.log}")
         values = list(map(float, fields[1:]))
         self.steps += 1
@@ -323,6 +333,9 @@ class Garden:
             raise RuntimeError(f"Gazebo 状态无效或时钟失步：{sample}")
         if abs(sample.z) > 1 or max(abs(sample.roll), abs(sample.pitch)) > math.pi / 2:
             raise RuntimeError(f"船体沉浮或姿态异常，请检查水动力插件：{sample}")
+        if self.scanner:
+            self.scanner.read(sample, values[-7:], self.process.stdout)
+            values = values[:-7]
         if self.ocean:
             self.ocean.record(self.steps, sample, values[11:])
         return sample
@@ -340,7 +353,7 @@ def garden_settings(output):
 
 
 @contextmanager
-def simulation(env, output, *, gui=False, speed=1.0):
+def simulation(env, output, *, gui=False, speed=1.0, lidar=False):
     """Gazebo 每回合独立进程和通信分区。仅回收本次启动的进程。"""
     for name in ("vrx_server", "wamv.urdf", "libSurface.so", "libSimpleHydrodynamics.so",
                  "libWaves.so", "libUSVWind.so", "libWaveVisual.so"):
@@ -353,8 +366,15 @@ def simulation(env, output, *, gui=False, speed=1.0):
     ocean = Ocean(env) if env.domain_evolution_config or env.num_vortices else None
     args = [FLOW_TOPIC, *(f"drifter_{i}" for i in ocean.ids)] if ocean else []
     env.sea.write_ship(BUILD / "wamv.urdf", output / "wamv.urdf", FLOW_TOPIC if ocean else None)
-    write_world(env, world, gui)
+    write_world(env, world, gui, lidar=lidar)
     settings = garden_settings(output)
+    settings.pop("COEVO_LIDAR_TOPIC", None)
+    scanner = None
+    if lidar:
+        from .lidar import Scanner, TOPIC, mount
+        mount(output / "wamv.urdf")
+        settings["COEVO_LIDAR_TOPIC"] = TOPIC
+        scanner = Scanner()
     viewer = None
     with log.open("w") as stderr, subprocess.Popen(
         [BUILD / "vrx_server", world.resolve(), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -368,7 +388,7 @@ def simulation(env, output, *, gui=False, speed=1.0):
                 with (output / "gui.log").open("w") as gui_log:
                     viewer = subprocess.Popen(["gz", "sim", "-g", "--gui-config", config.resolve()],
                                               env=settings, stdout=gui_log, stderr=subprocess.STDOUT)
-            yield Garden(process, log, viewer, speed, ocean)
+            yield Garden(process, log, viewer, speed, ocean, scanner)
         finally:
             if viewer and viewer.poll() is None:
                 viewer.terminate()
@@ -390,7 +410,7 @@ def simulation(env, output, *, gui=False, speed=1.0):
 class VrxRobot(Robot):
     """复用训练观测、任务与指标。位置和速度均取自 VRX，禁用本地运动积分。"""
 
-    def __init__(self, garden, map_size):
+    def __init__(self, garden, map_size, *, tracker=None, link=None):
         self.garden = None
         super().__init__()
         self.garden = garden
@@ -398,6 +418,9 @@ class VrxRobot(Robot):
         self.map_size = np.asarray(map_size)
         self.samples = []
         self.thrusts = []
+        self.tracker = tracker
+        self.link = link
+        self.applied = []
 
     def reset(self, start, theta, current):
         super().reset(start, theta, current)
@@ -407,17 +430,27 @@ class VrxRobot(Robot):
             raise RuntimeError("每次 reset 需要独立的 Gazebo 世界")
         for _ in range(SETTLE_STEPS):
             sample = self.garden.step(0.0, 0.0)
+            if self.tracker is not None:
+                if self.link:
+                    self.link.publish_scan()
+                    self.link.receive_scans(sample.time)
+                elif self.garden.scanner.cloud is not None:
+                    self.tracker.update(*self.garden.scanner.cloud)
         heading_error = math.remainder(sample.yaw - theta, 2 * math.pi)
         if (np.linalg.norm(np.array([sample.x, sample.y]) - start) > 0.1
                 or abs(heading_error) > 0.01 or sample.contact):
             raise RuntimeError("静浮后偏离初始位姿或发生接触")
         self._accept(sample, current)
+        if self.tracker is not None:
+            self.tracker.check_time(sample.time)
+        if self.link:
+            self.link.start()
 
     def _accept(self, sample, current):
         self.x, self.y, self.theta = sample.x, sample.y, sample.yaw % (2 * np.pi)
         # 取窗末位置处的流速，保证环境在同一时刻回算对地速度时与真值一致。
         if self.ocean:
-            current = self.ocean.current[-1]
+            current = self.ocean.current[len(self.samples)]
         # Gazebo 返回对地速度。决策上下文另需对水速度，禁止重复叠加海流。
         self.velocity_r[:] = sample.vx - current[0], sample.vy - current[1], sample.wz
         self.update_velocity(current)
@@ -435,4 +468,16 @@ class VrxRobot(Robot):
             thrusts = np.clip(old + 1000 * self.dt * self.N * action, self.min_thrust, self.max_thrust)
             self.left_thrust, self.right_thrust = map(float, thrusts)
             self.thrusts.append((self.right_thrust, self.left_thrust))
-        self._accept(self.garden.step(self.right_thrust, self.left_thrust), current_velocity)
+            if self.link:
+                self.link.command(self.samples[-1].time, *self.thrusts[-1])
+        if self.link:
+            sample, applied = self.link.next_sample()
+            self.right_thrust, self.left_thrust = applied[:2]
+            self.applied.append(applied)
+        else:
+            sample = self.garden.step(self.right_thrust, self.left_thrust)
+            if self.tracker is not None:
+                if self.garden.scanner.cloud is not None:
+                    self.tracker.update(*self.garden.scanner.cloud)
+                self.tracker.check_time(sample.time)
+        self._accept(sample, current_velocity)

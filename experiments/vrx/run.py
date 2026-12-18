@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import asdict, astuple
 from datetime import datetime
 import hashlib
@@ -47,7 +48,8 @@ def archived_pair(seed):
 
 
 def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0, timeout_ms=8.0,
-        communication_radius_m=None, communication=None, max_steps=None):
+        communication_radius_m=None, communication=None, max_steps=None, lidar=False, ros2=False):
+    lidar = lidar or ros2
     if not np.isfinite(timeout_ms) or timeout_ms < 0:
         raise ValueError("SafeStep 墙钟预算须非负，0 表示关闭截止时间")
     config = json.loads(scene.read_text(encoding="utf-8"))
@@ -72,8 +74,16 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
     print(f"VRX 输出目录 {output}", flush=True)
     robot = None
     try:
-        with simulation(env, output, gui=gui, speed=speed) as garden:
-            robot = VrxRobot(garden, env.map_size)
+        with ExitStack() as stack:
+            garden = stack.enter_context(simulation(env, output, gui=gui, speed=speed, lidar=lidar))
+            tracker = link = None
+            if lidar:
+                from .lidar import Tracker
+                tracker = Tracker([*env._fixed_waypoints, env.goal] if env.station_ids else ())
+            if ros2:
+                from .ros2 import connect
+                link = stack.enter_context(connect(garden, tracker, env.max_steps * env.robot.N))
+            robot = VrxRobot(garden, env.map_size, tracker=tracker, link=link)
             env.robot = robot
             write_json(output / "manifest.json", {
                 "backend": "VRX 2.3.2 / Gazebo Garden", "seed": seed, "decision": decision,
@@ -88,7 +98,11 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
                 "drifter_ids": env.drifter_ids,
                 "stations": [asdict(env._fixed_obstacles[i]) for i in env.station_ids],
                 "flow_mode": "local_enu" if robot.ocean else "uniform_enu",
-                "observation": "ground_truth", "current": sea.current_mps, "damage_enabled": False,
+                "observation": "gpu_lidar" if lidar else "ground_truth",
+                "control": "ros2_async" if ros2 else "synchronous",
+                "ros2_namespace": link.namespace if link else None,
+                "async_speed": speed if ros2 else None,
+                "current": sea.current_mps, "damage_enabled": False,
                 "collision_metric": "circumscribed_circle", "physics_dt": PHYSICS_DT,
                 "visit_radius_m": env.visit_radius, "gui_speed": speed if gui else None,
                 "communication": (env.communication_spec.to_dict()
@@ -111,6 +125,12 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
         if robot is not None and robot.samples:
             data = np.array([astuple(sample) for sample in robot.samples])
             ocean = robot.ocean.arrays() if robot.ocean else {}
+            if robot.tracker is not None:
+                robot.tracker.save(output / "lidar.npz")
+            if robot.link:
+                ocean = {key: value[:len(data)] if key != "drifter_ids" else value
+                         for key, value in ocean.items()}
+                ocean["applied_left_right_N_stamp_s"] = np.asarray(robot.applied).reshape(-1, 3)
             np.savez_compressed(output / "gazebo.npz", **dict(zip(Sample.__annotations__, data.T)),
                                 thrust_left_right_N=np.asarray(robot.thrusts).reshape(-1, 2), **ocean)
     record = records[0]
@@ -169,6 +189,11 @@ def run(scene, output, td3, capflow, seed=0, *, sea=Sea(), gui=False, speed=1.0,
         radii = np.array([env.obstacles[i].radius for i in env.drifter_ids])
         result["min_drifter_clearance_m"] = float(np.min(
             np.linalg.norm(positions - data[:, None, 1:3], axis=2) - radii - robot.r))
+    if robot.tracker is not None:
+        result["lidar_frames"] = len(robot.tracker.frames)
+        result["lidar_detections"] = len(robot.tracker.rows)
+    if robot.link:
+        result.update(robot.link.summary(robot.applied))
     write_json(output / "vrx_result.json", result)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return result
@@ -189,8 +214,10 @@ def main():
     parser.add_argument("--transfer-s", type=float, help="单站累计传输耗时（秒），如 8.0")
     parser.add_argument("--no-resume", action="store_true", help="出圈断链后清空未完成传输进度；默认断点续传")
     parser.add_argument("--max-steps", type=int, help="覆盖场景最大控制步数（每步 0.5 s，例如 900 表示 450 s）")
+    parser.add_argument("--lidar", action="store_true", help="用 Garden 三维激光雷达跟踪障碍物")
+    parser.add_argument("--ros2", action="store_true", help="启用雷达与 ROS 2 异步闭环")
     parser.add_argument("--gui", action="store_true", help="在 Gazebo Garden 窗口观察本次巡航")
-    parser.add_argument("--speed", type=float, default=1, help="GUI 目标仿真倍速")
+    parser.add_argument("--speed", type=float, default=1, help="窗口或 ROS 2 异步运行的目标仿真倍速")
     parser.add_argument("--shield-timeout-ms", type=float, default=8, help="设为 0 时关闭 SafeStep 墙钟截止")
     args = parser.parse_args()
     if (args.td3 is None) != (args.capflow is None):
@@ -213,7 +240,7 @@ def main():
         gui=args.gui, speed=args.speed, timeout_ms=args.shield_timeout_ms,
         communication_radius_m=args.communication_radius_m,
         communication=comm if (args.handshake_s is not None or args.transfer_s is not None or args.no_resume) else None,
-        max_steps=args.max_steps)
+        max_steps=args.max_steps, lidar=args.lidar, ros2=args.ros2)
 
 
 if __name__ == "__main__":

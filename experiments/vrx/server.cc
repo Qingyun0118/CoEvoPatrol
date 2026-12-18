@@ -4,6 +4,10 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <cstdlib>
+#include <functional>
+#include <gz/msgs/laserscan.pb.h>
 #include <thread>
 #include <vector>
 
@@ -99,6 +103,9 @@ int main(int argc, char **argv) {
     return 1;
   sim::ServerConfig config;
   config.SetSdfFile(argv[1]);
+  const char *lidar = std::getenv("COEVO_LIDAR_TOPIC");
+  if (lidar)
+    config.SetHeadlessRendering(true);
   sim::Server server(config);
   server.SetUpdatePeriod(std::chrono::nanoseconds(0));
   auto state = std::make_shared<Telemetry>();
@@ -107,7 +114,19 @@ int main(int argc, char **argv) {
     state->drifters.emplace_back(argv[i]);
   if (!server.AddSystem(state).value_or(false))
     return 2;
+  // 渲染线程独立出帧，只转发最近一帧的原始量程与传感器时间戳。
+  std::mutex scanMutex;
+  gz::msgs::LaserScan scan;
   gz::transport::Node node;
+  if (lidar) {
+    std::function<void(const gz::msgs::LaserScan &)> receive =
+        [&](const gz::msgs::LaserScan &msg) {
+          std::lock_guard<std::mutex> guard(scanMutex);
+          scan = msg;
+        };
+    if (!node.Subscribe(lidar, receive))
+      return 10;
+  }
   auto left = node.Advertise<gz::msgs::Double>("/wamv/thrusters/left/thrust");
   auto right = node.Advertise<gz::msgs::Double>("/wamv/thrusters/right/thrust");
   gz::transport::Node::Publisher flow;
@@ -166,7 +185,24 @@ int main(int argc, char **argv) {
               << state->angular.Z() << " " << state->contact;
     for (const auto &d : state->drifters)
       std::cout << " " << d.measured.X() << " " << d.measured.Y();
-    std::cout << std::endl;
+    gz::msgs::LaserScan frame;
+    if (lidar) {
+      std::lock_guard<std::mutex> guard(scanMutex);
+      frame.Swap(&scan);
+      const auto &stamp = frame.header().stamp();
+      std::cout << " " << stamp.sec() + stamp.nsec() * 1e-9
+                << " " << frame.count() << " " << frame.vertical_count()
+                << " " << frame.angle_min() << " " << frame.angle_step()
+                << " " << frame.vertical_angle_min() << " " << frame.vertical_angle_step();
+    }
+    std::cout << '\n';
+    if (frame.ranges_size()) {
+      if (frame.count() * frame.vertical_count() != static_cast<unsigned>(frame.ranges_size()))
+        return 11;
+      std::cout.write(reinterpret_cast<const char *>(frame.ranges().data()),
+                      frame.ranges_size() * sizeof(double));
+    }
+    std::cout.flush();
   }
   setThrust(left, 0);
   setThrust(right, 0);
