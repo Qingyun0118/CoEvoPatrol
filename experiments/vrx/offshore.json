@@ -1,0 +1,11 @@
+{
+  "current_mps": [0.35, -0.20],
+  "wind_mps": 8.0,
+  "wind_deg": 120,
+  "gust_mps": 1.2,
+  "gust_tau_s": 2.5,
+  "wind_seed": 10,
+  "wave_gain": 0.65,
+  "wave_period_s": 5.5,
+  "wave_deg": 35
+}
