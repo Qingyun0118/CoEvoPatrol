@@ -70,6 +70,8 @@ public:
   /// \brief Variable velocity component
 public:
   double varVel = 0;
+  // 静浮时不施加风载，不消耗阵风随机数。单位为仿真秒。
+  double startTime = 0.0;
   /// \brief Topic where the wind speed is published
 public:
   std::string topicWindSpeed = "/vrx/debug/wind/speed";
@@ -118,6 +120,7 @@ void USVWind::Configure(const sim::Entity &_entity,
                         sim::EventManager & /*_eventMgr*/)
 {
   sdf::ElementPtr sdf = _sdf->Clone();
+  this->dataPtr->startTime = sdf->Get<double>("start_time", 0.0).first;
 
   // Retrieve models' parameters from SDF
   if (!sdf->HasElement("wind_obj"))
@@ -262,6 +265,8 @@ void USVWind::PreUpdate(
   if (_info.paused)
     return;
   auto time = std::chrono::duration<double>(_info.simTime);
+  if (time.count() <= this->dataPtr->startTime)
+    return;
   if (this->dataPtr->previousTime == std::chrono::duration<double>(0))
   {
     this->dataPtr->previousTime = time - std::chrono::duration<double>(0.001);

@@ -1,0 +1,22 @@
+{
+  "start": [45, 55],
+  "goal": [39, 55],
+  "stations": true,
+  "communication_radius_m": 12.0,
+  "initial_heading": 0,
+  "waypoints": [[90, 50], [143, 64], [156, 115], [123, 150],
+                [70, 143], [40, 110], [78, 92], [112, 103]],
+  "obstacles": [[67, 61, 4], [123, 55, 4], [137, 95, 5], [143, 139, 4],
+                [95, 131, 5], [48, 134, 4], [62, 100, 4], [104, 80, 5]],
+  "vortices": [[55, 83, 7, 0.8, false], [128, 123, 8, 0.85, true]],
+  "domain_evolution": {
+    "pattern": "continuous",
+    "vortex_drifts": [[0.13, 0.07], [-0.10, -0.11]],
+    "vortex_phases": [0.25, 2.7],
+    "gust_phase": 0.6,
+    "bg_amp_osc_phase": 0.25,
+    "obstacle_movable": [false, false, false, false, true, true, true, true],
+    "obstacle_drift_alphas": [0, 0, 0, 0, 0.40, 0.43, 0.32, 0.37]
+  },
+  "max_steps": 600
+}

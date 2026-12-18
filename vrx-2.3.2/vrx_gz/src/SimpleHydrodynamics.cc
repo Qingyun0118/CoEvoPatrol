@@ -16,9 +16,12 @@
  */
 
 #include <string>
+#include <mutex>
 #include <Eigen/Eigen>
 #include <gz/common/Profiler.hh>
 #include <gz/math/Vector3.hh>
+#include <gz/msgs/vector3d.pb.h>
+#include <gz/transport/Node.hh>
 #include <gz/plugin/Register.hh>
 #include <sdf/sdf.hh>
 
@@ -35,6 +38,17 @@ class vrx::SimpleHydrodynamicsPrivate
 {
   /// \brief The link entity.
   public: sim::Link link;
+
+  // 当地海流，世界系 ENU（m/s）。静浮后以对水速度计算阻力。
+  public: math::Vector3d current{0, 0, 0};
+  public: double startTime = 0.0;
+  public: std::mutex mutex;
+  public: std::unique_ptr<transport::Node> node;
+  public: void OnCurrent(const msgs::Vector3d &_flow)
+  {
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->current.Set(_flow.x(), _flow.y(), 0.0);
+  }
 
   /// \brief Model interface.
   public: Model model{kNullEntity};
@@ -131,6 +145,15 @@ void SimpleHydrodynamics::Configure(const Entity &_entity,
 
   this->dataPtr->link.EnableVelocityChecks(_ecm);
   this->dataPtr->link.EnableAccelerationChecks(_ecm);
+  this->dataPtr->current = _sdf->Get<math::Vector3d>(
+      "current_world", math::Vector3d::Zero).first;
+  this->dataPtr->startTime = _sdf->Get<double>("start_time", 0.0).first;
+  if (_sdf->HasElement("current_topic"))
+  {
+    this->dataPtr->node = std::make_unique<transport::Node>();
+    this->dataPtr->node->Subscribe(_sdf->Get<std::string>("current_topic"),
+        &SimpleHydrodynamicsPrivate::OnCurrent, this->dataPtr.get());
+  }
 
   this->dataPtr->paramXdotU       = _sdf->Get<double>("xDotU", 5  ).first;
   this->dataPtr->paramYdotV       = _sdf->Get<double>("yDotV", 5  ).first;
@@ -236,6 +259,11 @@ void SimpleHydrodynamics::PreUpdate(
   // Transform from world to local frame.
   auto comPose = this->dataPtr->link.WorldInertialPose(_ecm);
   auto localAngularVel   = comPose->Rot().Inverse() * (*worldAngularVel);
+  if (std::chrono::duration<double>(_info.simTime).count() > this->dataPtr->startTime)
+  {
+    std::lock_guard<std::mutex> lock(this->dataPtr->mutex);
+    *worldLinearVel -= this->dataPtr->current;
+  }
   auto localLinearVel    = comPose->Rot().Inverse() * (*worldLinearVel);
   auto localAngularAccel = comPose->Rot().Inverse() * (*worldAngularAccel);
   auto localLinearAccel  = comPose->Rot().Inverse() * (*worldLinearAccel);

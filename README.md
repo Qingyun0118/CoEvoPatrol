@@ -12,6 +12,12 @@ CoEvoPatrol 研究动态海洋环境中的单艇巡航任务。无人水面艇�
 
 [▶ 观看完整视频（90 秒 · 1080p）](docs/media/CoEvoPatrol.mp4) · [视频导览与复现说明](supplementary/README.md)
 
+## VRX 闭环验证
+
+[运行说明与验证范围](experiments/vrx/README.md) · [八点静水场景](experiments/vrx/patrol.json)
+
+在 Gazebo Garden 中使用 [VRX 2.3.2](vrx-2.3.2/) 的 WAM-V 船体、双推进器、浮力和水动力插件运行冻结策略。首次在项目根目录执行 `bash experiments/vrx/build.sh`，随后在 `rlenv` 运行 `python -m experiments.vrx.run --seed 0`。该入口使用仿真真值与静态障碍，结果单独保存在 `Results/vrx/`。
+
 ## 研究动机与方法
 
 已有研究将时变海流对航时的影响纳入[多航点规划](https://dspace.mit.edu/entities/publication/dae6eae2-11b3-4fc2-b624-8169d9dec338)，也有研究通过[分层强化学习](https://www.sciencedirect.com/science/article/pii/S0029801826010097)协调全局规划与局部控制。我们关注决策与控制在训练中如何相互影响。随着控制策略更新，同一航段的航时、推进消耗和碰撞风险都可能发生变化。反过来，巡航顺序又决定了控制器能从哪些航段中学习。

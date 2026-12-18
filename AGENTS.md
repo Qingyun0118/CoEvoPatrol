@@ -48,6 +48,34 @@ transition 为字典，包含 `state`/`action`/`reward`/`next_state`/`terminated
 - **指纹与续跑保护**：评估指纹与训练指纹均绑定 `ENV_PHYSICS_VERSION`、套件 SHA256、上游检查点 SHA256 与并行/批大小配置；指纹失配时严禁自动删除已完成的训练目录（除非显式传入 `--overwrite-completed`）。
 - **WAM-V 16 外形与途径点渲染约定**：静态图与 HTML5 动画统一通过 `Visualization/wamv_geometry.py` 绘制 WAM-V 16 双体艇并随损耗/瘫痪状态着色；途径点/终点中心为绿色小五角星、到达半径以绿色虚线圆（`r=3.0 m`）标注。
 
+## VRX 三维巡航验证
+
+- `experiments/vrx/` 直接加载项目内 `vrx-2.3.2/` 的 WAM-V 和插件，在独立的 Gazebo Garden 环境运行。保持训练端和 `evaluator.evaluate` 接口不变。默认使用 Phase 3B 清单中核验过的冻结 CapFlow、CapRoute、TD3 与 SafeStep。训练种子为 0、1、2，CapFlow 采样种子固定为 0。
+- `patrol.json` 是 200 m × 200 m 的固定场景，含 8 个航点和 8 个静态圆柱，距目标中心 3 m 内视为到达。绿色五角星和虚线圈仅作标记。静浮 4 s 后施加扰动，DART 以 0.01 s 积分，0.05 s 采集一次真值，0.5 s 更新一次控制。两桨在物理步开始前同步下发。只在下发时交换训练侧左右通道以匹配偏航符号。
+- 省略 `--sea` 时为静水。`breeze.json` 中 `current_mps` 是世界系东、北分量（m/s）。由水动力插件在世界系扣除均匀流速后计算阻力，艇体观测保留 Gazebo 对地速度，禁止重复叠加海流。`wind_deg` 和 `wave_deg` 均从正东逆时针量到风或波的传播方向，单位为度。风速和阵风增益单位为 m/s，时间常数和波周期单位为 s，`wave_gain` 是无量纲波谱增益。双浮筒与可视水面共享三分量 PMS 波谱和起浪时刻。
+- `--dynamic` 使用 `drift.json` 和 `offshore.json`。8 座黄色监测浮标和 1 座红白返航基站均位于通信圈圆心，按半径 1.2 m 的固定障碍接入观测和物理碰撞。艇体中心首次进入通信半径即记访问，不要求停留。全部访问后须回到基站通信圈才算任务成功。通信按平面距离建模，未模拟射频链路。艇从 (45, 55) 出发，基站位于 (39, 55)，两者坐标不同，通用评估器的 `closed_loop` 字段为 false。
+- 动态场景默认通信半径 12 m。`--communication-radius-m` 同步改变任务、SafeStep、绿色虚线圈和回放的半径。项目的漂移障碍保护区也随到达半径调整，因此不同半径对照的障碍轨迹可能不同。用 `station_visits` 核对首次到站时刻和距离，区分全部站点已访问与成功返航。两套预设的 `max_steps=600` 表示 300 s 仿真时间上限，超时记 `time_limit`。这是场景评估参数，与窗口倍速、SafeStep 墙钟预算独立。
+- `ocean.py` 复用 `Env/domain_evolution.py` 的时变背景流、两个漂移脉动 Rankine 涡及障碍运动。4 个橙色障碍固定，4 个红色障碍随流漂移。每 0.05 s 向水动力插件同步窗初艇位的局地总流速，在 5 个物理步中插值追踪外生障碍坐标。与艇碰撞有接触响应，下一步仍按外生轨迹运动。只统计涉及艇体的接触。配对对照含固定障碍和均匀流、连续变化、流向反转及阵流振荡，四组均保留相同风浪。
+- 评估使用无噪声真值，未模拟训练端损耗。分别报告外接圆净空、碰撞步数和 Gazebo 接触采样窗。同步步进不用于证明实时性能。单次运行默认 SafeStep 墙钟预算 8 ms，配对对照设为 0 以关闭截止时间，仍执行安全检查。
+- 构建产物、每回合世界、艇体模型、检查点和插件指纹、遥测 `gazebo.npz` 及评估结果均保存在 `Results/vrx/`。使用新输出目录，不覆盖旧实验。世界按绝对路径引用本机资源，回放需保留原目录和 VRX 素材。每次改动 C++ 或 Xacro 后重新构建。
+
+在项目根目录的 `rlenv` 环境中运行。仿真需要本机 Gazebo Transport 通信。实时窗口需要图形桌面，离屏回放使用 EGL、Ogre2 和 Garden 环境中的 FFmpeg。
+
+```bash
+bash experiments/vrx/build.sh
+# 站体居中的动态通信任务，运行三个种子和四种海况时用新的输出目录
+python -m experiments.vrx.run --dynamic --gui --speed 3 --shield-timeout-ms 0
+python -m experiments.vrx.compare --dynamic --communication-radius-m 12 --output Results/vrx/radio_trial
+python -m experiments.vrx.render Results/vrx/radio_trial/continuous/seed_0 --speed 6
+# 带窗口的单次巡航，--speed 是显示时的目标仿真倍速
+python -m experiments.vrx.run --seed 0 --sea experiments/vrx/breeze.json --gui --speed 3 --shield-timeout-ms 0
+# 静水、风、浪、流、联合海况各跑三个种子，汇总到该目录的 summary.json
+python -m experiments.vrx.compare --output Results/vrx/ocean_trial
+# 按实测六自由度位姿重放，不再次推理，默认输出到该回合的 replay.mp4
+python -m experiments.vrx.render Results/vrx/ocean_trial/combined/seed_0 --speed 6
+RUN_VRX=1 python -m unittest discover -s tests -p test_vrx.py -v
+```
+
 ## 运行与检查
 
 在项目根目录、conda `rlenv` 中运行：

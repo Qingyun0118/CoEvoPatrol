@@ -71,6 +71,8 @@ class vrx::Surface::Implementation
 
   /// \brief The wavefield.
   public: Wavefield wavefield;
+  // 与可视水面共用起浪时刻（仿真秒），之前仍计算平水浮力。
+  public: double startTime = 0.0;
 
   /// \brief A node for receiving wavefield updates.
   public: transport::Node node;
@@ -183,6 +185,7 @@ void Surface::Configure(const sim::Entity &_entity,
 
   // Wavefield
   this->dataPtr->wavefield.Load(_sdf);
+  this->dataPtr->startTime = _sdf->Get<double>("start_time", 0.0).first;
 
   gzdbg << "Surface plugin successfully configured with the following "
          << "parameters:" << std::endl;
@@ -237,7 +240,8 @@ void Surface::PreUpdate(const sim::UpdateInfo &_info,
 
     // Compute the depth at the grid point.
     double simTime = std::chrono::duration<double>(_info.simTime).count();
-    double depth = this->dataPtr->wavefield.ComputeDepthSimply(point, simTime);
+    double depth = this->dataPtr->wavefield.ComputeDepthSimply(
+        point, std::max(0.0, simTime - this->dataPtr->startTime));
 
     // Vertical wave displacement.
     double dz = depth + point.Z();

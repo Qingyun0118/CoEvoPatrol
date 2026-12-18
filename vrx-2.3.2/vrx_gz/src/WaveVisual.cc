@@ -47,6 +47,8 @@ using namespace vrx;
 
 class vrx::WaveVisualPrivate
 {
+  // 与两个浮筒采用一致的起浪时刻（仿真秒）。
+  public: double startTime = 0.0;
   /// \brief Path to vertex shader
   public: std::string vertexShaderUri;
 
@@ -152,6 +154,7 @@ void WaveVisual::Configure(const sim::Entity &_entity,
   }
 
   this->dataPtr->wavefield.Load(_sdf);
+  this->dataPtr->startTime = _sdf->Get<double>("start_time", 0.0).first;
 
   if (this->dataPtr->modelPath.empty())
   {
@@ -429,7 +432,7 @@ void WaveVisualPrivate::OnUpdate()
         this->currentSimTime).count()) * 1e-9;
     rendering::ShaderParamsPtr params;
     params = this->material->VertexShaderParams();
-    (*params)["t"] = floatValue;
+    (*params)["t"] = std::max(0.0f, floatValue - static_cast<float>(this->startTime));
   }
 }
 

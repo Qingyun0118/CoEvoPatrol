@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.16)
+project(coevo_vrx LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# 只编译当前水面艇需要的 VRX 插件，不引入比赛计分器或旧项目的控制节点。
+set(VRX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../vrx-2.3.2/vrx_gz/src")
+find_package(gz-sim7 REQUIRED COMPONENTS rendering)
+find_package(gz-plugin2 REQUIRED COMPONENTS register loader)
+find_package(Eigen3 REQUIRED)
+add_library(Waves SHARED ${VRX_SRC}/Wavefield.cc)
+add_library(Surface SHARED ${VRX_SRC}/Surface.cc)
+add_library(WaveVisual SHARED ${VRX_SRC}/WaveVisual.cc)
+add_library(USVWind SHARED ${VRX_SRC}/USVWind.cc)
+add_library(SimpleHydrodynamics SHARED ${VRX_SRC}/SimpleHydrodynamics.cc)
+foreach(plugin Waves Surface WaveVisual USVWind SimpleHydrodynamics)
+  target_link_libraries(${plugin} PRIVATE gz-sim7::core gz-plugin2::register Eigen3::Eigen)
+endforeach()
+target_link_libraries(Surface PRIVATE Waves)
+target_link_libraries(WaveVisual PRIVATE Waves gz-sim7::rendering)
+add_executable(vrx_server server.cc)
+target_link_libraries(vrx_server PRIVATE gz-sim7::core)
+
+# 从已保存的真值在 Gazebo 渲染场景中复现位姿，不再次计算物理或调用策略。
+add_executable(vrx_render render.cc)
+target_link_libraries(vrx_render PRIVATE gz-sim7::rendering gz-plugin2::loader)
+add_dependencies(vrx_render WaveVisual)
