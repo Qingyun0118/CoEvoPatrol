@@ -38,3 +38,36 @@ python -m supplementary.render --input /tmp/coevo-replay.json --jobs 5
 ```
 
 [重放脚本](replay.py)校验场景和模型文件的 SHA-256、初始决策一致性、巡回代价和公共时刻的外生环境。[渲染脚本](render.py)的英文字幕、取景和镜头时刻针对本案例编排。
+
+## VRX 高保真巡航
+
+[观看完整巡航](../docs/media/CoEvoPatrol-VRX.mp4) · [首页动图](../docs/media/CoEvoPatrol-VRX-preview.gif) · [场景配置](vrx/scene_200031.json) · [海况配置](vrx/sea_200031.json)
+
+动图与视频均来自同一次 VRX 闭环仿真。动图选取其中 9 个片段，放大了测速、通信进度和访问顺序。完整视频按仿真时间先后变速回放，虚拟机位根据记录的六自由度位姿重建。
+
+| 完整视频位置 | 观察重点 |
+| --- | --- |
+| 00:26 | 青色点为艇载 LiDAR 回波。跟踪器用连续观测估计漂移障碍的对地速度。 |
+| 00:33 | 在 04 号站离圈后，已接收的 6.2 秒数据得到保留。重入通信圈并重新建链后，艇继续接收余下的 1.8 秒数据。 |
+| 01:16 | 完成第六站采集后，CapRoute 改为先去 07 号站，再去 08 号站。 |
+| 01:45 | 艇艏视角同时显示两处障碍的速度估计，随后切到俯视镜头展示返航路线。 |
+| 01:56 | 本回合在 300.95 秒仿真时间内收齐 8 站数据并返回基站，共续传 3 次。Gazebo 艇体接触采样窗为 0。 |
+
+### 场景和模型
+
+两个演示沿用 `random_dynamic_8` 地图种子 `200031` 的 8 个航点、20 个障碍物的初始布局、8 个涡旋和背景流。VRX 增加了风浪和实体站，艇从基站沿初始艏向前移 6 m 处出发。二维任务进入 3 m 到达圈即记访问。VRX 要求在 12 m 通信范围内建链 0.5 s、累计传输 8 s，允许断点续传。通信按距离和时长模拟。保护区随半径改变，障碍物的后续漂移轨迹也可能改变。
+
+二维视频最终组使用 `coevolution_fulltask_uniform/round_1` 的 TD3 与更新后的 CapFlow。VRX 使用 Phase 3B 清单中训练种子 `1` 的 TD3 和冻结的 `cfm_step0`，CapFlow 采样种子为 `0`。障碍物信息来自仿真激光雷达，艇体位姿、速度和局部海流使用仿真真值。本片展示一个成功案例。同一 VRX 场景中，训练种子 `0` 和 `2` 各试跑一次，均在东侧越界中止。
+
+### 复跑 VRX 场景
+
+按照 [VRX 运行说明](../experiments/vrx/README.md) 准备 Garden、ROS 2 和模型存档，在仓库根目录的 `rlenv` 执行以下命令。项目未随仓库分发训练检查点。可用 `--td3` 和 `--capflow` 一起指定兼容的本地文件。
+
+```bash
+python -m experiments.vrx.run \
+  --scene supplementary/vrx/scene_200031.json \
+  --sea supplementary/vrx/sea_200031.json \
+  --seed 1 --ros2 --speed 4 --shield-timeout-ms 0
+```
+
+命令会在 `Results/vrx/` 下新建回合目录。异步调度可能改变轨迹和任务结果。可在 `vrx_result.json` 中查看逐站通信记录、返航结果和接触统计。校徽涂装与视频字幕仅用于回放。省略场景和传感器选项时，默认入口运行[静水真值示例](../experiments/vrx/patrol.json)。

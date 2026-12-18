@@ -12,11 +12,15 @@ CoEvoPatrol 研究动态海洋环境中的单艇巡航任务。无人水面艇�
 
 [▶ 观看完整视频（90 秒 · 1080p）](docs/media/CoEvoPatrol.mp4) · [视频导览与复现说明](supplementary/README.md)
 
-## VRX 闭环验证
+## 从二维训练到 VRX 高保真仿真
 
-[运行说明与验证范围](experiments/vrx/README.md) · [八点静水场景](experiments/vrx/patrol.json)
+我们沿用上方演示的地图布局（`200031`），将二维仿真中训练好的策略部署到 Gazebo Garden 的 [VRX 2.3.2](vrx-2.3.2/) WAM-V 双体艇上。策略权重保持冻结，艇载 LiDAR 跟踪漂移障碍，控制器通过 ROS 2 异步下发双桨推力。
 
-在 Gazebo Garden 中使用 [VRX 2.3.2](vrx-2.3.2/) 的 WAM-V 船体、双推进器、浮力和水动力插件运行冻结策略。首次在项目根目录执行 `bash experiments/vrx/build.sh`，随后在 `rlenv` 运行 `python -m experiments.vrx.run --seed 0`。该入口使用仿真真值与静态障碍，结果单独保存在 `Results/vrx/`。
+[![VRX 巡航节选。WAM-V 跟踪漂移障碍，在 04 号站断点续传，调整最后两站的访问顺序，收齐八站数据后返航。点击观看完整视频。](docs/media/CoEvoPatrol-VRX-preview.gif)](docs/media/CoEvoPatrol-VRX.mp4)
+
+04 号站的数据传到 **78%** 时，无人艇驶出通信圈，回到圈内后重新建链并续传。完成前六站采集后，CapRoute 将最后两站的顺序从 **08 → 07** 调整为 **07 → 08**。本回合航程 **778.2 m**，无人艇收齐 **8 站**数据并返航，Gazebo 未记录到艇体接触。
+
+[▶ 观看完整巡航（2 分 02 秒 · 720p）](docs/media/CoEvoPatrol-VRX.mp4) · [演示场景与复跑命令](supplementary/README.md#vrx-高保真巡航) · [运行说明与验证范围](experiments/vrx/README.md)
 
 ## 研究动机与方法
 
