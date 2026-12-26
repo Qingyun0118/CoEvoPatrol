@@ -376,6 +376,51 @@ class FiLMResBlock(nn.Module):
         return x + h
 
 
+class OnlineResidualCapabilityHead(nn.Module):
+    """实验 2/3 共用的冻结 F0 编码器上有界在线残差头（零初始化，第 0 版与 F0 逐位等价）。
+
+    对齐 experiments/CoEvoLoopExperiments.md §3.4–3.5 与审阅口径：
+      - 输入为冻结 F0 编码器表征 h_leg（128 维）；
+      - 输出即时航段的归一化效率 4 维残差 [PL, PT, EC, Sm]（有界 [-eff_bound, +eff_bound]）
+        与碰撞 logit 残差（有界 [-coll_bound, +coll_bound]）；
+      - 碰撞残差在温度缩放前加入样本级 logit，重算均值与 UCB，并统一作用于首跳评分与 0.25 越限判断。
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        *,
+        bottleneck_dim: int = 64,
+        eff_bound: float = 0.5,
+        coll_bound: float = 0.5,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.bottleneck_dim = int(bottleneck_dim)
+        self.eff_bound = float(eff_bound)
+        self.coll_bound = float(coll_bound)
+        self.trunk = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.bottleneck_dim),
+            nn.LayerNorm(self.bottleneck_dim),
+            nn.SiLU(),
+            nn.Linear(self.bottleneck_dim, self.bottleneck_dim),
+            nn.SiLU(),
+        )
+        self.eff_out = nn.Linear(self.bottleneck_dim, 4)
+        self.coll_out = nn.Linear(self.bottleneck_dim, 1)
+        # 零初始化输出层，确保 500k 初始版本与冻结 F0 严格一致
+        nn.init.zeros_(self.eff_out.weight)
+        nn.init.zeros_(self.eff_out.bias)
+        nn.init.zeros_(self.coll_out.weight)
+        nn.init.zeros_(self.coll_out.bias)
+
+    def forward(self, h_leg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        feat = self.trunk(h_leg)
+        delta_eff = self.eff_bound * torch.tanh(self.eff_out(feat))  # (B, 4)
+        delta_coll = self.coll_bound * torch.tanh(self.coll_out(feat))  # (B, 1)
+        return delta_eff, delta_coll
+
+
 class JointFlowMatchingCapability(nn.Module):
     """路线 B 无 AE 航段对齐联合流匹配模型：联合生成 45D [轨迹32 + 到达态7 + 代价5 + 损耗1]。"""
 
@@ -531,6 +576,7 @@ class JointFlowMatchingCapability(nn.Module):
         online_risk_bias: float = 0.0,
         online_cost_scale: float = 1.0,
         generator: torch.Generator | None = None,
+        residual_head: nn.Module | None = None,
     ) -> dict[str, torch.Tensor]:
         """统一推理接口：并行生成 K 条自洽梦境样本，计算均值、CVaR 尾风险与真轨迹校验碰撞概率。"""
         h_leg = self.encoder(ego, obs, obs_mask)
@@ -541,6 +587,7 @@ class JointFlowMatchingCapability(nn.Module):
         traj_s = samples[:, :, :32]  # (B, K, 32)
         arr_s = samples[:, :, 32:39]  # (B, K, 7)
         cost_s = samples[:, :, 39:44] * float(online_cost_scale)  # (B, K, 5)
+        cost_mean_raw = cost_s.mean(dim=1)
         dmg_log_s = samples[:, :, 44].clamp(0.0, 2.8)  # (B, K)
         dmg_s = torch.expm1(dmg_log_s) / 10.0  # (B, K)
 
@@ -552,6 +599,14 @@ class JointFlowMatchingCapability(nn.Module):
         temp = float(self.coll_temperature.item())
         coll_logit_s = 0.6 * ver_out[:, :, 0] + 0.4 * prior_out[:, 0:1]
         fail_logit_s = 0.6 * ver_out[:, :, 1] + 0.4 * prior_out[:, 1:2]
+
+        if residual_head is not None:
+            delta_eff, delta_coll = residual_head(h_leg)
+            cost_s = cost_s.clone()
+            cost_s[:, :, :4] = cost_s[:, :, :4] + delta_eff.unsqueeze(1)
+            # 碰撞残差在温度缩放前加入样本级 logit，重算均值与 UCB 并统一作用于首跳评分与 0.25 越限判断
+            coll_logit_s = coll_logit_s + delta_coll
+
         p_coll_s = torch.sigmoid((coll_logit_s + float(online_risk_bias)) / max(0.2, temp))
         p_fail_s = torch.sigmoid((fail_logit_s + float(online_risk_bias)) / max(0.2, temp))
         dmg_ver_s = p_coll_s * (torch.expm1(F.softplus(ver_out[:, :, 2]).clamp(0.0, 2.8)) / 10.0)
@@ -573,7 +628,7 @@ class JointFlowMatchingCapability(nn.Module):
         dmg_cvar = torch.topk(dmg_comb_s, k_tail, dim=1).values.mean(dim=1).clamp(0.0, 1.5)
         dmg_ucb = (0.6 * dmg_cvar + 0.4 * (dmg_mean + float(kappa) * dmg_comb_s.std(dim=1, unbiased=False))).clamp(0.0, 1.5)
 
-        return {
+        out = {
             "cost_mean": cost_mean,
             "cost_ucb": cost_ucb,
             "cost_epi_std": cost_std,
@@ -586,3 +641,7 @@ class JointFlowMatchingCapability(nn.Module):
             "traj_samples": traj_s,
             "epistemic_score": (cost_std.mean(dim=-1) + 2.0 * p_coll_s.std(dim=1, unbiased=False)),
         }
+        if residual_head is not None:
+            # 保留未加效率残差的原始时钟均值给轨迹动态净空外推，不提供 p_coll_ucb_raw 旁路
+            out["cost_mean_raw"] = cost_mean_raw
+        return out
