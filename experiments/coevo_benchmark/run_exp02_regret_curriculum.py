@@ -946,28 +946,58 @@ def _load_readonly_exp01_arm_f(
     scene_bindings: dict[str, Any],
     *,
     expected_f0_sha: str,
+    expected_total_steps: int,
+    expected_critic_updates: int,
+    expected_scene_digest: dict[str, Any],
 ) -> tuple[dict[int, dict[str, list[dict[str, Any]]]], dict[str, Any]]:
+    """严格按已批准实验 1（ccd52111）真实目录与清单契约只读加载并核验 Arm F（branch_fixed_s{s} + eval/group_f）。"""
     e1_root = exp01_root.resolve()
     e1_mf_p = e1_root / "exp01_manifest.json"
-    if e1_mf_p.is_symlink() or not e1_mf_p.is_file():
-        raise FileNotFoundError(f"缺少实验 1 清单：{e1_mf_p}")
+    e1_mf_sha_p = e1_root / "exp01_manifest.sha256"
+    for p in (e1_mf_p, e1_mf_sha_p):
+        if p.is_symlink() or not p.is_file():
+            raise FileNotFoundError(f"缺少实验 1 清单或校验文件：{p}")
     e1_mf_sha = sha256_file(e1_mf_p)
+    rec_sha = e1_mf_sha_p.read_text(encoding="utf-8").strip().split()[0]
+    if e1_mf_sha != rec_sha:
+        raise RuntimeError(f"实验 1 exp01_manifest.json SHA256 与 .sha256 失配：{e1_mf_sha} != {rec_sha}")
+    e1_mf = json.loads(e1_mf_p.read_text(encoding="utf-8"))
+    if e1_mf.get("physics_version") != ENV_PHYSICS_VERSION:
+        raise RuntimeError(f"实验 1 physics_version 失配：{e1_mf.get('physics_version')} != {ENV_PHYSICS_VERSION}")
+    e1_f0_sha = (e1_mf.get("upstream") or {}).get("f0_sha256")
+    if e1_f0_sha != expected_f0_sha:
+        raise RuntimeError(f"实验 1 清单 F0 SHA256 失配：{e1_f0_sha} != {expected_f0_sha}")
+    if e1_mf.get("scene_bindings") != expected_scene_digest:
+        raise RuntimeError("实验 1 与实验 2 的场景绑定 scene_bindings 不一致")
+
     f_evals: dict[int, dict[str, list[dict[str, Any]]]] = {}
     f_metas: dict[str, Any] = {}
     for s in seeds:
         bd_p = (
             e1_root / "train" / "branch_fixed_1m" / "TD3" / "pi1_finetune"
-            / f"branch_fixed_1m_s{s}" / "closed" / f"seed_{s}" / "branch_fixed_done.json"
+            / f"branch_fixed_s{s}" / "closed" / f"seed_{s}" / "branch_fixed_done.json"
         )
         if bd_p.is_symlink() or not bd_p.is_file():
             raise FileNotFoundError(f"缺少实验 1 seed={s} branch_fixed_done.json：{bd_p}")
         bd = json.loads(bd_p.read_text(encoding="utf-8"))
         if bd.get("manifest_sha256") != e1_mf_sha:
             raise RuntimeError(f"实验 1 seed={s} branch_fixed_done manifest_sha256 失配")
+        if int(bd.get("seed", -999)) != int(s):
+            raise RuntimeError(f"实验 1 seed={s} branch_fixed_done seed 失配：{bd.get('seed')}")
+        if bd.get("decision_model_sha256") != expected_f0_sha:
+            raise RuntimeError(f"实验 1 seed={s} branch_fixed_done decision_model_sha256 与 F0 失配")
+        if int(bd.get("actual_new_env_steps", -1)) != int(expected_total_steps):
+            raise RuntimeError(
+                f"实验 1 seed={s} 训练步数与实验 2 不一致：{bd.get('actual_new_env_steps')} != {expected_total_steps}"
+            )
+        if int(bd.get("actual_critic_updates", -1)) != int(expected_critic_updates):
+            raise RuntimeError(
+                f"实验 1 seed={s} Critic 更新数与实验 2 不一致：{bd.get('actual_critic_updates')} != {expected_critic_updates}"
+            )
         recs, meta = load_verified_arm_eval_readonly(
             arm_name="F",
             seed=s,
-            eval_dir=e1_root / "eval" / "arm_F" / f"seed_{s}",
+            eval_dir=e1_root / "eval" / "group_f" / f"seed_{s}",
             expected_manifest_sha=e1_mf_sha,
             expected_controller_sha=str(bd["latest_ckpt_sha256"]),
             expected_capability_sha=expected_f0_sha,
@@ -1306,7 +1336,12 @@ def run_exp02(
             expected_code_sha=None,
             strict_code_match=False,
         )
-    elif resume and manifest_path.exists():
+    elif resume:
+        # --resume 严禁在缺失清单时默认新建并覆盖已有目录/残留产物
+        if not manifest_path.exists():
+            raise FileNotFoundError(
+                f"--resume 要求既有且完整的 exp02_manifest.json，禁止在缺失清单时新建或覆盖：{manifest_path}"
+            )
         manifest, manifest_sha = _verify_existing_manifest_readonly(
             out_root,
             expected_smoke=smoke,
@@ -1321,10 +1356,27 @@ def run_exp02(
         if drive_root is not None:
             _sync_top_level_manifests_to_drive(out_root, drive_root, eff_run_id)
     else:
-        if manifest_path.exists() and not resume:
+        if manifest_path.exists():
             raise FileExistsError(
                 f"输出目录已存在 exp02_manifest.json（严禁无 --resume 覆盖）：{manifest_path}"
             )
+        if out_root.exists():
+            existing_entries = [
+                p.name for p in out_root.iterdir()
+                if not (smoke and p.name == "_smoke_scenes")
+            ]
+            if existing_entries:
+                raise FileExistsError(
+                    f"输出目录非空且缺少 exp02_manifest.json（已有 {existing_entries[:5]}），"
+                    f"严禁在残留目录上新建覆盖；请核实原进程并按 §8.5 使用全新 output_root / run_id：{out_root}"
+                )
+        if drive_root is not None and drive_root.exists():
+            existing_drive = [p.name for p in drive_root.iterdir()]
+            if existing_drive:
+                raise FileExistsError(
+                    f"Drive 目标目录非空（已有 {existing_drive[:5]}），严禁无 --resume 覆盖；"
+                    f"请按 §8.5 使用新目录：{drive_root}"
+                )
         out_root.mkdir(parents=True, exist_ok=True)
         atomic_write_json(config_path, exp02_config)
         if sha256_file(config_path) != config_sha:
@@ -1421,9 +1473,10 @@ def run_exp02(
                 print(f"[Exp02:Train] Resume verified complete seed={s}", flush=True)
             else:
                 if branch_dir.exists():
-                    if not resume:
-                        raise FileExistsError(f"branch_r_1m seed={s} 目录已存在且未传 --resume：{branch_dir}")
-                    shutil.rmtree(branch_dir)
+                    raise FileExistsError(
+                        f"检测到已存在且未完成（缺少 branch_r_done.json）的 branch_r_1m 目录，严禁原地删除覆盖：{branch_dir}。"
+                        "请先按 §8.5 确认原进程是否仍在运行并保留既有日志与快照；如需重跑请使用全新 output_root / run_id 从 shared_500k 隔离重启。"
+                    )
 
                 cfg = build_ablation_td3_config(
                     stage_label=f"branch_r_1m_s{s}",
@@ -1550,6 +1603,10 @@ def run_exp02(
                     "d1_splits_relpath": d1_info["splits_json_relpath"],
                     "d1_splits_sha256": d1_info["splits_json_sha256"],
                     "anchor_episode_ids_sha256": anchor_sha_by_seed[s],
+                    "last_published_version_id": int((coev_s.get("last_published_version") or {}).get("version_id", 0)),
+                    "last_published_version_sha256": (coev_s.get("last_published_version") or {}).get("version_sha256"),
+                    "last_applied_version_id": int((coev_s.get("last_applied_version") or {}).get("version_id", 0)),
+                    "last_applied_version_sha256": (coev_s.get("last_applied_version") or {}).get("version_sha256"),
                     "last_active_version_id": ledger["last_active_version_id"],
                     "last_active_version_relpath": ledger["last_active_version_relpath"],
                     "last_active_version_sha256": ledger["last_active_version_sha256"],
@@ -1700,7 +1757,13 @@ def run_exp02(
 
         if local_exp01_root is not None:
             f_evals, f_bind = _load_readonly_exp01_arm_f(
-                project_path(local_exp01_root), seed_seq, scene_bindings, expected_f0_sha=f0_sha
+                project_path(local_exp01_root),
+                seed_seq,
+                scene_bindings,
+                expected_f0_sha=f0_sha,
+                expected_total_steps=eff_total_steps,
+                expected_critic_updates=exp_tot_updates,
+                expected_scene_digest=scene_digest,
             )
             external_bindings["exp01_arm_F"] = f_bind
             arms_summary["F"] = compute_arm_summary(f_evals, seed_seq, smoke=smoke)

@@ -275,9 +275,9 @@ def rollout_deterministic_leg(
         start_damage = float(fork_env.damage)
         prev_step_collision = bool(fork_env.step_collision)
         target_pos = fork_env._target_position().copy()
-        # 严格在首步执行前提取零泄露决策前特征快照
+        # 严格在首步执行前提取零泄露决策前特征快照，并复用快照边界已采样的初始观测（仅重定向目标，不二次推进感知 RNG）
         leg_snap = _snapshot_leg_start(fork_env, target_pos, DEFAULT_SYSID_STATE, is_immediate=True)
-        obs = fork_env._get_observation()
+        obs = fork_env.get_snapshot_initial_observation()
         state = encoder(obs)
 
         for _ in range(effective_budget):

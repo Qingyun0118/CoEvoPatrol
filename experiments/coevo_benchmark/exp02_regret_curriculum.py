@@ -170,6 +170,8 @@ class RegretCurriculumHook:
         self._worker_stage_ack_log: list[dict[str, Any]] = []
         self._version_applied_log: list[dict[str, Any]] = []
         self._version_decision_counts: dict[int, int] = {}
+        self._per_worker_version_decisions: dict[int, dict[int, int]] = {}
+        self._num_envs: int = 0
 
     def on_training_start(
         self,
@@ -184,6 +186,9 @@ class RegretCurriculumHook:
     ) -> None:
         self._learning_reward_cfg = copy.deepcopy(learning_reward_cfg)
         self._augment_reward = bool(augment_reward)
+        self._num_envs = int(vec_env.num_envs)
+        for wid in range(self._num_envs):
+            self._per_worker_version_decisions.setdefault(wid, {})
         cap_dir = Path(run_dir) / "online_capability"
         versions_dir = cap_dir / "versions"
         versions_dir.mkdir(parents=True, exist_ok=True)
@@ -228,12 +233,16 @@ class RegretCurriculumHook:
 
         tr = ev.get("trace_item") or {}
         p_ver = int(tr.get("predictor_version", 0))
+        wid = int(ev.get("worker_id", 0))
+        dec_seq = int(ev.get("decision_seq", sample_id))
         self._version_decision_counts[p_ver] = self._version_decision_counts.get(p_ver, 0) + 1
+        w_map = self._per_worker_version_decisions.setdefault(wid, {})
+        w_map[p_ver] = w_map.get(p_ver, 0) + 1
 
         snap = ev.get("env_snapshot")
         if snap is None:
             return
-        mother_ep_id = make_mother_episode_id(self.seed, int(ev["worker_id"]), int(ev["episode_idx"]))
+        mother_ep_id = make_mother_episode_id(self.seed, wid, int(ev["episode_idx"]))
         visited = np.asarray(snap["visited"], dtype=np.int8)
 
         # 1) 规划遗憾瓶颈首跳筛选（严格对齐 §4.1）
@@ -258,8 +267,9 @@ class RegretCurriculumHook:
                 self._win_regret_events += 1
                 cand = {
                     "sample_id": sample_id,
+                    "decision_seq": dec_seq,
                     "global_step": int(global_step),
-                    "worker_id": int(ev["worker_id"]),
+                    "worker_id": wid,
                     "episode_idx": int(ev["episode_idx"]),
                     "mother_episode_id": int(mother_ep_id),
                     "regret": float(regret),
@@ -275,15 +285,20 @@ class RegretCurriculumHook:
                     self._window_regret_candidates.sort(key=lambda c: (-float(c["regret"]), int(c["sample_id"])))
                     del self._window_regret_candidates[max_keep:]
 
-        # 2) 普通决策快照水塘抽样（供窗口余额普通航段实测与首跳变化诊断）
+        # 2) 普通决策快照水塘抽样：严格仅接收具备独立预设普通采样资格（ordinary_sample_eligible=True）的事件，
+        #    因遗憾瓶颈额外抓取的快照绝不混入普通池，保证 R 与 P 共享完全一致的普通采样流。
         tgt_idx = int(ev.get("target_index", -1))
-        valid_ord = (tgt_idx == -1) or (0 <= tgt_idx < len(visited) and int(visited[tgt_idx]) == 0)
+        valid_ord = (
+            bool(ev.get("ordinary_sample_eligible", False))
+            and ((tgt_idx == -1) or (0 <= tgt_idx < len(visited) and int(visited[tgt_idx]) == 0))
+        )
         if valid_ord:
             self._ordinary_seen_in_window += 1
             ord_item = {
                 "sample_id": sample_id,
+                "decision_seq": dec_seq,
                 "global_step": int(global_step),
-                "worker_id": int(ev["worker_id"]),
+                "worker_id": wid,
                 "episode_idx": int(ev["episode_idx"]),
                 "mother_episode_id": int(mother_ep_id),
                 "target_index": tgt_idx,
@@ -479,6 +494,8 @@ class RegretCurriculumHook:
 
         # --- Step B: 本窗规划遗憾瓶颈首跳配对分叉（opt_first_hop vs orig_first_hop） ---
         dedup_cands = self._select_dedup_regret_candidates()
+        # 同窗去重键：(mother_episode_id, decision_seq, target_index, controller_step)，避免普通段与原首跳重复实测/重复入集
+        executed_leg_keys: set[tuple[int, int, int, int]] = set()
         pairs_attempted = 0
         valid_pairs = 0
         opt_safe_count = 0
@@ -495,7 +512,10 @@ class RegretCurriculumHook:
             if rem_t < 2:
                 break
             pairs_attempted += 1
+            c_mep = int(cand["mother_episode_id"])
+            c_dseq = int(cand.get("decision_seq", cand["sample_id"]))
             # 分叉 1：乐观瓶颈首跳（若失败则保留真实物理转移）
+            executed_leg_keys.add((c_mep, c_dseq, int(cand["opt_first_hop"]), int(step)))
             res_opt = rollout_deterministic_leg(
                 cand["env_snapshot"],
                 forced_target_index=int(cand["opt_first_hop"]),
@@ -506,7 +526,7 @@ class RegretCurriculumHook:
                 learning_reward_cfg=self._learning_reward_cfg,
                 augment_reward=self._augment_reward,
                 collect_transitions=True,
-                mother_episode_id=int(cand["mother_episode_id"]),
+                mother_episode_id=c_mep,
                 seed=self.seed,
                 controller_step=int(step),
                 predictor_version=cur_pub_ver,
@@ -520,6 +540,7 @@ class RegretCurriculumHook:
             rem_t2 = targeted_budget - targeted_used
             res_orig = None
             if rem_t2 >= 1:
+                executed_leg_keys.add((c_mep, c_dseq, int(cand["orig_first_hop"]), int(step)))
                 res_orig = rollout_deterministic_leg(
                     cand["env_snapshot"],
                     forced_target_index=int(cand["orig_first_hop"]),
@@ -530,7 +551,7 @@ class RegretCurriculumHook:
                     learning_reward_cfg=self._learning_reward_cfg,
                     augment_reward=self._augment_reward,
                     collect_transitions=False,
-                    mother_episode_id=int(cand["mother_episode_id"]),
+                    mother_episode_id=c_mep,
                     seed=self.seed,
                     controller_step=int(step),
                     predictor_version=cur_pub_ver,
@@ -561,11 +582,12 @@ class RegretCurriculumHook:
             else:
                 opt_truncated_count += 1
 
-        # --- Step C: 窗口余额走普通确定性航段（严守单窗 5,000 / 单种子 45,000 上限） ---
+        # --- Step C: 窗口余额走普通确定性航段（严守单窗 5,000 / 单种子 45,000 上限，且排除本窗已跑的同决策同目标原首跳） ---
         ordinary_budget = max(0, win_budget - targeted_used)
         ordinary_attempted = 0
         ordinary_complete = 0
         ordinary_truncated = 0
+        ordinary_dedup_skipped = 0
         ord_pool = list(self._window_ordinary_snapshots)
         if ordinary_budget > 0 and ord_pool:
             ord_order = self._ordinary_rng.permutation(len(ord_pool)).tolist()
@@ -573,6 +595,16 @@ class RegretCurriculumHook:
                 if ordinary_used >= ordinary_budget:
                     break
                 item = ord_pool[idx_o]
+                o_key = (
+                    int(item["mother_episode_id"]),
+                    int(item.get("decision_seq", item["sample_id"])),
+                    int(item["target_index"]),
+                    int(step),
+                )
+                if o_key in executed_leg_keys:
+                    ordinary_dedup_skipped += 1
+                    continue
+                executed_leg_keys.add(o_key)
                 res_o = rollout_deterministic_leg(
                     item["env_snapshot"],
                     forced_target_index=int(item["target_index"]),
@@ -697,6 +729,7 @@ class RegretCurriculumHook:
             "ordinary_attempted": int(ordinary_attempted),
             "ordinary_complete": int(ordinary_complete),
             "ordinary_truncated": int(ordinary_truncated),
+            "ordinary_dedup_skipped": int(ordinary_dedup_skipped),
             "sim_steps": {
                 "window_budget": int(win_budget),
                 "targeted_budget_cap": int(targeted_budget),
@@ -837,23 +870,116 @@ class RegretCurriculumHook:
             if self._td3_total_batch_samples > 0
             else 0.0
         )
-        applied_versions = sorted({int(e["version_id"]) for e in self._version_applied_log})
-        published_versions = sorted(
-            {int(v["version_id"]) for v in (upd_sum.get("version_history") or [])}
+
+        # 按 §3.6 逐 worker 核对版本暂存回执、真实生效事件（匹配 SHA256）与决策计数，明确区分“已发布”与“已生效”
+        ver_history = list(upd_sum.get("version_history") or [])
+        pub_by_id: dict[int, dict[str, Any]] = {int(v["version_id"]): v for v in ver_history}
+        published_versions = sorted(pub_by_id.keys())
+        expected_wids = list(range(int(self._num_envs))) if int(self._num_envs) > 0 else sorted(
+            {int(e.get("worker_id", 0)) for e in self._worker_stage_ack_log}
+            | {int(e.get("worker_id", 0)) for e in self._version_applied_log}
+            | set(self._per_worker_version_decisions.keys())
         )
-        applied_by_worker: dict[str, list[int]] = {}
-        for e in self._version_applied_log:
-            wid = str(e.get("worker_id"))
-            applied_by_worker.setdefault(wid, [])
-            vid = int(e["version_id"])
-            if vid not in applied_by_worker[wid]:
-                applied_by_worker[wid].append(vid)
+
+        staged_by_worker: dict[int, dict[int, str]] = {w: {} for w in expected_wids}
+        for ack in self._worker_stage_ack_log:
+            wid = int(ack.get("worker_id", -1))
+            vid = int(ack.get("version_id", -1))
+            sha = str(ack.get("version_sha256") or "")
+            staged_by_worker.setdefault(wid, {})[vid] = sha
+
+        applied_by_worker: dict[int, dict[int, str]] = {w: {} for w in expected_wids}
+        for ap in self._version_applied_log:
+            wid = int(ap.get("worker_id", -1))
+            vid = int(ap.get("version_id", -1))
+            sha = str(ap.get("version_sha256") or "")
+            if vid in pub_by_id and sha == str(pub_by_id[vid]["version_sha256"]):
+                applied_by_worker.setdefault(wid, {})[vid] = sha
+
+        missing_stage_ack_by_ver: dict[str, list[int]] = {}
+        missing_applied_by_ver: dict[str, list[int]] = {}
+        applied_worker_count_by_ver: dict[str, int] = {}
+        for vid in published_versions:
+            exp_sha = str(pub_by_id[vid]["version_sha256"])
+            miss_stage = [w for w in expected_wids if staged_by_worker.get(w, {}).get(vid) != exp_sha]
+            miss_apply = [w for w in expected_wids if applied_by_worker.get(w, {}).get(vid) != exp_sha]
+            applied_worker_count_by_ver[str(vid)] = len(expected_wids) - len(miss_apply)
+            if miss_stage:
+                missing_stage_ack_by_ver[str(vid)] = miss_stage
+            if miss_apply:
+                missing_applied_by_ver[str(vid)] = miss_apply
+
+        applied_versions = sorted(
+            {vid for w_dict in applied_by_worker.values() for vid in w_dict.keys()}
+        )
+        per_worker_report = {
+            str(w): {
+                "staged_versions": {str(k): v for k, v in sorted(staged_by_worker.get(w, {}).items())},
+                "applied_versions": {str(k): v for k, v in sorted(applied_by_worker.get(w, {}).items())},
+                "decision_counts_by_version": {
+                    str(k): int(v) for k, v in sorted(self._per_worker_version_decisions.get(w, {}).items())
+                },
+            }
+            for w in expected_wids
+        }
+
+        last_pub_id = int(self.updater.published_version_id) if self.updater is not None else 0
+        last_pub_info = pub_by_id.get(last_pub_id)
+        last_published_version = {
+            "version_id": last_pub_id,
+            "version_path": str(last_pub_info["version_path"]) if last_pub_info else None,
+            "version_relpath": (
+                f"online_capability/versions/{Path(last_pub_info['version_path']).name}"
+                if last_pub_info
+                else None
+            ),
+            "version_sha256": str(last_pub_info["version_sha256"]) if last_pub_info else None,
+        }
+
+        # 最后真实生效版本：取在至少一个 worker 上校验 SHA256 后实际生效的最高版本（否则回退至 v000）
+        applied_nonzero = [v for v in applied_versions if v > 0 and v in pub_by_id]
+        if applied_nonzero:
+            last_app_id = max(applied_nonzero)
+        elif 0 in pub_by_id:
+            last_app_id = 0
+        else:
+            last_app_id = last_pub_id
+        last_app_info = pub_by_id.get(last_app_id)
+        last_applied_version = {
+            "version_id": int(last_app_id),
+            "version_path": str(last_app_info["version_path"]) if last_app_info else None,
+            "version_relpath": (
+                f"online_capability/versions/{Path(last_app_info['version_path']).name}"
+                if last_app_info
+                else None
+            ),
+            "version_sha256": str(last_app_info["version_sha256"]) if last_app_info else None,
+            "applied_worker_count": int(applied_worker_count_by_ver.get(str(last_app_id), 0)),
+            "expected_worker_count": len(expected_wids),
+        }
+
+        expected_windows = len(self.trigger_steps)
+        windows_executed = len(self._window_logs)
+        activation_warnings: list[str] = []
+        if windows_executed != expected_windows:
+            activation_warnings.append(f"windows_executed_mismatch:{windows_executed}!={expected_windows}")
+        if missing_stage_ack_by_ver:
+            activation_warnings.append("missing_worker_stage_ack")
+        if missing_applied_by_ver:
+            activation_warnings.append("missing_worker_version_apply")
+        if last_applied_version["version_id"] != last_published_version["version_id"]:
+            activation_warnings.append("last_published_version_not_applied")
+        if last_published_version["version_id"] == 0:
+            activation_warnings.append("model_never_changed_from_v0")
+        if self._td3_targeted_samples_drawn == 0:
+            activation_warnings.append("zero_curriculum_feedback_sampled")
 
         return {
             "experiment": "exp02_regret_curriculum",
             "seed": int(self.seed),
             "trigger_steps": list(self.trigger_steps),
-            "windows_executed": len(self._window_logs),
+            "expected_windows": int(expected_windows),
+            "windows_executed": int(windows_executed),
             "sim_steps": {
                 "max_seed_budget": int(self.max_seed_sim_steps),
                 "total_used": int(self._total_sim_steps_used),
@@ -871,15 +997,28 @@ class RegretCurriculumHook:
                 "final_interval_curriculum_sample_ratio": final_interval_ratio,
             },
             "activation_diagnostics": {
+                "expected_num_envs": len(expected_wids),
+                "expected_windows": int(expected_windows),
+                "windows_executed": int(windows_executed),
+                "windows_complete": bool(windows_executed == expected_windows),
                 "published_versions": published_versions,
                 "applied_versions": applied_versions,
-                "applied_versions_by_worker": applied_by_worker,
+                "applied_worker_count_by_version": applied_worker_count_by_ver,
+                "missing_stage_ack_by_version": missing_stage_ack_by_ver,
+                "missing_applied_by_version": missing_applied_by_ver,
+                "per_worker": per_worker_report,
                 "version_decision_counts": {str(k): int(v) for k, v in sorted(self._version_decision_counts.items())},
                 "worker_stage_ack_count": len(self._worker_stage_ack_log),
                 "worker_version_applied_count": len(self._version_applied_log),
-                "model_changed_from_v0": bool(int(upd_sum.get("published_version_id", 0)) > 0),
+                "model_changed_from_v0": bool(last_pub_id > 0),
                 "curriculum_feedback_sampled": bool(self._td3_targeted_samples_drawn > 0),
-                "all_published_versions_applied": set(published_versions).issubset(set(applied_versions)),
+                "all_workers_staged_all_published": not bool(missing_stage_ack_by_ver),
+                "all_workers_applied_all_published": not bool(missing_applied_by_ver),
+                "last_published_matches_last_applied": bool(
+                    last_applied_version["version_id"] == last_published_version["version_id"]
+                ),
+                "has_activation_or_impl_warning": bool(activation_warnings),
+                "activation_warnings": activation_warnings,
             },
             "wall_seconds": {
                 "rollout_total": float(self._total_rollout_wall_seconds),
@@ -887,20 +1026,10 @@ class RegretCurriculumHook:
                 "windows_total": float(self._total_window_wall_seconds),
             },
             "updater": upd_sum,
-            "last_active_version": {
-                "version_id": int(self.updater.published_version_id) if self.updater is not None else 0,
-                "version_path": (
-                    str(self.updater.published_version_path)
-                    if (self.updater is not None and self.updater.published_version_path is not None)
-                    else None
-                ),
-                "version_relpath": (
-                    f"online_capability/versions/{self.updater.published_version_path.name}"
-                    if (self.updater is not None and self.updater.published_version_path is not None)
-                    else None
-                ),
-                "version_sha256": self.updater.published_version_sha256 if self.updater is not None else None,
-            },
+            "last_published_version": last_published_version,
+            "last_applied_version": last_applied_version,
+            # 部署臂 Arm R 使用训练中最后真实生效的能力版本（保留键名 last_active_version 兼容消费方）
+            "last_active_version": copy.deepcopy(last_applied_version),
             "window_logs_summary": [
                 {
                     "window_idx": w["window_idx"],
@@ -912,6 +1041,7 @@ class RegretCurriculumHook:
                     "opt_first_hop_fail_rate": w["opt_first_hop_fail_rate"],
                     "retest_turned_safe": w["retest_turned_safe"],
                     "retest_turned_worse": w["retest_turned_worse"],
+                    "ordinary_dedup_skipped": w.get("ordinary_dedup_skipped", 0),
                     "sim_steps_used": w["sim_steps"]["window_total_used"],
                     "new_targeted_transitions": w["curriculum_pool"]["new_targeted_transitions"],
                     "accepted": w["capability_update"]["accepted"],

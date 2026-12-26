@@ -6,7 +6,10 @@ import copy
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -828,14 +831,15 @@ class TestExp02RegretCurriculum(unittest.TestCase):
             self.assertEqual(ec1["online_coevolution_config_sha256"], ec2["online_coevolution_config_sha256"])
 
             out_root = base / "out_exp02"
+            mig_root = base / "mig_smoke"
             drive_root = base / "drive_exp02"
 
-            # 2) migration_smoke（验证 v000==F0 与锚点划分）
+            # 2) migration_smoke（独立目录，验证 v000==F0 与锚点划分）
             ms = run_exp02(
                 mode="migration_smoke",
                 input_root=ws["input_root"],
                 input_manifest=ws["input_manifest"],
-                output_root=out_root,
+                output_root=mig_root,
                 seeds=[0],
                 device="cpu",
                 smoke=True,
@@ -962,6 +966,567 @@ class TestExp02RegretCurriculum(unittest.TestCase):
                     resume=True,
                     smoke=True,
                 )
+
+    def test_ordinary_pool_invariant_to_regret_label_and_deduplicates_orig_fork(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            f0_p = base / "f0.pt"
+            f0_sha = _make_synthetic_f0_ckpt(f0_p, seed=13)
+            d1_p = base / "d1.npz"
+            sp_p = base / "splits.json"
+            _make_synthetic_d1_and_splits(d1_p, sp_p, seed=0, n_train_eps=20, legs_per_ep=4)
+            online_cfg, _, _ = load_online_coevolution_config()
+
+            cfg = make_dynamic_patrol_task(num_waypoints=4, max_steps=10)
+            env = build_env(cfg, "closed")
+            try:
+                env.reset(seed=105)
+                enc = create_encoder(env, {"profile": "local_goal"})
+                agent = Agent(enc.state_dim, 2, {"batch_size": 16, "buffer_size": 512}, "cpu", seed=0)
+                snap = env.export_decision_snapshot()
+                snap["step_count"] = 2
+                snap["env_params"]["max_steps"] = 10
+            finally:
+                env.close()
+
+            def _make_hook() -> RegretCurriculumHook:
+                return RegretCurriculumHook(
+                    seed=0,
+                    f0_path=f0_p,
+                    d1_npz_path=d1_p,
+                    splits_json_path=sp_p,
+                    online_cfg=online_cfg,
+                    device="cpu",
+                    expected_f0_sha256=f0_sha,
+                    trigger_steps_override=[100],
+                    window_sim_step_budget_override=200,
+                    targeted_budget_cap_override=100,
+                    max_updates_per_window_override=2,
+                    max_rollout_steps_per_leg_override=10,
+                )
+
+            hook_plain = _make_hook()
+            hook_regret = _make_hook()
+            bottleneck_seqs = {2, 4, 5, 9}
+            for seq in range(1, 13):
+                ord_elig = (seq % 4 == 0)
+                base_ev = {
+                    "worker_id": 0,
+                    "worker_seed": 5000,
+                    "episode_idx": 1,
+                    "decision_seq": seq,
+                    "episode_step": 0,
+                    "is_reset": seq == 1,
+                    "ordinary_sample_eligible": ord_elig,
+                    "target_index": 0,
+                    "trace_item": {
+                        "chosen": 0,
+                        "opt_first_hop": 1,
+                        "regret": 3.5,
+                        "predictor_version": 0,
+                        "bottlenecks": [{"from_wp": -2, "to_wp": 1, "p_coll": 0.30, "regret": 3.5}],
+                    },
+                }
+                ev_plain = copy.deepcopy(base_ev)
+                ev_plain["is_regret_bottleneck"] = False
+                if ord_elig:
+                    ev_plain["env_snapshot"] = copy.deepcopy(snap)
+
+                ev_reg = copy.deepcopy(base_ev)
+                is_bn = seq in bottleneck_seqs
+                ev_reg["is_regret_bottleneck"] = is_bn
+                if ord_elig or is_bn:
+                    ev_reg["env_snapshot"] = copy.deepcopy(snap)
+
+                hook_plain._ingest_decision_event(ev_plain, global_step=seq * 8)
+                hook_regret._ingest_decision_event(ev_reg, global_step=seq * 8)
+
+            # 切换瓶颈标签时，普通采样池条目必须严格完全一致（仅 seq=4, 8, 12）
+            plain_keys = [(x["decision_seq"], x["mother_episode_id"], x["target_index"]) for x in hook_plain._window_ordinary_snapshots]
+            reg_keys = [(x["decision_seq"], x["mother_episode_id"], x["target_index"]) for x in hook_regret._window_ordinary_snapshots]
+            self.assertEqual(plain_keys, [(4, 9_000_000_001, 0), (8, 9_000_000_001, 0), (12, 9_000_000_001, 0)])
+            self.assertEqual(plain_keys, reg_keys)
+
+            # 同窗内 seq=4 的原首跳在 Step B 已作为配对分叉执行过 -> Step C 普通池必须去重跳过（ordinary_dedup_skipped == 1）
+            # 将 seq=4 设为最高遗憾确保其在 Step B 被执行
+            for c in hook_regret._window_regret_candidates:
+                if c["decision_seq"] == 4:
+                    c["regret"] = 99.0
+
+            class _FakeVec:
+                num_envs = 2
+                init_decision_events = []
+
+                def stage_residual_version(self, residual_path, *, version_id, residual_sha256):
+                    return [
+                        {"worker_id": i, "version_id": int(version_id), "version_sha256": str(residual_sha256)}
+                        for i in range(2)
+                    ]
+
+            fake_vec = _FakeVec()
+            rdir = base / "dedup_run"
+            hook_regret.on_training_start(
+                start_step=50,
+                run_dir=rdir,
+                agent=agent,
+                encoder=enc,
+                vec_env=fake_vec,
+                learning_reward_cfg=None,
+                augment_reward=False,
+            )
+            w1 = hook_regret.on_window(step=100, agent=agent, vec_env=fake_vec, encoder=enc, run_dir=rdir)
+            self.assertEqual(w1["ordinary_dedup_skipped"], 1)
+            self.assertEqual(w1["ordinary_attempted"], 2)  # 仅 seq=8 与 seq=12
+
+    def test_fork_initial_obs_and_rollout_exact_parity_at_reset_and_midleg_switch(self) -> None:
+        # 1) Codex 复现用例：reset(seed=5002), num_waypoints=8, max_steps=2000，含真实 rollout 首观测与后续步精确一致
+        cfg = make_dynamic_patrol_task(num_waypoints=8, max_steps=2000)
+        env = build_env(cfg, "closed")
+        try:
+            obs0_main, _ = env.reset(seed=5002)
+            enc = create_encoder(env, {"profile": "local_goal"})
+            agent = Agent(enc.state_dim, 2, {"batch_size": 16, "buffer_size": 512}, "cpu", seed=0)
+
+            orig_tgt = int(env._target_index)
+            other_tgt = next(i for i in range(8) if i != orig_tgt)
+            rng_before = copy.deepcopy(env._sensor_rng.bit_generator.state)
+            snap = env.export_decision_snapshot()
+
+            # 同目标恢复：首观测（含障碍噪声）与传感 RNG 必须逐位等价（max_diff == 0.0）
+            fork_same = USVEnv.from_decision_snapshot(snap, forced_target_index=orig_tgt)
+            try:
+                obs0_fork = fork_same.get_snapshot_initial_observation()
+                np.testing.assert_allclose(obs0_fork["obstacles"], obs0_main["obstacles"], atol=0.0, rtol=0.0)
+                np.testing.assert_allclose(obs0_fork["target"], obs0_main["target"], atol=0.0, rtol=0.0)
+                self.assertEqual(fork_same._sensor_rng.bit_generator.state, rng_before)
+            finally:
+                fork_same.close()
+
+            # 异目标重定向：仅 target 变化，obstacles 噪声与 _sensor_rng 仍与主环境/同目标逐位一致
+            fork_alt = USVEnv.from_decision_snapshot(snap, forced_target_index=other_tgt)
+            try:
+                obs0_alt = fork_alt.get_snapshot_initial_observation()
+                np.testing.assert_allclose(obs0_alt["obstacles"], obs0_main["obstacles"], atol=0.0, rtol=0.0)
+                self.assertEqual(fork_alt._sensor_rng.bit_generator.state, rng_before)
+                expected_alt_target = (
+                    (env.waypoints[other_tgt] - env.robot.position) @ env.robot.rotation()
+                ).astype(np.float32)
+                np.testing.assert_allclose(obs0_alt["target"], expected_alt_target, atol=1e-6)
+            finally:
+                fork_alt.close()
+
+            # 真实 rollout_deterministic_leg 跑 8 步，主环境完全不受污染，且随后直接步进主环境逐转移一致
+            roll = rollout_deterministic_leg(
+                snap,
+                forced_target_index=orig_tgt,
+                agent=agent,
+                encoder=enc,
+                step_budget=8,
+                max_rollout_steps_per_leg=20,
+                collect_transitions=True,
+                mother_episode_id=9_000_000_002,
+            )
+            self.assertEqual(env._sensor_rng.bit_generator.state, rng_before)
+            self.assertEqual(env.step_count, 0)
+            self.assertEqual(len(roll["transitions"]), 8)
+
+            cur_obs = obs0_main
+            for step_i, tr in enumerate(roll["transitions"]):
+                st_main = enc(cur_obs)
+                np.testing.assert_allclose(tr["state"], st_main, atol=1e-7)
+                act_main = agent.act(st_main, deterministic=True)
+                np.testing.assert_allclose(tr["action"], act_main, atol=1e-7)
+                next_obs_main, rew_main, term_main, trunc_main, _ = env.step(act_main)
+                self.assertAlmostEqual(tr["reward"], float(rew_main), places=7)
+                self.assertEqual((tr["terminated"], tr["truncated"]), (bool(term_main), bool(trunc_main)))
+                np.testing.assert_allclose(tr["next_state"], enc(next_obs_main), atol=1e-7)
+                cur_obs = next_obs_main
+        finally:
+            env.close()
+
+        # 2) 航中到点切换目标边界测试：WP0 置于前方使 USV 在航中子步到达并切换到 WP1，随后核对分叉与主环境逐转移一致
+        mid_env = USVEnv(
+            map_size=(200.0, 200.0),
+            start=(50.0, 50.0),
+            goal=(50.0, 50.0),
+            closed_loop=True,
+            waypoints=[(55.0, 50.0), (120.0, 55.0), (80.0, 120.0)],
+            obstacles=[(65.0, 56.0, 4.0), (90.0, 60.0, 4.0)],
+            vortices=[],
+            background_current=(0.15, 0.05),
+            target_selection="nearest_on_reach",
+            initial_heading=0.0,
+            perception_noise=True,
+            max_steps=100,
+        )
+        try:
+            obs_m, _ = mid_env.reset(seed=321)
+            enc_m = create_encoder(mid_env, {"profile": "local_goal"})
+            agent_m = Agent(enc_m.state_dim, 2, {"batch_size": 16, "buffer_size": 512}, "cpu", seed=1)
+            switched = False
+            for _ in range(30):
+                prev_t = int(mid_env._target_index)
+                obs_m, _, term_m, trunc_m, _ = mid_env.step(np.array([1.0, 1.0], dtype=np.float32))
+                if int(mid_env._target_index) != prev_t and int(mid_env.visited[0]) == 1:
+                    switched = True
+                    break
+                if term_m or trunc_m:
+                    break
+            self.assertTrue(switched, "航中必须触发到达 WP0 并切换到新目标")
+
+            rng_sw = copy.deepcopy(mid_env._sensor_rng.bit_generator.state)
+            snap_sw = mid_env.export_decision_snapshot()
+            roll_sw = rollout_deterministic_leg(
+                snap_sw,
+                forced_target_index=int(mid_env._target_index),
+                agent=agent_m,
+                encoder=enc_m,
+                step_budget=6,
+                max_rollout_steps_per_leg=20,
+                collect_transitions=True,
+                mother_episode_id=9_000_000_003,
+            )
+            self.assertEqual(mid_env._sensor_rng.bit_generator.state, rng_sw)
+            cur_o = obs_m
+            for tr in roll_sw["transitions"]:
+                st_m = enc_m(cur_o)
+                np.testing.assert_allclose(tr["state"], st_m, atol=1e-7)
+                act_m = agent_m.act(st_m, deterministic=True)
+                np.testing.assert_allclose(tr["action"], act_m, atol=1e-7)
+                cur_o, rw_m, tm_m, tc_m, _ = mid_env.step(act_m)
+                self.assertAlmostEqual(tr["reward"], float(rw_m), places=7)
+                np.testing.assert_allclose(tr["next_state"], enc_m(cur_o), atol=1e-7)
+        finally:
+            mid_env.close()
+
+    def test_incomplete_branch_and_missing_manifest_never_delete_or_overwrite_existing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = _make_fake_exp02_workspace(base, seeds=[0, 1])
+            out_root = base / "out_guard"
+            drive_root = base / "drive_guard"
+
+            # 先正常完成 seed 0
+            run_exp02(
+                mode="all",
+                input_root=ws["input_root"],
+                input_manifest=ws["input_manifest"],
+                output_root=out_root,
+                run_id="guard_s0",
+                seeds=[0],
+                device="cpu",
+                drive_sync_dir=drive_root,
+                smoke=True,
+            )
+
+            # 1) 在 seed 1 放入未完成分支（有哨兵日志与快照，但缺 branch_r_done.json）-> --resume 必须拒绝且哨兵哈希不变
+            b1_dir = out_root / "train/branch_r_1m/TD3/pi1_finetune/branch_r_1m_s1/closed/seed_1"
+            sentinel_p = b1_dir / "snapshots" / "step_000000032" / "sentinel.txt"
+            sentinel_p.parent.mkdir(parents=True, exist_ok=True)
+            sentinel_p.write_text("DO_NOT_DELETE_IN_PROGRESS_STATE\n", encoding="utf-8")
+            sentinel_sha = sha256_file(sentinel_p)
+
+            with self.assertRaises(FileExistsError):
+                run_exp02(
+                    mode="train",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=out_root,
+                    run_id="guard_s1_resume",
+                    seeds=[1],
+                    device="cpu",
+                    drive_sync_dir=drive_root,
+                    resume=True,
+                    smoke=True,
+                )
+            self.assertTrue(sentinel_p.is_file())
+            self.assertEqual(sha256_file(sentinel_p), sentinel_sha)
+
+            # 2) 非空目录缺少 exp02_manifest.json -> resume=True 报 FileNotFoundError，resume=False 报 FileExistsError，哨兵不变
+            orphan_root = base / "orphan_dir"
+            orphan_sent = orphan_root / "existing_log.txt"
+            orphan_sent.parent.mkdir(parents=True, exist_ok=True)
+            orphan_sent.write_text("ORPHAN_RUN_DATA\n", encoding="utf-8")
+            orphan_sha = sha256_file(orphan_sent)
+
+            with self.assertRaises(FileNotFoundError):
+                run_exp02(
+                    mode="train",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=orphan_root,
+                    run_id="orphan_resume",
+                    seeds=[0],
+                    device="cpu",
+                    resume=True,
+                    smoke=True,
+                )
+            self.assertEqual(sha256_file(orphan_sent), orphan_sha)
+
+            with self.assertRaises(FileExistsError):
+                run_exp02(
+                    mode="train",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=orphan_root,
+                    run_id="orphan_fresh",
+                    seeds=[0],
+                    device="cpu",
+                    resume=False,
+                    smoke=True,
+                )
+            self.assertEqual(sha256_file(orphan_sent), orphan_sha)
+            self.assertFalse((orphan_root / "exp02_manifest.json").exists())
+
+            # 3) Drive 目录已有文件且未传 --resume -> 必须拒绝覆盖 Drive
+            fresh_local = base / "fresh_local"
+            drive_sent = drive_root / "exp02_manifest.json"
+            drive_sent_sha = sha256_file(drive_sent)
+            with self.assertRaises(FileExistsError):
+                run_exp02(
+                    mode="train",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=fresh_local,
+                    run_id="fresh_collide_drive",
+                    seeds=[0],
+                    device="cpu",
+                    drive_sync_dir=drive_root,
+                    resume=False,
+                    smoke=True,
+                )
+            self.assertEqual(sha256_file(drive_sent), drive_sent_sha)
+
+    def test_cross_exp01_readonly_r_minus_f_contract_and_mismatch_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = _make_fake_exp02_workspace(base, seeds=[0])
+            out_r = base / "out_exp02"
+            run_exp02(
+                mode="all",
+                input_root=ws["input_root"],
+                input_manifest=ws["input_manifest"],
+                output_root=out_r,
+                run_id="r_s0",
+                seeds=[0],
+                device="cpu",
+                smoke=True,
+            )
+
+            # 按已批准实验 1（ccd52111）真实目录契约构造最小只读夹具：branch_fixed_s0 + eval/group_f/seed_0
+            exp02_mf = json.loads((out_r / "exp02_manifest.json").read_text(encoding="utf-8"))
+            f0_sha = exp02_mf["upstream"]["f0_sha256"]
+            exp01_root = base / "exp01_ccd5211_fixture"
+            exp01_root.mkdir(parents=True, exist_ok=True)
+            e1_mf = {
+                "experiment_id": "exp01_frozen_attribution",
+                "physics_version": exp02_mf["physics_version"],
+                "upstream": {"f0_sha256": f0_sha},
+                "scene_bindings": exp02_mf["scene_bindings"],
+            }
+            e1_mf_p = exp01_root / "exp01_manifest.json"
+            atomic_write_json(e1_mf_p, e1_mf)
+            e1_mf_sha = sha256_file(e1_mf_p)
+            atomic_write_text(exp01_root / "exp01_manifest.sha256", f"{e1_mf_sha}  exp01_manifest.json\n")
+
+            # 复用 Arm R 的合法 episodes 结构造 Arm F 夹具（仅改为 F 臂与不同控制权重 SHA）
+            ctrl_f_sha = "a" * 64
+            bd_dir = exp01_root / "train/branch_fixed_1m/TD3/pi1_finetune/branch_fixed_s0/closed/seed_0"
+            bd_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                bd_dir / "branch_fixed_done.json",
+                {
+                    "manifest_sha256": e1_mf_sha,
+                    "seed": 0,
+                    "latest_ckpt_sha256": ctrl_f_sha,
+                    "decision_model_sha256": f0_sha,
+                    "actual_new_env_steps": int(exp02_mf["hyperparams"]["total_steps"]),
+                    "actual_critic_updates": int(exp02_mf["hyperparams"]["expected_total_critic_updates"]),
+                },
+            )
+            ev_f = exp01_root / "eval/group_f/seed_0"
+            shutil.copytree(out_r / "eval/arm_R/seed_0/iid_confirm_320", ev_f / "iid_confirm_320")
+            shutil.copytree(out_r / "eval/arm_R/seed_0/continual_dynamic", ev_f / "continual_dynamic")
+            atomic_write_json(
+                ev_f / "eval_meta.json",
+                {
+                    "arm": "F",
+                    "seed": 0,
+                    "manifest_sha256": e1_mf_sha,
+                    "safestep_enabled": False,
+                    "controller_ckpt_sha256": ctrl_f_sha,
+                    "capability_ckpt_sha256": f0_sha,
+                    "iid_episodes_sha256": sha256_file(ev_f / "iid_confirm_320/episodes.json"),
+                    "continual_episodes_sha256": sha256_file(ev_f / "continual_dynamic/episodes.json"),
+                },
+            )
+
+            # 1) 正常只读配对 R - F 必须成功且零模型加载
+            with mock.patch.object(
+                eval_ablation_mod,
+                "load_checkpoint",
+                side_effect=AssertionError("跨实验 aggregate 严禁加载模型"),
+            ):
+                agg = run_exp02(
+                    mode="aggregate",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=out_r,
+                    run_id="agg_r_minus_f",
+                    seeds=[0],
+                    device="cpu",
+                    local_exp01_root=exp01_root,
+                    smoke=True,
+                )
+            self.assertIn("F", agg["arms_summary"])
+            self.assertIn("R_minus_F", agg["paired_comparisons"])
+            self.assertEqual(agg["external_bindings"]["exp01_arm_F"]["exp01_manifest_sha256"], e1_mf_sha)
+
+            # 2) 负例：篡改 branch_fixed_done.json 的 latest_ckpt_sha256 -> 必须报错
+            bad_bd = json.loads((bd_dir / "branch_fixed_done.json").read_text(encoding="utf-8"))
+            bad_bd["latest_ckpt_sha256"] = "b" * 64
+            atomic_write_json(bd_dir / "branch_fixed_done.json", bad_bd)
+            with self.assertRaises(RuntimeError):
+                run_exp02(
+                    mode="aggregate",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=out_r,
+                    run_id="agg_r_minus_f_bad_sha",
+                    seeds=[0],
+                    device="cpu",
+                    local_exp01_root=exp01_root,
+                    smoke=True,
+                )
+
+    def test_activation_diagnostics_per_worker_missing_ack_and_missing_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            f0_p = base / "f0.pt"
+            f0_sha = _make_synthetic_f0_ckpt(f0_p, seed=21)
+            d1_p = base / "d1.npz"
+            sp_p = base / "splits.json"
+            _make_synthetic_d1_and_splits(d1_p, sp_p, seed=0, n_train_eps=20, legs_per_ep=4)
+            online_cfg, _, _ = load_online_coevolution_config()
+            hook = RegretCurriculumHook(
+                seed=0,
+                f0_path=f0_p,
+                d1_npz_path=d1_p,
+                splits_json_path=sp_p,
+                online_cfg=online_cfg,
+                device="cpu",
+                expected_f0_sha256=f0_sha,
+            )
+            hook._num_envs = 2
+            hook.updater = OnlineCapabilityUpdater(
+                f0_path=f0_p,
+                d1_npz_path=d1_p,
+                splits_json_path=sp_p,
+                online_cfg=online_cfg,
+                seed=0,
+                device="cpu",
+                versions_dir=base / "vers",
+                expected_f0_sha256=f0_sha,
+            )
+            v0_sha = str(hook.updater.published_version_sha256)
+            _, v1_sha = hook.updater._publish_version_file(
+                version_id=1, trigger_step=550000, window_idx=1, p95_delta_ucb=0.001, note="t1"
+            )
+            _, v2_sha = hook.updater._publish_version_file(
+                version_id=2, trigger_step=600000, window_idx=2, p95_delta_ucb=0.001, note="t2"
+            )
+            # 模拟：worker 0 收到 v0/v1/v2 回执并应用了 v0/v1；worker 1 漏收 v2 回执且未应用 v1/v2
+            hook._worker_stage_ack_log = [
+                {"worker_id": 0, "version_id": 0, "version_sha256": v0_sha},
+                {"worker_id": 1, "version_id": 0, "version_sha256": v0_sha},
+                {"worker_id": 0, "version_id": 1, "version_sha256": v1_sha},
+                {"worker_id": 1, "version_id": 1, "version_sha256": v1_sha},
+                {"worker_id": 0, "version_id": 2, "version_sha256": v2_sha},
+            ]
+            hook._version_applied_log = [
+                {"worker_id": 0, "version_id": 0, "version_sha256": v0_sha},
+                {"worker_id": 1, "version_id": 0, "version_sha256": v0_sha},
+                {"worker_id": 0, "version_id": 1, "version_sha256": v1_sha},
+            ]
+            s = hook.summary()
+            ad = s["activation_diagnostics"]
+            # 必须精准捕获单 worker 漏回执与漏生效，且区分 last_published(v2) 与 last_applied(v1)
+            self.assertFalse(ad["all_workers_staged_all_published"])
+            self.assertFalse(ad["all_workers_applied_all_published"])
+            self.assertEqual(ad["missing_stage_ack_by_version"], {"2": [1]})
+            self.assertEqual(ad["missing_applied_by_version"], {"1": [1], "2": [0, 1]})
+            self.assertTrue(ad["has_activation_or_impl_warning"])
+            self.assertIn("missing_worker_stage_ack", ad["activation_warnings"])
+            self.assertIn("missing_worker_version_apply", ad["activation_warnings"])
+            self.assertIn("last_published_version_not_applied", ad["activation_warnings"])
+            self.assertIn("zero_curriculum_feedback_sampled", ad["activation_warnings"])
+            self.assertEqual(s["last_published_version"]["version_id"], 2)
+            self.assertEqual(s["last_applied_version"]["version_id"], 1)
+            self.assertEqual(s["last_active_version"]["version_id"], 1)
+            self.assertEqual(s["last_applied_version"]["applied_worker_count"], 1)
+            self.assertEqual(s["last_applied_version"]["expected_worker_count"], 2)
+
+    def test_colab_launcher_outer_command_smoke_with_export_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            run_dir = base / "_launchers" / "test_exp02_export"
+            drive_st = base / "drive_status"
+            cmd = [
+                sys.executable,
+                "-m",
+                "experiments.coevo_benchmark.colab_launcher",
+                "launch",
+                "--run-dir",
+                str(run_dir),
+                "--run-id",
+                "test_exp02_export",
+                "--cwd",
+                str(Path.cwd()),
+                "--drive-status-dir",
+                str(drive_st),
+                "--sync-interval-s",
+                "300",
+                "--",
+                sys.executable,
+                "-u",
+                "-m",
+                "experiments.coevo_benchmark.run_exp02_regret_curriculum",
+                "--mode",
+                "export_config",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            meta = json.loads(res.stdout)
+            self.assertEqual(meta["run_id"], "test_exp02_export")
+            # 等待无害 export_config 子进程退出并校验输出有效 JSON
+            deadline = time.time() + 15.0
+            st_obj = None
+            while time.time() < deadline:
+                st_res = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "experiments.coevo_benchmark.colab_launcher",
+                        "status",
+                        "--run-dir",
+                        str(run_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                st_obj = json.loads(st_res.stdout)
+                if not st_obj.get("alive") and st_obj.get("exit_code") is not None:
+                    break
+                time.sleep(0.3)
+            self.assertIsNotNone(st_obj)
+            self.assertEqual(st_obj["exit_code"], 0)
+            out_json = json.loads((run_dir / "runner.log").read_text(encoding="utf-8"))
+            self.assertEqual(out_json["mode"], "export_config")
+            self.assertEqual(
+                out_json["config_sha256"],
+                "61aeb558c97779320a4e8a6f1e788e2d9306c452e0ed6a4e715182a3a0f87f67",
+            )
+            self.assertTrue((drive_st / "live_status.json").is_file() or any(drive_st.glob("*.json")))
 
 
 if __name__ == "__main__":

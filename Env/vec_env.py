@@ -143,10 +143,14 @@ def _worker_loop(
         tr = copy.deepcopy(trace[-1])
         decision_seq += 1
         is_regret_bn = _is_direct_regret_bottleneck(tr)
-        want_snap = bool(
+        # 普通采样资格严格仅由固定预设步距 decision_seq % snapshot_sample_every == 0 决定，
+        # 与是否命中遗憾瓶颈完全解耦，保证 R（实验 2）与 P（实验 3）共享同一普通采样流。
+        ordinary_eligible = bool(
             capture_decision_snapshots
-            and (is_regret_bn or (snapshot_sample_every > 0 and (decision_seq % int(snapshot_sample_every) == 0)))
+            and snapshot_sample_every > 0
+            and (decision_seq % int(snapshot_sample_every) == 0)
         )
+        want_snap = bool(capture_decision_snapshots and (is_regret_bn or ordinary_eligible))
         ev: dict[str, Any] = {
             "worker_id": int(worker_id),
             "worker_seed": int(worker_seed),
@@ -155,6 +159,7 @@ def _worker_loop(
             "episode_step": int(env.step_count),
             "is_reset": bool(is_reset),
             "is_regret_bottleneck": bool(is_regret_bn),
+            "ordinary_sample_eligible": bool(ordinary_eligible),
             "trace_item": tr,
             "target_index": int(env._target_index),
         }
