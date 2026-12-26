@@ -189,7 +189,8 @@ def _verify_worker_decision_provenance(worker_provenance, decision):
 
 
 def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
-          save_resume_state=False, resume_from=None):
+          save_resume_state=False, resume_from=None, resume_path_mapper=None,
+          diagnostic_snapshot_every=None, snapshot_callback=None):
     """共用单次训练循环；实验差异由阶段、观测和验证套件表达。"""
     config = copy.deepcopy(config)
     config["evaluation"] = resolve_selection_reference(config["evaluation"], pretrained=pretrained)
@@ -267,7 +268,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
     resume_rng_payload = None
     start_step = 0
     if resume_from is not None:
-        resume_run_dir = project_path(resume_from).resolve()
+        resume_from_path = project_path(resume_from)
+        if resume_from_path.is_symlink():
+            raise RuntimeError(f"续训来源目录不得为符号链接：{resume_from_path}")
+        resume_run_dir = resume_from_path.resolve()
         resume_state_dir = resume_run_dir / "resume_state"
         trainer_state_path = resume_state_dir / "trainer_state.pt"
         if resume_state_dir.is_symlink() or trainer_state_path.is_symlink() or not trainer_state_path.is_file():
@@ -275,10 +279,42 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
         rstate = torch.load(trainer_state_path, map_location="cpu", weights_only=True)
         if int(rstate.get("format_version", -1)) != 1:
             raise ValueError(f"不支持的续训状态版本：{rstate.get('format_version')!r}")
-        expected_local_ckpt = (resume_run_dir / "models" / "latest.pt").resolve()
-        ckpt_path = Path(str(rstate["checkpoint_path"]))
-        if ckpt_path.is_symlink() or not ckpt_path.is_file():
-            raise FileNotFoundError(f"续训检查点不存在或为符号链接：{ckpt_path}")
+        expected_local_ckpt = resume_run_dir / "models" / "latest.pt"
+        if (resume_run_dir / "models").is_symlink() or expected_local_ckpt.is_symlink():
+            raise RuntimeError(f"续训检查点路径包含非法符号链接：{expected_local_ckpt}")
+        expected_local_ckpt = expected_local_ckpt.resolve()
+        raw_ckpt_str = str(rstate["checkpoint_path"])
+        migration_audit = None
+        if resume_path_mapper is not None:
+            from experiments.coevo_benchmark.input_migration import RestrictedPathMapper
+
+            mapper = RestrictedPathMapper.from_dict(resume_path_mapper)
+            ts_rel = trainer_state_path.resolve().relative_to(mapper.mapped_root).as_posix()
+            mapper.resolve_relpath(ts_rel, expect_file=True, verify_hash=True)
+            expected_ckpt_rel = resume_path_mapper.get("expected_checkpoint_relpath")
+            if expected_ckpt_rel is None:
+                expected_ckpt_rel = expected_local_ckpt.relative_to(mapper.mapped_root).as_posix()
+            ckpt_path = mapper.map_path(
+                raw_ckpt_str,
+                expected_relpath=expected_ckpt_rel,
+                expect_file=True,
+                verify_hash=True,
+            )
+            migration_audit = {
+                "original_checkpoint_path": raw_ckpt_str,
+                "mapped_checkpoint_path": str(ckpt_path),
+                "expected_checkpoint_relpath": expected_ckpt_rel,
+                "trainer_state_relpath": ts_rel,
+                "original_root": mapper.original_root.as_posix(),
+                "mapped_root": str(mapper.mapped_root),
+                "input_id": mapper.input_id,
+                "manifest_sha256": mapper.manifest_sha256,
+            }
+        else:
+            mapper = None
+            ckpt_path = Path(raw_ckpt_str)
+            if ckpt_path.is_symlink() or not ckpt_path.is_file():
+                raise FileNotFoundError(f"续训检查点不存在或为符号链接：{ckpt_path}")
         if ckpt_path.resolve() != expected_local_ckpt:
             raise RuntimeError(
                 f"续训检查点必须位于来源目录内的 models/latest.pt：{ckpt_path.resolve()} != {expected_local_ckpt}"
@@ -290,6 +326,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             buf_path = resume_state_dir / str(agent_state["buffer_file"])
             if buf_path.is_symlink() or not buf_path.is_file():
                 raise FileNotFoundError(f"续训回放池文件不存在或为符号链接：{buf_path}")
+            if mapper is not None:
+                buf_rel = buf_path.resolve().relative_to(mapper.mapped_root).as_posix()
+                mapper.resolve_relpath(buf_rel, expect_file=True, verify_hash=True)
+                migration_audit["buffer_relpath"] = buf_rel
             if _sha256_file(buf_path) != str(rstate["buffer_npz_sha256"]):
                 raise RuntimeError(f"续训回放池 SHA256 校验失败：{buf_path}")
         expected_algo_cfg = copy.deepcopy(agent.config)
@@ -350,6 +390,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             "resumed_buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
             "env_base_seed": int(settings.get("env_seed_override", seed)),
         }
+        if migration_audit is not None:
+            resume_source["path_migration"] = migration_audit
         resume_rng_payload = rstate
     elif pretrained is not None:
         if name == "pi1_capability_tour_coevo":
@@ -510,12 +552,108 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             random.setstate(_decode_py_rng_state(resume_rng_payload["py_rng_state"]))
             np.random.set_state(_decode_np_rng_state(resume_rng_payload["np_rng_state"]))
             torch.random.set_rng_state(resume_rng_payload["torch_cpu_rng_state"].clone())
-            if (
-                device.type == "cuda"
-                and torch.cuda.is_available()
-                and resume_rng_payload.get("torch_cuda_rng_state") is not None
-            ):
-                torch.cuda.set_rng_state(resume_rng_payload["torch_cuda_rng_state"].clone(), device=device)
+            if device.type == "cuda":
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA 续训要求可用 CUDA 设备，当前不可用")
+                cuda_rng_state = resume_rng_payload.get("torch_cuda_rng_state")
+                if cuda_rng_state is None:
+                    raise RuntimeError("CUDA 续训缺少 torch_cuda_rng_state，禁止静默重置 RNG")
+                try:
+                    torch.cuda.set_rng_state(cuda_rng_state.clone(), device=device)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"CUDA RNG 状态恢复失败（禁止静默重置，请先排查 PyTorch/CUDA 兼容性）：{exc}"
+                    ) from exc
+
+        snap_every = int(diagnostic_snapshot_every) if diagnostic_snapshot_every else 0
+        if diagnostic_snapshot_every is not None and snap_every <= 0:
+            raise ValueError(f"diagnostic_snapshot_every 必须为正整数：{diagnostic_snapshot_every}")
+        saved_snapshot_dirs = []
+
+        def _save_diagnostic_snapshot(snap_step):
+            """每 N 步原子落盘诊断快照（含完整权重、回放与 RNG，显式标明中途精确续跑边界）。"""
+            import os as _os
+            import shutil as _shutil
+
+            snaps_root = run_dir / "snapshots"
+            snaps_root.mkdir(parents=True, exist_ok=True)
+            final_dir = snaps_root / f"step_{int(snap_step):09d}"
+            tmp_dir = snaps_root / f".step_{int(snap_step):09d}.tmp_{_os.getpid()}"
+            if tmp_dir.exists():
+                _shutil.rmtree(tmp_dir)
+            try:
+                (tmp_dir / "models").mkdir(parents=True, exist_ok=True)
+                snap_ckpt = tmp_dir / "models" / "latest.pt"
+                agent.save(snap_ckpt, metadata(snap_step))
+                snap_rstate_dir = tmp_dir / "resume_state"
+                snap_agent_state = agent.save_training_state(snap_rstate_dir)
+                snap_buf_sha = (
+                    _sha256_file(snap_rstate_dir / str(snap_agent_state["buffer_file"]))
+                    if bool(snap_agent_state.get("has_buffer", False))
+                    else None
+                )
+                snap_ckpt_sha = _sha256_file(snap_ckpt)
+                snap_tstate = {
+                    "format_version": 1,
+                    "step": int(snap_step),
+                    "update_count": int(agent.update_count),
+                    "checkpoint_path": str((final_dir / "models" / "latest.pt").resolve()),
+                    "checkpoint_sha256": snap_ckpt_sha,
+                    "buffer_npz_sha256": snap_buf_sha,
+                    "agent_state": snap_agent_state,
+                    "trainer_exploration_rng_state": copy.deepcopy(exploration_rng.bit_generator.state),
+                    "completed_episodes": int(completed_episodes),
+                    "collision_episodes": int(collision_episodes),
+                    "last_validated_step": int(last_validated_step),
+                    "source_checkpoint": copy.deepcopy(source_checkpoint),
+                    "source_steps": int(source_steps),
+                    "stage_history": copy.deepcopy(stage_history),
+                    "current_stage": int(schedule.current_stage),
+                    "pending_stage": schedule.pending_stage,
+                    "stage_started_step": int(schedule.stage_started_step),
+                    "py_rng_state": _encode_py_rng_state(random.getstate()),
+                    "np_rng_state": _encode_np_rng_state(np.random.get_state()),
+                    "torch_cpu_rng_state": torch.random.get_rng_state().clone(),
+                    "torch_cuda_rng_state": (
+                        torch.cuda.get_rng_state(device=device).clone()
+                        if device.type == "cuda" and torch.cuda.is_available()
+                        else None
+                    ),
+                }
+                snap_tstate_path = snap_rstate_dir / "trainer_state.pt"
+                torch.save(snap_tstate, snap_tstate_path)
+                snap_tstate_sha = _sha256_file(snap_tstate_path)
+                snap_manifest = {
+                    "step": int(snap_step),
+                    "update_count": int(agent.update_count),
+                    "buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
+                    "completed_episodes": int(completed_episodes),
+                    "collision_episodes": int(collision_episodes),
+                    "exact_midrun_resume_supported": False,
+                    "exact_midrun_resume_reason": "未序列化并行子进程 USVEnv/selector 中途运行态；若运行态丢失须按协议从已验证 500k 分叉点以新 run_id 重跑，不拼接训练。",
+                    "fallback_restart_anchor": "shared_500k" if resume_source is not None else None,
+                    "latest_ckpt_sha256": snap_ckpt_sha,
+                    "trainer_state_sha256": snap_tstate_sha,
+                    "buffer_npz_sha256": snap_buf_sha,
+                    "worker_provenance": copy.deepcopy(worker_provenance),
+                    "snapshot_dir": str(final_dir.resolve()),
+                }
+                write_json(tmp_dir / "snapshot_manifest.json", snap_manifest)
+                if final_dir.exists():
+                    _shutil.rmtree(final_dir)
+                _os.replace(tmp_dir, final_dir)
+                saved_snapshot_dirs.append(final_dir)
+                if snapshot_callback is not None:
+                    snapshot_callback(snap_manifest)
+                # 新快照验证并回调后，本地仅保留最近 2 份完整诊断快照以控制磁盘占用
+                while len(saved_snapshot_dirs) > 2:
+                    old_snap = saved_snapshot_dirs.pop(0)
+                    if old_snap.exists() and old_snap != final_dir:
+                        _shutil.rmtree(old_snap, ignore_errors=True)
+            except Exception:
+                if tmp_dir.exists():
+                    _shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
 
         if num_envs == 1:
             obs, _ = env.reset(seed=env_base_seed)
@@ -583,6 +721,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                     window.flush(writer, step)
                 if step % frequency == 0:
                     validate(step)
+                if snap_every > 0 and step < total_steps and step % snap_every == 0:
+                    _save_diagnostic_snapshot(step)
                 if schedule.consider_step(step, total_steps):
                     print(f"步数课程达标：step={step}，将在当前回合结束后进入 stage={schedule.pending_stage}", flush=True)
                 if done and step < total_steps:
@@ -623,6 +763,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             pending_updates = 0
             last_log_bucket = start_step // interval
             last_val_bucket = start_step // frequency
+            last_snap_bucket = (start_step // snap_every) if snap_every > 0 else 0
             while step < total_steps:
                 prev_states = states
                 if step < learning_starts and warmup_source == "uniform":
@@ -710,6 +851,16 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                             window.add(agent.update())
                         pending_updates = 0
                     validate(step)
+
+                if snap_every > 0 and step < total_steps:
+                    snap_bucket = step // snap_every
+                    if snap_bucket > last_snap_bucket:
+                        last_snap_bucket = snap_bucket
+                        if pending_updates > 0:
+                            for _ in range(pending_updates):
+                                window.add(agent.update())
+                            pending_updates = 0
+                        _save_diagnostic_snapshot(step)
 
                 if schedule.consider_step(step, total_steps):
                     print(f"步数课程达标：step={step}，将在当前回合结束后进入 stage={schedule.pending_stage}", flush=True)
