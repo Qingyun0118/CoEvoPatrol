@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import multiprocessing as mp
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,6 +20,40 @@ import numpy as np
 
 WORKER_SEED_STRIDE = 10007
 TRAIN_SEED_MODULUS = 100000
+
+
+def _file_sha256_or_none(path_val: Any) -> tuple[str | None, str | None]:
+    if not path_val:
+        return None, None
+    from runtime import project_path
+
+    p = project_path(path_val).resolve()
+    if not p.is_file():
+        return str(p), None
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return str(p), h.hexdigest()
+
+
+def _extract_selector_provenance(env: Any, worker_seed: int) -> dict[str, Any]:
+    sel = getattr(env, "target_selector", None)
+    if sel is None:
+        return {
+            "worker_seed": int(worker_seed),
+            "decision_strategy": None,
+            "decision_model_path": None,
+            "decision_model_sha256": None,
+        }
+    cfg = getattr(sel, "config", {}) or {}
+    model_path, model_sha = _file_sha256_or_none(cfg.get("model_path"))
+    return {
+        "worker_seed": int(worker_seed),
+        "decision_strategy": getattr(sel, "strategy", cfg.get("strategy")),
+        "decision_model_path": model_path,
+        "decision_model_sha256": model_sha,
+    }
 
 
 def compute_worker_seed(base_seed: int, worker_index: int) -> int:
@@ -81,7 +117,7 @@ def _worker_loop(
 
     try:
         init_state = _init_stage(stage_cfg, worker_seed)
-        conn.send(("ready", init_state))
+        conn.send(("ready", (init_state, _extract_selector_provenance(env, worker_seed))))
 
         while True:
             cmd, payload = conn.recv()
@@ -161,7 +197,7 @@ def _worker_loop(
             elif cmd == "rebuild":
                 new_stage_cfg, new_seed = payload
                 st = _init_stage(new_stage_cfg, int(new_seed))
-                conn.send(("rebuild_ok", st))
+                conn.send(("rebuild_ok", (st, _extract_selector_provenance(env, int(new_seed)))))
             elif cmd == "close":
                 break
             else:
@@ -216,11 +252,14 @@ class ParallelVecEnv:
             self._procs.append(proc)
 
         init_states = []
+        self.worker_provenance: list[dict[str, Any]] = []
         for conn in self._conns:
-            tag, st = conn.recv()
+            tag, payload = conn.recv()
             if tag != "ready":
                 raise RuntimeError(f"worker 初始化失败：{tag}")
+            st, prov = payload
             init_states.append(st)
+            self.worker_provenance.append(prov)
         self.states = np.stack(init_states, axis=0).astype(np.float32)
 
     def step_async(self, actions: np.ndarray) -> None:
@@ -269,11 +308,15 @@ class ParallelVecEnv:
         for idx, conn in enumerate(self._conns):
             conn.send(("rebuild", (stage_cfg, compute_worker_seed(base_seed, idx))))
         states = []
+        new_prov: list[dict[str, Any]] = []
         for conn in self._conns:
-            tag, st = conn.recv()
+            tag, payload = conn.recv()
             if tag != "rebuild_ok":
                 raise RuntimeError(f"worker 课程重建失败：{tag}")
+            st, prov = payload
             states.append(st)
+            new_prov.append(prov)
+        self.worker_provenance = new_prov
         self.states = np.stack(states, axis=0).astype(np.float32)
         return self.states
 

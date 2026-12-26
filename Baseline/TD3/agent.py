@@ -179,3 +179,47 @@ class Agent:
         self.update_count = int(checkpoint["update_count"])
         self.buffer = None
         return copy.deepcopy(checkpoint["metadata"])
+
+    def save_training_state(self, state_dir):
+        """保存分支续训所需的回放池与独立探索/目标噪声 RNG 状态，不改变普通 save() 语义。"""
+        out_dir = Path(state_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        has_buffer = self.buffer is not None
+        buffer_meta = None
+        buffer_file = None
+        if has_buffer:
+            buffer_path = out_dir / "replay_buffer.npz"
+            buffer_meta = self.buffer.save_arrays(buffer_path)
+            buffer_file = buffer_path.name
+        return {
+            "has_buffer": bool(has_buffer),
+            "buffer_file": buffer_file,
+            "buffer_meta": buffer_meta,
+            "buffer_seed": int(self._buffer_seed),
+            "exploration_rng_state": copy.deepcopy(self._exploration_rng.bit_generator.state),
+            "target_noise_rng_state": self._target_noise_rng.get_state().detach().to(device="cpu", dtype=torch.uint8).clone(),
+            "update_count": int(self.update_count),
+        }
+
+    def load_training_state(self, state_dir, state):
+        """在 load() 恢复权重与优化器之后，精确恢复回放池与三套独立 RNG 状态。"""
+        if int(state["update_count"]) != int(self.update_count):
+            raise ValueError(
+                f"训练状态 update_count 失配：state={state['update_count']} != agent={self.update_count}"
+            )
+        self._buffer_seed = int(state["buffer_seed"])
+        self._exploration_rng.bit_generator.state = copy.deepcopy(state["exploration_rng_state"])
+        noise_state = state["target_noise_rng_state"]
+        if not isinstance(noise_state, torch.Tensor):
+            noise_state = torch.as_tensor(noise_state, dtype=torch.uint8, device="cpu")
+        else:
+            noise_state = noise_state.detach().to(device="cpu", dtype=torch.uint8).clone()
+        self._target_noise_rng.set_state(noise_state)
+        if bool(state.get("has_buffer", False)):
+            buf_path = Path(state_dir) / str(state["buffer_file"])
+            self.buffer = ReplayBuffer(
+                self.state_dim, self.action_dim, self.config["buffer_size"], seed=self._buffer_seed
+            )
+            self.buffer.load_arrays(buf_path, state["buffer_meta"])
+        else:
+            self.buffer = None

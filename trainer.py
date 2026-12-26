@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
+from pathlib import Path
+import random
 import time
 
 import numpy as np
@@ -12,6 +15,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from Env.rewards import compute_learning_reward, resolve_learning_reward
+from Env.vec_env import _extract_selector_provenance
 from evaluator import evaluate, evaluate_suite
 from experiments.configuration import FINETUNE_MODES, HEURISTIC_EXPERIMENTS, resolve_selection_reference
 from experiments.scoring import resolve_cost_reference, success_cost
@@ -128,20 +132,85 @@ class TrainingSchedule:
         return True
 
 
-def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
+def _sha256_file(path):
+    """流式计算文件 SHA256，供分支断点续训与决策模型加载核验使用。"""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _encode_py_rng_state(state):
+    """将 random.getstate() 转为可被 torch.load(weights_only=True) 安全读取的基本类型。"""
+    version, internal, gauss = state
+    return [int(version), [int(x) for x in internal], None if gauss is None else float(gauss)]
+
+
+def _decode_py_rng_state(encoded):
+    version, internal, gauss = encoded
+    return (int(version), tuple(int(x) for x in internal), None if gauss is None else float(gauss))
+
+
+def _encode_np_rng_state(state):
+    """将 np.random.get_state() 转为可被 torch.load(weights_only=True) 安全读取的基本类型。"""
+    algo, keys, pos, has_gauss, cached_gaussian = state
+    return [str(algo), [int(x) for x in keys.tolist()], int(pos), int(has_gauss), float(cached_gaussian)]
+
+
+def _decode_np_rng_state(encoded):
+    algo, keys, pos, has_gauss, cached_gaussian = encoded
+    return (str(algo), np.asarray(keys, dtype=np.uint32), int(pos), int(has_gauss), float(cached_gaussian))
+
+
+def _verify_worker_decision_provenance(worker_provenance, decision):
+    """核验全部采样环境实际加载的决策器策略与能力模型 SHA256 与配置一致。"""
+    exp_strategy = None if not decision else decision.get("strategy", "nearest")
+    if exp_strategy in (None, "nearest"):
+        for prov in worker_provenance:
+            if prov.get("decision_strategy") is not None:
+                raise RuntimeError(f"预期环境内置最近邻（target_selector=None），但采样环境加载了 {prov}")
+        return
+    exp_model_raw = decision.get("model_path")
+    exp_model_path = str(project_path(exp_model_raw).resolve()) if exp_model_raw else None
+    exp_model_sha = _sha256_file(exp_model_path) if exp_model_path else None
+    for idx, prov in enumerate(worker_provenance):
+        if prov.get("decision_strategy") != exp_strategy:
+            raise RuntimeError(
+                f"worker[{idx}] 决策策略失配：{prov.get('decision_strategy')!r} != {exp_strategy!r}"
+            )
+        if exp_model_path is not None:
+            if prov.get("decision_model_path") != exp_model_path or prov.get("decision_model_sha256") != exp_model_sha:
+                raise RuntimeError(
+                    f"worker[{idx}] 实际加载的能力模型与配置不一致："
+                    f"got=({prov.get('decision_model_path')}, {prov.get('decision_model_sha256')}) "
+                    f"vs exp=({exp_model_path}, {exp_model_sha})"
+                )
+
+
+def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
+          save_resume_state=False, resume_from=None):
     """共用单次训练循环；实验差异由阶段、观测和验证套件表达。"""
     config = copy.deepcopy(config)
     config["evaluation"] = resolve_selection_reference(config["evaluation"], pretrained=pretrained)
     name = config.get("experiment", {}).get("name")
     transfer_mode = FINETUNE_MODES.get(name)
-    if transfer_mode is not None:
-        if pretrained is None:
-            raise ValueError(f"{name} 必须指定 --pretrained，只执行完整任务微调")
-        if config["experiment"].get("transfer_mode", transfer_mode) != transfer_mode:
-            raise ValueError("微调迁移模式与实验入口不一致")
-        config["experiment"]["transfer_mode"] = transfer_mode
-    if pretrained is not None and transfer_mode is None:
-        raise ValueError("只有微调实验接受预训练模型")
+    if resume_from is not None:
+        if pretrained is not None:
+            raise ValueError("resume_from 与 pretrained 不得同时指定，防止在续训分支上重复初始化预训练权重")
+        if transfer_mode is not None:
+            if config["experiment"].get("transfer_mode", transfer_mode) != transfer_mode:
+                raise ValueError("微调迁移模式与实验入口不一致")
+            config["experiment"]["transfer_mode"] = transfer_mode
+    else:
+        if transfer_mode is not None:
+            if pretrained is None:
+                raise ValueError(f"{name} 必须指定 --pretrained，只执行完整任务微调")
+            if config["experiment"].get("transfer_mode", transfer_mode) != transfer_mode:
+                raise ValueError("微调迁移模式与实验入口不一致")
+            config["experiment"]["transfer_mode"] = transfer_mode
+        if pretrained is not None and transfer_mode is None:
+            raise ValueError("只有微调实验接受预训练模型")
     if name in HEURISTIC_EXPERIMENTS:
         config["decision"] = resolve_decision_config(config.get("decision"), pretrained=pretrained)
         if config["decision"]["strategy"] != HEURISTIC_EXPERIMENTS[name]:
@@ -194,16 +263,105 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     encoder = create_encoder(env, config.get("observation"))
     agent = create_agent(config, encoder.state_dim, device, seed)
     vec_env = None
-    if pretrained is not None:
+    resume_source = None
+    resume_rng_payload = None
+    start_step = 0
+    if resume_from is not None:
+        resume_run_dir = project_path(resume_from).resolve()
+        resume_state_dir = resume_run_dir / "resume_state"
+        trainer_state_path = resume_state_dir / "trainer_state.pt"
+        if resume_state_dir.is_symlink() or trainer_state_path.is_symlink() or not trainer_state_path.is_file():
+            raise FileNotFoundError(f"缺少或非法分支续训状态文件：{trainer_state_path}")
+        rstate = torch.load(trainer_state_path, map_location="cpu", weights_only=True)
+        if int(rstate.get("format_version", -1)) != 1:
+            raise ValueError(f"不支持的续训状态版本：{rstate.get('format_version')!r}")
+        expected_local_ckpt = (resume_run_dir / "models" / "latest.pt").resolve()
+        ckpt_path = Path(str(rstate["checkpoint_path"]))
+        if ckpt_path.is_symlink() or not ckpt_path.is_file():
+            raise FileNotFoundError(f"续训检查点不存在或为符号链接：{ckpt_path}")
+        if ckpt_path.resolve() != expected_local_ckpt:
+            raise RuntimeError(
+                f"续训检查点必须位于来源目录内的 models/latest.pt：{ckpt_path.resolve()} != {expected_local_ckpt}"
+            )
+        if _sha256_file(ckpt_path) != str(rstate["checkpoint_sha256"]):
+            raise RuntimeError(f"续训检查点 SHA256 校验失败：{ckpt_path}")
+        agent_state = rstate["agent_state"]
+        if bool(agent_state.get("has_buffer", False)):
+            buf_path = resume_state_dir / str(agent_state["buffer_file"])
+            if buf_path.is_symlink() or not buf_path.is_file():
+                raise FileNotFoundError(f"续训回放池文件不存在或为符号链接：{buf_path}")
+            if _sha256_file(buf_path) != str(rstate["buffer_npz_sha256"]):
+                raise RuntimeError(f"续训回放池 SHA256 校验失败：{buf_path}")
+        expected_algo_cfg = copy.deepcopy(agent.config)
+        loaded_meta = agent.load(ckpt_path)
+        if loaded_meta.get("encoder") != encoder.to_dict():
+            raise ValueError("续训检查点的观测编码器配置与当前环境不一致")
+        if agent.config != expected_algo_cfg:
+            raise ValueError(f"续训检查点算法超参与当前配置不一致：{agent.config} != {expected_algo_cfg}")
+        start_step = int(rstate["step"])
+        if int(loaded_meta.get("seed", -999)) != int(seed):
+            raise ValueError(f"续训检查点 seed={loaded_meta.get('seed')} 与当前 seed={seed} 不一致")
+        if str(loaded_meta.get("task", "")) != str(task):
+            raise ValueError(f"续训检查点 task={loaded_meta.get('task')!r} 与当前 task={task!r} 不一致")
+        if loaded_meta.get("experiment") != name:
+            raise ValueError(
+                f"续训检查点 experiment={loaded_meta.get('experiment')!r} 与当前 experiment={name!r} 不一致"
+            )
+        if int(loaded_meta.get("global_step", -1)) != start_step:
+            raise ValueError(
+                f"续训检查点 global_step={loaded_meta.get('global_step')} 与 trainer_state step={start_step} 不一致"
+            )
+        if int(agent.update_count) != int(rstate["update_count"]):
+            raise ValueError(
+                f"续训检查点 update_count={agent.update_count} 与 trainer_state={rstate['update_count']} 不一致"
+            )
+        loaded_train_cfg = (loaded_meta.get("config") or {}).get("training") or {}
+        loaded_reward = resolve_learning_reward(loaded_train_cfg.get("learning_reward"))
+        if loaded_reward != learning_reward:
+            raise ValueError(f"续训来源 learning_reward 与当前配置不一致：{loaded_reward} != {learning_reward}")
+        for key_t, default_v, cur_val in (
+            ("learning_starts", None, learning_starts),
+            ("train_freq", None, train_freq),
+            ("gradient_steps", None, gradient_steps),
+            ("num_envs", 1, num_envs),
+            ("warmup_action_source", "uniform", warmup_source),
+        ):
+            loaded_v = loaded_train_cfg.get(key_t, default_v)
+            if loaded_v != cur_val:
+                raise ValueError(
+                    f"续训来源 training.{key_t}={loaded_v!r} 与当前 {cur_val!r} 不一致"
+                )
+        agent.load_training_state(resume_state_dir, agent_state)
+        if not (0 < start_step < total_steps):
+            raise ValueError(f"续训起点步数 start_step={start_step} 必须严格位于 (0, {total_steps}) 内")
+        expected_buf_size = min(start_step, int(agent.config["buffer_size"]))
+        if agent.buffer is None or len(agent.buffer) != expected_buf_size:
+            got_bs = 0 if agent.buffer is None else len(agent.buffer)
+            raise ValueError(f"续训回放池大小异常：got={got_bs} != expected={expected_buf_size}")
+        source_checkpoint = copy.deepcopy(rstate.get("source_checkpoint"))
+        source_steps = int(rstate.get("source_steps", 0))
+        resume_source = {
+            "resume_run_dir": str(resume_run_dir),
+            "checkpoint_path": str(ckpt_path.resolve()),
+            "checkpoint_sha256": str(rstate["checkpoint_sha256"]),
+            "buffer_npz_sha256": rstate.get("buffer_npz_sha256"),
+            "resumed_from_step": int(start_step),
+            "resumed_from_update_count": int(agent.update_count),
+            "resumed_buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
+            "env_base_seed": int(settings.get("env_seed_override", seed)),
+        }
+        resume_rng_payload = rstate
+    elif pretrained is not None:
         if name == "pi1_capability_tour_coevo":
             source_checkpoint = initialize_pretrained(
                 agent, pretrained, encoder, transfer_mode,
                 allowed_source_experiments=("pi1_direct", "pi1_capability_tour", "pi1_capability_tour_coevo"))
         else:
             source_checkpoint = initialize_pretrained(agent, pretrained, encoder, transfer_mode)
+        source_steps = 0 if source_checkpoint is None else source_checkpoint["training_steps"]
     else:
         source_checkpoint = None
-    source_steps = 0 if source_checkpoint is None else source_checkpoint["training_steps"]
+        source_steps = 0
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "models").mkdir()
     write_json(run_dir / "config.json", config)
@@ -228,6 +386,16 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
     last_validated_step = -1
     training_seconds = None
     completed_episodes = collision_episodes = 0
+    worker_provenance = []
+    if resume_rng_payload is not None:
+        exploration_rng.bit_generator.state = copy.deepcopy(resume_rng_payload["trainer_exploration_rng_state"])
+        completed_episodes = int(resume_rng_payload.get("completed_episodes", 0))
+        collision_episodes = int(resume_rng_payload.get("collision_episodes", 0))
+        last_validated_step = int(resume_rng_payload.get("last_validated_step", -1))
+        stage_history = copy.deepcopy(resume_rng_payload.get("stage_history", stage_history))
+        schedule.current_stage = int(resume_rng_payload.get("current_stage", 0))
+        schedule.pending_stage = resume_rng_payload.get("pending_stage")
+        schedule.stage_started_step = int(resume_rng_payload.get("stage_started_step", 0))
 
     def metadata(step):
         values = {"config": config, "task": task, "seed": int(seed), "global_step": int(step),
@@ -260,6 +428,11 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                           source_checkpoint=source_checkpoint,
                           training_elapsed_seconds=(time.perf_counter() - started)
                                                    if training_seconds is None else training_seconds)
+        if resume_source is not None:
+            values["resume_source"] = copy.deepcopy(resume_source)
+            values["branch_new_steps"] = int(step) - int(start_step)
+        if worker_provenance:
+            values["worker_provenance"] = copy.deepcopy(worker_provenance)
         return values
 
     def validate(step):
@@ -306,8 +479,9 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
               f"visited={summary['num_visited_mean']:.2f}", flush=True)
 
     print(f"训练目录：{run_dir}\n实际设备：{device}，输入维度：{encoder.state_dim}，并行环境：{num_envs}", flush=True)
-    step = 0
+    step = start_step
     done = False
+    env_base_seed = int(settings.get("env_seed_override", seed))
     try:
         if name:
             suite_root = project_path(config["evaluation"]["suite_root"])
@@ -329,13 +503,30 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                     encoder.validate_env(sketch_env)
                 finally:
                     sketch_env.close()
+
+        def _restore_global_rng_if_resumed():
+            if resume_rng_payload is None:
+                return
+            random.setstate(_decode_py_rng_state(resume_rng_payload["py_rng_state"]))
+            np.random.set_state(_decode_np_rng_state(resume_rng_payload["np_rng_state"]))
+            torch.random.set_rng_state(resume_rng_payload["torch_cpu_rng_state"].clone())
+            if (
+                device.type == "cuda"
+                and torch.cuda.is_available()
+                and resume_rng_payload.get("torch_cuda_rng_state") is not None
+            ):
+                torch.cuda.set_rng_state(resume_rng_payload["torch_cuda_rng_state"].clone(), device=device)
+
         if num_envs == 1:
-            obs, _ = env.reset(seed=seed)
+            obs, _ = env.reset(seed=env_base_seed)
+            worker_provenance = [_extract_selector_provenance(env, env_base_seed)]
+            _verify_worker_decision_provenance(worker_provenance, decision)
             state, episode_return = encoder(obs), 0.0
             prev_step_collision = False
             reward_totals = {"native_return": 0., "energy_penalty": 0., "smoothness_penalty": 0.}
-            validate(0)
-            for step in range(1, total_steps + 1):
+            validate(start_step)
+            _restore_global_rng_if_resumed()
+            for step in range(start_step + 1, total_steps + 1):
                 action = (exploration_rng.uniform(-1.0, 1.0, size=2).astype(np.float32)
                           if step <= learning_starts and warmup_source == "uniform" else agent.act(state))
                 before_metrics = ({"energy_proxy": float(env.energy_proxy),
@@ -422,13 +613,16 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                 decision_cfg=decision,
                 learning_reward_cfg=learning_reward,
                 augment_reward=augment_reward,
-                base_seed=seed,
+                base_seed=env_base_seed,
             )
-            validate(0)
+            worker_provenance = copy.deepcopy(vec_env.worker_provenance)
+            _verify_worker_decision_provenance(worker_provenance, decision)
+            validate(start_step)
+            _restore_global_rng_if_resumed()
             states = vec_env.states
             pending_updates = 0
-            last_log_bucket = 0
-            last_val_bucket = 0
+            last_log_bucket = start_step // interval
+            last_val_bucket = start_step // frequency
             while step < total_steps:
                 prev_states = states
                 if step < learning_starts and warmup_source == "uniform":
@@ -547,8 +741,57 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None):
                        {"global_step": step, "terminated": False, "truncated": False,
                         "training_budget_end": True, "summary": env.decision_summary,
                         "trace": env.decision_trace})
-        agent.save(run_dir / "models" / "latest.pt", metadata(step))
+        latest_path = run_dir / "models" / "latest.pt"
+        agent.save(latest_path, metadata(step))
         report = metadata(step)
+        if save_resume_state:
+            resume_state_dir = run_dir / "resume_state"
+            agent_state = agent.save_training_state(resume_state_dir)
+            buf_sha = (
+                _sha256_file(resume_state_dir / str(agent_state["buffer_file"]))
+                if bool(agent_state.get("has_buffer", False))
+                else None
+            )
+            latest_sha = _sha256_file(latest_path)
+            trainer_state = {
+                "format_version": 1,
+                "step": int(step),
+                "update_count": int(agent.update_count),
+                "checkpoint_path": str(latest_path.resolve()),
+                "checkpoint_sha256": latest_sha,
+                "buffer_npz_sha256": buf_sha,
+                "agent_state": agent_state,
+                "trainer_exploration_rng_state": copy.deepcopy(exploration_rng.bit_generator.state),
+                "completed_episodes": int(completed_episodes),
+                "collision_episodes": int(collision_episodes),
+                "last_validated_step": int(last_validated_step),
+                "source_checkpoint": copy.deepcopy(source_checkpoint),
+                "source_steps": int(source_steps),
+                "stage_history": copy.deepcopy(stage_history),
+                "current_stage": int(schedule.current_stage),
+                "pending_stage": schedule.pending_stage,
+                "stage_started_step": int(schedule.stage_started_step),
+                "py_rng_state": _encode_py_rng_state(random.getstate()),
+                "np_rng_state": _encode_np_rng_state(np.random.get_state()),
+                "torch_cpu_rng_state": torch.random.get_rng_state().clone(),
+                "torch_cuda_rng_state": (
+                    torch.cuda.get_rng_state(device=device).clone()
+                    if device.type == "cuda" and torch.cuda.is_available()
+                    else None
+                ),
+            }
+            trainer_state_path = resume_state_dir / "trainer_state.pt"
+            torch.save(trainer_state, trainer_state_path)
+            report["resume_state"] = {
+                "saved": True,
+                "dir": str(resume_state_dir.resolve()),
+                "trainer_state_path": str(trainer_state_path.resolve()),
+                "checkpoint_sha256": latest_sha,
+                "buffer_npz_sha256": buf_sha,
+                "step": int(step),
+                "update_count": int(agent.update_count),
+                "buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
+            }
         report.update(training_completed=True, completed_episodes=completed_episodes,
                       collision_episodes=collision_episodes)
         write_json(run_dir / "training_summary.json", report)
