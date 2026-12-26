@@ -964,11 +964,20 @@ def _load_readonly_exp01_arm_f(
     e1_mf = json.loads(e1_mf_p.read_text(encoding="utf-8"))
     if e1_mf.get("physics_version") != ENV_PHYSICS_VERSION:
         raise RuntimeError(f"实验 1 physics_version 失配：{e1_mf.get('physics_version')} != {ENV_PHYSICS_VERSION}")
-    e1_f0_sha = (e1_mf.get("upstream") or {}).get("f0_sha256")
+    # 严格按已批准实验 1（ccd52111）原生结构读取 input_bundle.f0_sha256 与 4 字段 scene_bindings 摘要
+    e1_f0_sha = (e1_mf.get("input_bundle") or {}).get("f0_sha256")
     if e1_f0_sha != expected_f0_sha:
-        raise RuntimeError(f"实验 1 清单 F0 SHA256 失配：{e1_f0_sha} != {expected_f0_sha}")
-    if e1_mf.get("scene_bindings") != expected_scene_digest:
-        raise RuntimeError("实验 1 与实验 2 的场景绑定 scene_bindings 不一致")
+        raise RuntimeError(f"实验 1 清单 input_bundle.f0_sha256 失配：{e1_f0_sha} != {expected_f0_sha}")
+    exp01_scene_digest = {
+        "phase3b_manifest_sha256": expected_scene_digest.get("phase3b_manifest_sha256"),
+        "num_scene_files": int(expected_scene_digest["num_scene_files"]),
+        "iid_sha256": expected_scene_digest["iid_sha256"],
+        "continual_tracks": expected_scene_digest["continual_tracks"],
+    }
+    if e1_mf.get("scene_bindings") != exp01_scene_digest:
+        raise RuntimeError(
+            f"实验 1 与实验 2 的场景绑定 scene_bindings 不一致：got={e1_mf.get('scene_bindings')} != expected={exp01_scene_digest}"
+        )
 
     f_evals: dict[int, dict[str, list[dict[str, Any]]]] = {}
     f_metas: dict[str, Any] = {}

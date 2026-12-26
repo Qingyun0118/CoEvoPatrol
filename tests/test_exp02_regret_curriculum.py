@@ -1313,16 +1313,28 @@ class TestExp02RegretCurriculum(unittest.TestCase):
                 smoke=True,
             )
 
-            # 按已批准实验 1（ccd52111）真实目录契约构造最小只读夹具：branch_fixed_s0 + eval/group_f/seed_0
+            # 按已批准实验 1（ccd52111）原生 manifest 结构构造只读夹具：
+            # F0 位于 input_bundle.f0_sha256，scene_bindings 仅含 4 字段（无 iid_num_cases、无 upstream）
             exp02_mf = json.loads((out_r / "exp02_manifest.json").read_text(encoding="utf-8"))
             f0_sha = exp02_mf["upstream"]["f0_sha256"]
+            exp01_scene_4 = {
+                "phase3b_manifest_sha256": exp02_mf["scene_bindings"].get("phase3b_manifest_sha256"),
+                "num_scene_files": exp02_mf["scene_bindings"]["num_scene_files"],
+                "iid_sha256": exp02_mf["scene_bindings"]["iid_sha256"],
+                "continual_tracks": exp02_mf["scene_bindings"]["continual_tracks"],
+            }
             exp01_root = base / "exp01_ccd5211_fixture"
             exp01_root.mkdir(parents=True, exist_ok=True)
             e1_mf = {
                 "experiment_id": "exp01_frozen_attribution",
                 "physics_version": exp02_mf["physics_version"],
-                "upstream": {"f0_sha256": f0_sha},
-                "scene_bindings": exp02_mf["scene_bindings"],
+                "smoke": True,
+                "safestep_enabled": False,
+                "input_bundle": {
+                    "input_id": "test_exp02_inputs",
+                    "f0_sha256": f0_sha,
+                },
+                "scene_bindings": exp01_scene_4,
             }
             e1_mf_p = exp01_root / "exp01_manifest.json"
             atomic_write_json(e1_mf_p, e1_mf)
@@ -1383,7 +1395,8 @@ class TestExp02RegretCurriculum(unittest.TestCase):
             self.assertEqual(agg["external_bindings"]["exp01_arm_F"]["exp01_manifest_sha256"], e1_mf_sha)
 
             # 2) 负例：篡改 branch_fixed_done.json 的 latest_ckpt_sha256 -> 必须报错
-            bad_bd = json.loads((bd_dir / "branch_fixed_done.json").read_text(encoding="utf-8"))
+            orig_bd_text = (bd_dir / "branch_fixed_done.json").read_text(encoding="utf-8")
+            bad_bd = json.loads(orig_bd_text)
             bad_bd["latest_ckpt_sha256"] = "b" * 64
             atomic_write_json(bd_dir / "branch_fixed_done.json", bad_bd)
             with self.assertRaises(RuntimeError):
@@ -1393,6 +1406,43 @@ class TestExp02RegretCurriculum(unittest.TestCase):
                     input_manifest=ws["input_manifest"],
                     output_root=out_r,
                     run_id="agg_r_minus_f_bad_sha",
+                    seeds=[0],
+                    device="cpu",
+                    local_exp01_root=exp01_root,
+                    smoke=True,
+                )
+            atomic_write_text(bd_dir / "branch_fixed_done.json", orig_bd_text)
+
+            # 3) 负例：篡改 exp01_manifest.json 的 input_bundle.f0_sha256（含重签 .sha256）-> 必须报错
+            bad_f0_mf = copy.deepcopy(e1_mf)
+            bad_f0_mf["input_bundle"]["f0_sha256"] = "c" * 64
+            atomic_write_json(e1_mf_p, bad_f0_mf)
+            atomic_write_text(exp01_root / "exp01_manifest.sha256", f"{sha256_file(e1_mf_p)}  exp01_manifest.json\n")
+            with self.assertRaises(RuntimeError):
+                run_exp02(
+                    mode="aggregate",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=out_r,
+                    run_id="agg_r_minus_f_bad_f0",
+                    seeds=[0],
+                    device="cpu",
+                    local_exp01_root=exp01_root,
+                    smoke=True,
+                )
+
+            # 4) 负例：篡改 exp01_manifest.json 的 scene_bindings.iid_sha256（含重签 .sha256）-> 必须报错
+            bad_sc_mf = copy.deepcopy(e1_mf)
+            bad_sc_mf["scene_bindings"]["iid_sha256"] = "d" * 64
+            atomic_write_json(e1_mf_p, bad_sc_mf)
+            atomic_write_text(exp01_root / "exp01_manifest.sha256", f"{sha256_file(e1_mf_p)}  exp01_manifest.json\n")
+            with self.assertRaises(RuntimeError):
+                run_exp02(
+                    mode="aggregate",
+                    input_root=ws["input_root"],
+                    input_manifest=ws["input_manifest"],
+                    output_root=out_r,
+                    run_id="agg_r_minus_f_bad_scene",
                     seeds=[0],
                     device="cpu",
                     local_exp01_root=exp01_root,
@@ -1527,6 +1577,101 @@ class TestExp02RegretCurriculum(unittest.TestCase):
                 "61aeb558c97779320a4e8a6f1e788e2d9306c452e0ed6a4e715182a3a0f87f67",
             )
             self.assertTrue((drive_st / "live_status.json").is_file() or any(drive_st.glob("*.json")))
+
+    def test_colab_launcher_outer_command_with_mode_all_smoke_and_drive_status_separation(self) -> None:
+        """实测完整外层 colab_launcher + 内层 --mode all --smoke：验证嵌套 live_status 被拒、分离目录退出码 0 且 2+4 完成。"""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = _make_fake_exp02_workspace(base, seeds=[0])
+
+            def _run_via_launcher(run_id: str, out_dir: Path, drive_out: Path, drive_status: Path) -> tuple[dict, Path]:
+                l_dir = base / "_launchers" / run_id
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "experiments.coevo_benchmark.colab_launcher",
+                    "launch",
+                    "--run-dir",
+                    str(l_dir),
+                    "--run-id",
+                    run_id,
+                    "--cwd",
+                    str(Path.cwd()),
+                    "--drive-status-dir",
+                    str(drive_status),
+                    "--sync-interval-s",
+                    "300",
+                    "--",
+                    sys.executable,
+                    "-u",
+                    "-m",
+                    "experiments.coevo_benchmark.run_exp02_regret_curriculum",
+                    "--mode",
+                    "all",
+                    "--input-root",
+                    str(ws["input_root"]),
+                    "--input-manifest",
+                    str(ws["input_manifest"]),
+                    "--output-root",
+                    str(out_dir),
+                    "--drive-sync-dir",
+                    str(drive_out),
+                    "--run-id",
+                    run_id,
+                    "--seeds",
+                    "0",
+                    "--device",
+                    "cpu",
+                    "--num-envs",
+                    "2",
+                    "--smoke",
+                ]
+                subprocess.run(cmd, capture_output=True, text=True, check=True)
+                deadline = time.time() + 60.0
+                st_obj = None
+                while time.time() < deadline:
+                    st_res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "experiments.coevo_benchmark.colab_launcher",
+                            "status",
+                            "--run-dir",
+                            str(l_dir),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    st_obj = json.loads(st_res.stdout)
+                    if not st_obj.get("alive") and st_obj.get("exit_code") is not None:
+                        break
+                    time.sleep(0.4)
+                self.assertIsNotNone(st_obj)
+                return st_obj, l_dir
+
+            # 1) 负例：--drive-status-dir 嵌套在 --drive-sync-dir 内 -> 非空 Drive 防护生效，退出码非 0
+            drive_nested = base / "drive_nested"
+            st_bad, l_bad = _run_via_launcher(
+                "exp02_nested_bad",
+                base / "out_nested",
+                drive_nested,
+                drive_nested / "live_status" / "seed_0",
+            )
+            self.assertNotEqual(st_bad["exit_code"], 0)
+            self.assertIn("FileExistsError", (l_bad / "runner.log").read_text(encoding="utf-8"))
+
+            # 2) 正例：--drive-status-dir 与 --drive-sync-dir 完全分离，两端均为空目录 -> 退出码 0，Arm R 2+4 完成并同步 Drive
+            out_ok = base / "out_sep_ok"
+            drive_ok = base / "drive_sep_ok"
+            drive_st_ok = base / "drive_live_status" / "exp02_regret_curriculum" / "exp02_sep_ok"
+            st_ok, _ = _run_via_launcher("exp02_sep_ok", out_ok, drive_ok, drive_st_ok)
+            self.assertEqual(st_ok["exit_code"], 0)
+            iid_eps = json.loads((drive_ok / "eval/arm_R/seed_0/iid_confirm_320/episodes.json").read_text(encoding="utf-8"))
+            cont_eps = json.loads((drive_ok / "eval/arm_R/seed_0/continual_dynamic/episodes.json").read_text(encoding="utf-8"))
+            self.assertEqual((len(iid_eps), len(cont_eps)), (2, 4))
+            self.assertTrue((drive_ok / "exp02_manifest.json").is_file())
+            self.assertTrue(any(drive_st_ok.glob("*.json")))
 
 
 if __name__ == "__main__":
