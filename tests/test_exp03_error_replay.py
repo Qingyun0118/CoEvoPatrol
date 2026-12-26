@@ -36,9 +36,12 @@ from experiments.coevo_benchmark.run_ablation_group_a import (
 from experiments.coevo_benchmark.run_exp03_error_replay import (
     REL_F0_CKPT,
     REL_VAL_SUITE,
+    _calc_unseen_miss_subset,
     _rel_midpoint_f1_dir,
     _rel_shared_500k_dir,
     build_exp03_config_dict,
+    compute_paired_unseen_miss_deltas,
+    compute_unseen_miss_diagnostics,
     run_exp03,
 )
 from runtime import build_env, create_agent, create_encoder, project_path
@@ -1107,6 +1110,15 @@ class TestExp03ErrorReplay(unittest.TestCase):
             e2_mf_sha = sha256_file(e2_root / "exp02_manifest.json")
             atomic_write_text(e2_root / "exp02_manifest.sha256", f"{e2_mf_sha}  exp02_manifest.json\n")
             e2_bd_dir = e2_root / "train" / "branch_r_1m" / "TD3" / "pi1_finetune" / "branch_r_1m_s0" / "closed" / "seed_0"
+            # 故意让 P 与 R 的外层 branch_*_done.wall_seconds 与内层 training_summary.training_elapsed_seconds 明显不同
+            e3_bd_p_obj = json.loads(e3_bd_p.read_text(encoding="utf-8"))
+            e3_bd_p_obj["wall_seconds"] = 123.45
+            atomic_write_json(e3_bd_p, e3_bd_p_obj)
+            e3_tsum_p = e3_bd_p.parent / "training_summary.json"
+            e3_tsum_obj = json.loads(e3_tsum_p.read_text(encoding="utf-8"))
+            e3_tsum_obj["training_elapsed_seconds"] = 101.25
+            atomic_write_json(e3_tsum_p, e3_tsum_obj)
+
             atomic_write_json(
                 e2_bd_dir / "branch_r_done.json",
                 {
@@ -1119,10 +1131,14 @@ class TestExp03ErrorReplay(unittest.TestCase):
                     "anchor_episode_ids_sha256": e3_bd["anchor_episode_ids_sha256"],
                     "actual_new_env_steps": e3_bd["actual_new_env_steps"],
                     "actual_critic_updates": e3_bd["actual_critic_updates"],
-                    "sim_steps": {"total_used": 60, "targeted_used": 30, "ordinary_used": 30},
-                    "wall_seconds": 12.5,
+                    "sim_steps": {"total_used": 60, "targeted_used": 30, "retest_used": 0, "ordinary_used": 30},
+                    "wall_seconds": 200.0,
                 },
             )
+            atomic_write_json(e2_bd_dir / "training_summary.json", {"training_elapsed_seconds": 180.0})
+            e2_ver_dir = e2_bd_dir / "online_capability" / "versions"
+            e2_ver_dir.mkdir(parents=True, exist_ok=True)
+            (e2_ver_dir / "v000.pt").write_bytes(b"r_version_payload_bytes")
             e2_ev_r = e2_root / "eval" / "arm_R" / "seed_0"
             shutil.copytree(arm_p_ev / "iid_confirm_320", e2_ev_r / "iid_confirm_320")
             shutil.copytree(arm_p_ev / "continual_dynamic", e2_ev_r / "continual_dynamic")
@@ -1163,6 +1179,59 @@ class TestExp03ErrorReplay(unittest.TestCase):
             self.assertIn("R_minus_P", agg["paired_unseen_miss_deltas"])
             self.assertIn("P", agg["overhead_comparison"])
             self.assertIn("R", agg["overhead_comparison"])
+            self.assertIn("R_minus_P_deltas", agg["overhead_comparison"])
+
+            # 验证 R/P 计时口径严格对齐（外层 branch_*_done.wall_seconds 与内层 training_elapsed_seconds 分列，差值精确）
+            ov_p = agg["overhead_comparison"]["P"]["seed_0"]
+            ov_r = agg["overhead_comparison"]["R"]["seed_0"]
+            ov_d = agg["overhead_comparison"]["R_minus_P_deltas"]
+            self.assertAlmostEqual(ov_p["train_wall_seconds"], 123.45, places=6)
+            self.assertAlmostEqual(ov_p["training_loop_elapsed_seconds"], 101.25, places=6)
+            self.assertAlmostEqual(ov_r["train_wall_seconds"], 200.0, places=6)
+            self.assertAlmostEqual(ov_r["training_loop_elapsed_seconds"], 180.0, places=6)
+            self.assertAlmostEqual(ov_d["train_wall_seconds"]["mean"], 200.0 - 123.45, places=6)
+            self.assertAlmostEqual(ov_d["training_loop_elapsed_seconds"]["mean"], 180.0 - 101.25, places=6)
+            # 存储三列显式区分：版本目录实际字节、快照状态文件字节、P 优先索引数组估值（R 无同口径标 None）
+            self.assertGreater(ov_p["storage_overhead_bytes"]["versions_dir_disk_bytes"], 0)
+            self.assertGreater(ov_p["storage_overhead_bytes"]["latest_snapshot_state_file_bytes"], 0)
+            self.assertEqual(ov_p["storage_overhead_bytes"]["priority_index_arrays_estimated_bytes"], 256 * 40)
+            self.assertEqual(ov_r["storage_overhead_bytes"]["versions_dir_disk_bytes"], len(b"r_version_payload_bytes"))
+            self.assertIsNone(ov_r["storage_overhead_bytes"]["latest_snapshot_state_file_bytes"])
+            self.assertIsNone(ov_r["storage_overhead_bytes"]["priority_index_arrays_estimated_bytes"])
+            self.assertIsNone(ov_d["latest_snapshot_state_file_bytes"])
+
+            # R 缺失 wall_seconds / training_summary 时必须记 None 绝不记 0.0
+            e2_missing_time = base / "local_machine" / "e2_missing_time"
+            shutil.copytree(e2_root, e2_missing_time)
+            mt_bd_dir = e2_missing_time / "train" / "branch_r_1m" / "TD3" / "pi1_finetune" / "branch_r_1m_s0" / "closed" / "seed_0"
+            mt_bd = json.loads((mt_bd_dir / "branch_r_done.json").read_text(encoding="utf-8"))
+            mt_bd.pop("wall_seconds", None)
+            atomic_write_json(mt_bd_dir / "branch_r_done.json", mt_bd)
+            (mt_bd_dir / "training_summary.json").unlink()
+            shutil.rmtree(mt_bd_dir / "online_capability")
+            with mock.patch.object(
+                eval_ablation_suite,
+                "load_checkpoint",
+                side_effect=AssertionError("aggregate 严禁加载模型或补算"),
+            ):
+                agg_mt = run_exp03(
+                    mode="aggregate",
+                    input_root=reloc_in,
+                    output_root=reloc_e3,
+                    run_id="agg_missing_time",
+                    seeds=[0],
+                    device="cpu",
+                    local_exp02_root=e2_missing_time,
+                    smoke=True,
+                )
+            ov_r_mt = agg_mt["overhead_comparison"]["R"]["seed_0"]
+            ov_d_mt = agg_mt["overhead_comparison"]["R_minus_P_deltas"]
+            self.assertIsNone(ov_r_mt["train_wall_seconds"])
+            self.assertIsNone(ov_r_mt["training_loop_elapsed_seconds"])
+            self.assertIsNone(ov_r_mt["storage_overhead_bytes"]["versions_dir_disk_bytes"])
+            self.assertIsNone(ov_d_mt["train_wall_seconds"])
+            self.assertIsNone(ov_d_mt["training_loop_elapsed_seconds"])
+            self.assertIsNone(ov_d_mt["versions_dir_disk_bytes"])
 
             # 负例 1：篡改 Exp 1 input_bundle.f0_sha256 必拒
             bad_e1 = base / "local_machine" / "bad_e1_f0"
@@ -1417,6 +1486,174 @@ class TestExp03ErrorReplay(unittest.TestCase):
             self.assertGreater(summary["td3_priority_sampling"]["td3_priority_samples_drawn"], 0)
             self.assertGreater(diag["total_entry_reuses"], 0)
             self.assertTrue(summary["activation_diagnostics"]["priority_feedback_sampled"])
+
+    def test_unseen_miss_diagnostics_attribution_boundaries_missing_fields_and_gate_consistency(self) -> None:
+        """合成数据定向验证：后续才事故、首段确有事件、返航歧义、零损碰撞、缺字段不默认安全、双门与纯UCB门/recorded feasible 一致性。"""
+        # 1) 后续才事故反例：t=0 首跳可行，t=20 第二跳判危险，t=40 唯一撞损，未访全点无返航歧义
+        ep_later_accident = {
+            "case_id": "syn_later",
+            "category": "normal",
+            "seed": 1,
+            "collision": True,
+            "damage": 0.15,
+            "visited": [1, 0],
+            "damage_events": [{"t": 40.0, "delta_damage": 0.15, "damage": 0.15}],
+            "decision": {
+                "trace": [
+                    {"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.05, "dmg_ucb": 0.05},
+                    {"elapsed_time": 20.0, "chosen": 1, "p_coll_ucb": 0.60, "dmg_ucb": 0.20},
+                ]
+            },
+        }
+        st1 = _calc_unseen_miss_subset([ep_later_accident])
+        self.assertEqual(st1["coverage"]["attributable_legs_total"], 2)
+        self.assertEqual(st1["first_hop_damage_miss_num_dual"], 0)
+        self.assertEqual(st1["first_hop_damage_miss_den_dual"], 1)
+        self.assertAlmostEqual(st1["first_hop_damage_miss_rate_dual"], 0.0)
+        self.assertEqual(st1["leg_damage_miss_num_dual"], 0)
+        self.assertEqual(st1["leg_damaged_den_dual"], 1)
+        self.assertAlmostEqual(st1["leg_damage_miss_rate_dual"], 0.0)
+        # 诚实改名的回合参考指标记录初始选点可行且整回合事故，不作为首跳漏报
+        self.assertAlmostEqual(st1["init_decision_feasible_and_episode_accident_rate_dual"], 1.0)
+        self.assertAlmostEqual(st1["all_recorded_decisions_feasible_and_episode_accident_rate_dual"], 0.0)
+
+        # 2) 首段确有事件：t=0 首跳可行，t=12.5 撞损，t=20 第二跳安全且未访全点
+        ep_first_hop_hit = {
+            "case_id": "syn_fh_hit",
+            "category": "normal",
+            "seed": 2,
+            "collision": True,
+            "damage": 0.12,
+            "visited": [1, 0],
+            "damage_events": [{"t": 12.5, "delta_damage": 0.12, "damage": 0.12}],
+            "decision": {
+                "trace": [
+                    {"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.10, "dmg_ucb": 0.05},
+                    {"elapsed_time": 20.0, "chosen": 1, "p_coll_ucb": 0.08, "dmg_ucb": 0.04},
+                ]
+            },
+        }
+        st2 = _calc_unseen_miss_subset([ep_first_hop_hit])
+        self.assertEqual(st2["first_hop_damage_miss_num_dual"], 1)
+        self.assertEqual(st2["first_hop_damage_miss_den_dual"], 1)
+        self.assertAlmostEqual(st2["first_hop_damage_miss_rate_dual"], 1.0)
+        self.assertEqual(st2["leg_damage_miss_num_dual"], 1)
+        self.assertEqual(st2["leg_damage_miss_den_dual"], 2)
+        self.assertAlmostEqual(st2["leg_damage_miss_rate_dual"], 0.5)
+
+        # 3) 返航歧义：visited=[1, 1] 全部航点已访，t=35 > t_1=20 的撞损不能强判到末航点（也不能污染首段）
+        ep_return_ambig = {
+            "case_id": "syn_ret_ambig",
+            "category": "normal",
+            "seed": 3,
+            "collision": True,
+            "damage": 0.20,
+            "visited": [1, 1],
+            "damage_events": [{"t": 35.0, "delta_damage": 0.20, "damage": 0.20}],
+            "decision": {
+                "trace": [
+                    {"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.05, "dmg_ucb": 0.05},
+                    {"elapsed_time": 20.0, "chosen": 1, "p_coll_ucb": 0.05, "dmg_ucb": 0.05},
+                ]
+            },
+        }
+        st3 = _calc_unseen_miss_subset([ep_return_ambig])
+        self.assertEqual(st3["coverage"]["attributable_legs_total"], 1)
+        self.assertEqual(st3["coverage"]["ambiguous_final_return_legs"], 1)
+        self.assertEqual(st3["coverage"]["ambiguous_final_return_damage_events"], 1)
+        self.assertEqual(st3["first_hop_damage_miss_num_dual"], 0)
+        self.assertEqual(st3["leg_damage_miss_num_dual"], 0)
+
+        # 4) 无时间戳零损碰撞（如纯撞墙）单列 unattributable_zero_damage_collision_episodes，不强判航段漏报
+        ep_wall_only = {
+            "case_id": "syn_wall",
+            "category": "normal",
+            "seed": 4,
+            "collision": True,
+            "damage": 0.0,
+            "visited": [1, 0],
+            "damage_events": [],
+            "decision": {
+                "trace": [
+                    {"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.05, "dmg_ucb": 0.05},
+                    {"elapsed_time": 10.0, "chosen": 1, "p_coll_ucb": 0.05, "dmg_ucb": 0.05},
+                ]
+            },
+        }
+        st4 = _calc_unseen_miss_subset([ep_wall_only])
+        self.assertEqual(st4["unattributable_zero_damage_collision_episodes"], 1)
+        self.assertEqual(st4["leg_damage_miss_num_dual"], 0)
+        self.assertEqual(st4["init_decision_feasible_and_episode_accident_num_dual"], 1)
+
+        # 5) 缺字段绝不默认安全：缺 p_coll_ucb 记缺失；仅有 p_coll_ucb 缺 dmg_ucb 时双门记 None 且配对不混用
+        ep_missing_ucb = {
+            "case_id": "syn_no_ucb",
+            "category": "normal",
+            "seed": 5,
+            "collision": True,
+            "damage": 0.10,
+            "visited": [0],
+            "damage_events": [{"t": 5.0, "delta_damage": 0.10, "damage": 0.10}],
+            "decision": {"trace": [{"elapsed_time": 0.0, "chosen": 0}]},
+        }
+        st5a = _calc_unseen_miss_subset([ep_missing_ucb])
+        self.assertEqual(st5a["coverage"]["missing_ucb_gate_legs"], 1)
+        self.assertEqual(st5a["coverage"]["missing_dual_gate_legs"], 1)
+        self.assertIsNone(st5a["leg_damage_miss_rate_ucb"])
+        self.assertIsNone(st5a["leg_damage_miss_rate_dual"])
+
+        ep_missing_dmg_ucb = {
+            "case_id": "syn_no_dmg_ucb",
+            "category": "normal",
+            "seed": 6,
+            "collision": True,
+            "damage": 0.10,
+            "visited": [0],
+            "damage_events": [{"t": 5.0, "delta_damage": 0.10, "damage": 0.10}],
+            "decision": {"trace": [{"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.10}]},
+        }
+        st5b = _calc_unseen_miss_subset([ep_missing_dmg_ucb])
+        self.assertEqual(st5b["coverage"]["missing_ucb_gate_legs"], 0)
+        self.assertEqual(st5b["coverage"]["missing_dual_gate_legs"], 1)
+        self.assertAlmostEqual(st5b["leg_damage_miss_rate_ucb"], 1.0)
+        self.assertIsNone(st5b["leg_damage_miss_rate_dual"])
+
+        # 跨臂配对：一臂缺双门（ep_missing_dmg_ucb）、另一臂有双门（ep_first_hop_hit）-> 双门差值必须为 None，纯 UCB 门可同口径比较
+        d_arm1 = compute_unseen_miss_diagnostics(
+            {0: {"iid_confirm_320": [ep_missing_dmg_ucb], "continual_dynamic": [ep_missing_dmg_ucb]}}, [0]
+        )
+        d_arm2 = compute_unseen_miss_diagnostics(
+            {0: {"iid_confirm_320": [ep_first_hop_hit], "continual_dynamic": [ep_first_hop_hit]}}, [0]
+        )
+        p_diff = compute_paired_unseen_miss_deltas(d_arm1, d_arm2, [0], pair_label="A1 - A2")
+        self.assertIsNone(p_diff["by_scene"]["iid_confirm_320"]["deltas"]["leg_damage_miss_rate_dual"])
+        self.assertIsNotNone(p_diff["by_scene"]["iid_confirm_320"]["deltas"]["leg_damage_miss_rate_ucb"])
+
+        # 6) 门控不一致：t=10 累计损耗 0.75 后，t=20 选点 p_coll_ucb=0.10<=0.25 但 cur_dmg(0.75)+dmg_ucb(0.20)=0.95>=0.90
+        #    -> 重建双门判不可行（不算双门漏报），纯 UCB 门判可行（算 UCB 漏报）；若记录 feasible=True 矛盾，必报 mismatch=1
+        ep_gate_diverge = {
+            "case_id": "syn_gate_div",
+            "category": "normal",
+            "seed": 7,
+            "collision": True,
+            "damage": 0.90,
+            "visited": [1, 0],
+            "damage_events": [
+                {"t": 10.0, "delta_damage": 0.75, "damage": 0.75},
+                {"t": 30.0, "delta_damage": 0.15, "damage": 0.90},
+            ],
+            "decision": {
+                "trace": [
+                    {"elapsed_time": 0.0, "chosen": 0, "p_coll_ucb": 0.40, "dmg_ucb": 0.10, "feasible": False},
+                    {"elapsed_time": 20.0, "chosen": 1, "p_coll_ucb": 0.10, "dmg_ucb": 0.20, "feasible": True},
+                ]
+            },
+        }
+        st6 = _calc_unseen_miss_subset([ep_gate_diverge])
+        self.assertEqual(st6["leg_damage_miss_num_dual"], 0)
+        self.assertEqual(st6["leg_damage_miss_num_ucb"], 1)
+        self.assertEqual(st6["coverage"]["recorded_feasible_checked_legs"], 2)
+        self.assertEqual(st6["coverage"]["dual_gate_vs_recorded_feasible_mismatch_legs"], 1)
 
 
 if __name__ == "__main__":

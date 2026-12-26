@@ -25,6 +25,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import time
@@ -497,6 +498,7 @@ def _verify_branch_p_run_portable(
 
     got_latest_sha = sha256_file(latest_p)
     got_best_sha = sha256_file(best_p)
+    done_wall_seconds: float | None = None
     if require_done_marker:
         mk = json.loads(marker_p.read_text(encoding="utf-8"))
         if mk.get("manifest_sha256") != expected_manifest_sha:
@@ -525,6 +527,16 @@ def _verify_branch_p_run_portable(
             raise RuntimeError("branch_p_done.json actual_critic_updates 失配")
         if list(mk.get("worker_seeds") or []) != exp_wseeds:
             raise RuntimeError("branch_p_done.json worker_seeds 失配")
+        raw_dw = mk.get("wall_seconds")
+        if raw_dw is not None and math.isfinite(float(raw_dw)):
+            done_wall_seconds = float(raw_dw)
+
+    raw_loop_s = tsum.get("training_elapsed_seconds")
+    loop_elapsed_s = (
+        float(raw_loop_s)
+        if raw_loop_s is not None and math.isfinite(float(raw_loop_s))
+        else None
+    )
 
     return {
         "seed": int(expected_seed),
@@ -543,7 +555,8 @@ def _verify_branch_p_run_portable(
         "last_active_version_sha256": got_ver_sha,
         "anchor_episode_ids_sha256": expected_anchor_ids_sha256,
         "worker_seeds": got_wseeds,
-        "training_wall_seconds": float(tsum.get("training_elapsed_seconds", 0.0)),
+        "train_wall_seconds": done_wall_seconds,
+        "training_loop_elapsed_seconds": loop_elapsed_s,
         "coevolution": coev,
         "resume_source_portable": {
             "resume_dir_relpath": expected_resume_dir_relpath,
@@ -617,65 +630,344 @@ def _verify_arm_p_eval_binding_readonly(
     return {**bind, "verified_trace_decisions": checked_decisions}
 
 
-def _trace_item_feasible(ti: dict[str, Any]) -> tuple[bool, str]:
-    if "feasible" in ti and ti["feasible"] is not None:
-        return bool(ti["feasible"]), "exact_feasible_field"
-    return bool(float(ti.get("p_coll_ucb", 0.0)) <= 0.25), "ucb_025_fallback"
+UNSEEN_COLL_THRESHOLD = 0.25
+UNSEEN_DAMAGE_MARGIN = 0.10
+
+
+def _finite_float_or_none(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _collect_storage_overhead_from_branch_dir(
+    branch_dir: Path,
+    *,
+    snapshot_state_filename: str,
+    priority_index_arrays_estimated_bytes: int | None,
+) -> dict[str, int | None]:
+    """区分版本目录实际磁盘占用、最新诊断快照状态文件实际字节与优先索引数组估值，无同口径数据时显式标 None。"""
+    versions_dir = branch_dir / "online_capability" / "versions"
+    versions_bytes: int | None = None
+    if versions_dir.is_dir() and not versions_dir.is_symlink():
+        versions_bytes = sum(int(fp.stat().st_size) for fp in versions_dir.iterdir() if fp.is_file() and not fp.is_symlink())
+
+    snap_state_bytes: int | None = None
+    snaps_root = branch_dir / "snapshots"
+    if snaps_root.is_dir() and not snaps_root.is_symlink():
+        cand_snaps = sorted(
+            (d for d in snaps_root.iterdir() if d.is_dir() and d.name.startswith("step_") and not d.is_symlink()),
+            key=lambda p: p.name,
+        )
+        for sd in reversed(cand_snaps):
+            sf = sd / "coevolution_state" / snapshot_state_filename
+            if sf.is_file() and not sf.is_symlink():
+                snap_state_bytes = int(sf.stat().st_size)
+                break
+
+    return {
+        "versions_dir_disk_bytes": versions_bytes,
+        "latest_snapshot_state_file_bytes": snap_state_bytes,
+        "priority_index_arrays_estimated_bytes": (
+            int(priority_index_arrays_estimated_bytes) if priority_index_arrays_estimated_bytes is not None else None
+        ),
+    }
 
 
 def _calc_unseen_miss_subset(recs: list[dict[str, Any]]) -> dict[str, Any]:
-    """统计未见评估场景上的回合级与首跳级漏报诊断（SafeStep OFF，确定性部署）。"""
+    """统计未见评估场景上的可归属撞损航段漏报代理指标（跨臂统一口径）与诚实命名的回合级参考指标。
+
+    严格规则（跨 A/F/R/P 全部臂逐公式一致，不混用口径、缺字段不默认安全）：
+      1. 可归属航段区间定义：
+         - 对第 k = 0 .. L-2 次选点，唯一归属时间区间为 (t_k, t_{k+1}]（绝无返航段歧义）；
+         - 对末次选点 k = L-1，仅当 visited 列表明确存在未访问航点（即整回合未进入未记录的返航/终点段 target=-1）
+           时，区间 (t_{L-1}, +inf) 可归属到第 L-1 航段；若全部航点已访问或 visited 缺失，
+           则末段合并了末航点与返航段，不强行归属，计入 ambiguous_final_return_legs；
+         - 仅统计具备有效时间戳与 delta_damage > 0 的 damage_events（明确标注为“可时间归属撞损代理指标”，
+           无时间戳的纯撞墙零损碰撞单独计入 unattributable_zero_damage_collision_episodes，不强判到具体航段）。
+      2. 统一门控判据（跨所有臂用同一公式从原始记录字段重建，绝不混用 R/P 的 feasible 与 A/F 的 UCB 回退）：
+         - 重建双门（reconstructed_dual_gate）：p_coll_ucb <= 0.25 且 cur_damage(t_k) + dmg_ucb < 0.90，
+           其中 cur_damage(t_k) 由 t <= t_k 的累计 damage_events 重建；缺 p_coll_ucb 或 dmg_ucb 或 damage_events 记缺失，不默认安全；
+         - 纯碰撞风险门（ucb_025_only_gate）：p_coll_ucb <= 0.25（明确仅反映碰撞风险门）；缺 p_coll_ucb 记缺失；
+         - 若记录本身含 feasible 字段（R/P），额外核对其与重建双门的一致性并报告 dual_gate_vs_recorded_feasible_mismatch_legs。
+      3. 保留的回合级参考指标如实命名（init_decision_feasible_and_episode_accident_* 与
+         all_recorded_decisions_feasible_and_episode_accident_*），明确不作为航段或首跳漏报。
+    """
     n_ep = len(recs)
-    n_accident = 0
-    n_miss_all_feas = 0
-    n_miss_first_hop = 0
-    n_overest_safe = 0
-    n_dec = 0
-    n_dec_feas = 0
+    n_accident_ep = 0
+    n_missing_time_or_events_ep = 0
+    n_unattr_zero_dmg_coll_ep = 0
+
+    # 航段级可归属撞损代理计数（分子、分母、覆盖与缺失/歧义显式分列）
+    attr_legs_total = 0
+    ambiguous_final_return_legs = 0
+    ambiguous_final_return_damage_events = 0
+    unattributable_damage_events = 0
+    missing_ucb_gate_legs = 0
+    missing_dual_gate_legs = 0
+
+    leg_eval_dual = 0
+    leg_miss_dual = 0
+    leg_damaged_dual = 0
+    leg_overest_nodmg_dual = 0
+    fh_eval_dual = 0
+    fh_miss_dual = 0
+    fh_damaged_dual = 0
+
+    leg_eval_ucb = 0
+    leg_miss_ucb = 0
+    leg_damaged_ucb = 0
+    fh_eval_ucb = 0
+    fh_miss_ucb = 0
+    fh_damaged_ucb = 0
+
+    rec_feas_checked_legs = 0
+    dual_vs_rec_mismatch_legs = 0
+
+    # 诚实命名的回合级参考指标（非航段/非首跳漏报，使用同一重建双门与纯 UCB 门）
+    ep_init_eval_dual = 0
+    ep_init_feas_and_acc_dual = 0
+    ep_all_eval_dual = 0
+    ep_all_feas_and_acc_dual = 0
+    ep_init_eval_ucb = 0
+    ep_init_feas_and_acc_ucb = 0
+
+    dec_total_recorded = 0
+    dec_eval_dual = 0
+    dec_pass_dual = 0
     ucb_vals: list[float] = []
     mean_vals: list[float] = []
-    source_counts = {"exact_feasible_field": 0, "ucb_025_fallback": 0}
 
     for r in recs:
-        had_accident = bool(r.get("collision", False)) or (float(r.get("damage", 0.0)) > 1e-9)
-        if had_accident:
-            n_accident += 1
+        had_ep_accident = bool(r.get("collision", False)) or (float(r.get("damage", 0.0) or 0.0) > 1e-9)
+        if had_ep_accident:
+            n_accident_ep += 1
+
+        raw_de = r.get("damage_events")
+        de_valid = isinstance(raw_de, list)
+        parsed_events: list[tuple[float, float, float | None]] = []
+        if de_valid:
+            for ev in raw_de:
+                if not isinstance(ev, dict):
+                    de_valid = False
+                    break
+                ev_t = _finite_float_or_none(ev.get("t"))
+                ev_dd = _finite_float_or_none(ev.get("delta_damage"))
+                ev_cum = _finite_float_or_none(ev.get("damage"))
+                if ev_t is None or ev_dd is None:
+                    de_valid = False
+                    break
+                if ev_dd > 1e-9:
+                    parsed_events.append((ev_t, ev_dd, ev_cum))
+            parsed_events.sort(key=lambda x: x[0])
+
+        if de_valid and bool(r.get("collision", False)) and len(parsed_events) == 0:
+            n_unattr_zero_dmg_coll_ep += 1
+
         tr = (r.get("decision") or {}).get("trace") or []
-        ep_feas_flags: list[bool] = []
+        if not isinstance(tr, list) or len(tr) == 0 or not de_valid:
+            n_missing_time_or_events_ep += 1
+            continue
+
+        # 校验全部选点时间戳非缺失且单调不减
+        trace_times: list[float] = []
+        trace_time_ok = True
         for ti in tr:
-            f_ok, src = _trace_item_feasible(ti)
-            ep_feas_flags.append(f_ok)
-            source_counts[src] += 1
-            n_dec += 1
-            if f_ok:
-                n_dec_feas += 1
-            if "p_coll_ucb" in ti and ti["p_coll_ucb"] is not None:
-                ucb_vals.append(float(ti["p_coll_ucb"]))
-            if "p_coll_mean" in ti and ti["p_coll_mean"] is not None:
-                mean_vals.append(float(ti["p_coll_mean"]))
-        if ep_feas_flags:
-            if had_accident and all(ep_feas_flags):
-                n_miss_all_feas += 1
-            if had_accident and ep_feas_flags[0]:
-                n_miss_first_hop += 1
-            if (not had_accident) and any(not f for f in ep_feas_flags):
-                n_overest_safe += 1
+            t_val = _finite_float_or_none(ti.get("elapsed_time")) if isinstance(ti, dict) else None
+            if t_val is None or (trace_times and t_val < trace_times[-1] - 1e-9):
+                trace_time_ok = False
+                break
+            trace_times.append(t_val)
+        if not trace_time_ok:
+            n_missing_time_or_events_ep += 1
+            continue
+
+        # 统计不晚于首个选点时间戳的异常撞损事件（理论上应为 0）
+        for ev_t, _, _ in parsed_events:
+            if ev_t <= trace_times[0]:
+                unattributable_damage_events += 1
+
+        # 逐选点重建门控（同一公式应用于所有臂）
+        L = len(tr)
+        dual_flags: list[bool | None] = []
+        ucb_flags: list[bool | None] = []
+        for k in range(L):
+            ti = tr[k]
+            dec_total_recorded += 1
+            t_k = trace_times[k]
+            p_u = _finite_float_or_none(ti.get("p_coll_ucb"))
+            p_m = _finite_float_or_none(ti.get("p_coll_mean"))
+            d_u = _finite_float_or_none(ti.get("dmg_ucb"))
+            if p_u is not None:
+                ucb_vals.append(p_u)
+            if p_m is not None:
+                mean_vals.append(p_m)
+
+            # 重建决策时刻 t_k 的当前累积损耗 cur_damage(t_k)
+            cur_dmg_tk = 0.0
+            for ev_t, ev_dd, ev_cum in parsed_events:
+                if ev_t <= t_k:
+                    cur_dmg_tk = ev_cum if ev_cum is not None else (cur_dmg_tk + ev_dd)
+                else:
+                    break
+
+            u_ok = (p_u <= UNSEEN_COLL_THRESHOLD) if p_u is not None else None
+            d_ok = (
+                (p_u <= UNSEEN_COLL_THRESHOLD) and ((cur_dmg_tk + d_u) < (1.0 - UNSEEN_DAMAGE_MARGIN))
+                if (p_u is not None and d_u is not None)
+                else None
+            )
+            ucb_flags.append(u_ok)
+            dual_flags.append(d_ok)
+            if d_ok is not None:
+                dec_eval_dual += 1
+                if d_ok:
+                    dec_pass_dual += 1
+
+        # 回合级参考指标（诚实命名，不冒充航段/首跳漏报）
+        if dual_flags[0] is not None:
+            ep_init_eval_dual += 1
+            if dual_flags[0] and had_ep_accident:
+                ep_init_feas_and_acc_dual += 1
+        if all(f is not None for f in dual_flags):
+            ep_all_eval_dual += 1
+            if all(bool(f) for f in dual_flags) and had_ep_accident:
+                ep_all_feas_and_acc_dual += 1
+        if ucb_flags[0] is not None:
+            ep_init_eval_ucb += 1
+            if ucb_flags[0] and had_ep_accident:
+                ep_init_feas_and_acc_ucb += 1
+
+        # 判断末次选点 k = L - 1 是否可无歧义归属：仅当 visited 明确存在未访问航点（绝未进入未记录返航/终点段）
+        vis = r.get("visited")
+        unvisited_remaining = (
+            isinstance(vis, list) and len(vis) > 0 and sum(int(x) for x in vis) < len(vis)
+        )
+        n_attr_in_ep = L if unvisited_remaining else (L - 1)
+        if not unvisited_remaining:
+            ambiguous_final_return_legs += 1
+            for ev_t, _, _ in parsed_events:
+                if ev_t > trace_times[L - 1]:
+                    ambiguous_final_return_damage_events += 1
+
+        for k in range(n_attr_in_ep):
+            t_start = trace_times[k]
+            t_end = trace_times[k + 1] if (k + 1) < L else float("inf")
+            leg_had_dmg = any((t_start < ev_t <= t_end) for ev_t, _, _ in parsed_events)
+            attr_legs_total += 1
+
+            d_ok = dual_flags[k]
+            u_ok = ucb_flags[k]
+            ti = tr[k]
+            if "feasible" in ti and ti["feasible"] is not None:
+                rec_feas_checked_legs += 1
+                if d_ok is not None and (bool(d_ok) != bool(ti["feasible"])):
+                    dual_vs_rec_mismatch_legs += 1
+
+            if d_ok is None:
+                missing_dual_gate_legs += 1
+            else:
+                leg_eval_dual += 1
+                if leg_had_dmg:
+                    leg_damaged_dual += 1
+                if d_ok and leg_had_dmg:
+                    leg_miss_dual += 1
+                elif (not d_ok) and (not leg_had_dmg):
+                    leg_overest_nodmg_dual += 1
+                if k == 0:
+                    fh_eval_dual += 1
+                    if leg_had_dmg:
+                        fh_damaged_dual += 1
+                    if d_ok and leg_had_dmg:
+                        fh_miss_dual += 1
+
+            if u_ok is None:
+                missing_ucb_gate_legs += 1
+            else:
+                leg_eval_ucb += 1
+                if leg_had_dmg:
+                    leg_damaged_ucb += 1
+                if u_ok and leg_had_dmg:
+                    leg_miss_ucb += 1
+                if k == 0:
+                    fh_eval_ucb += 1
+                    if leg_had_dmg:
+                        fh_damaged_ucb += 1
+                    if u_ok and leg_had_dmg:
+                        fh_miss_ucb += 1
 
     return {
+        "proxy_definition": "attributable_damage_event_legs_uniform_gate",
+        "gate_thresholds": {
+            "coll_threshold_ucb": UNSEEN_COLL_THRESHOLD,
+            "damage_margin": UNSEEN_DAMAGE_MARGIN,
+        },
         "episodes_total": int(n_ep),
-        "accident_episodes": int(n_accident),
-        "miss_all_feasible_episodes": int(n_miss_all_feas),
-        "miss_all_feasible_rate": float(n_miss_all_feas / n_ep) if n_ep > 0 else 0.0,
-        "miss_given_accident_rate": (float(n_miss_all_feas / n_accident) if n_accident > 0 else None),
-        "first_hop_miss_episodes": int(n_miss_first_hop),
-        "first_hop_miss_rate": float(n_miss_first_hop / n_ep) if n_ep > 0 else 0.0,
-        "overestimated_safe_episodes": int(n_overest_safe),
-        "overestimated_safe_rate": float(n_overest_safe / n_ep) if n_ep > 0 else 0.0,
-        "decisions_total": int(n_dec),
-        "decisions_feasible_rate": float(n_dec_feas / n_dec) if n_dec > 0 else None,
+        "accident_episodes": int(n_accident_ep),
+        "missing_time_or_events_episodes": int(n_missing_time_or_events_ep),
+        "unattributable_zero_damage_collision_episodes": int(n_unattr_zero_dmg_coll_ep),
+        "coverage": {
+            "attributable_legs_total": int(attr_legs_total),
+            "attributable_legs_evaluated_dual_gate": int(leg_eval_dual),
+            "attributable_legs_evaluated_ucb_gate": int(leg_eval_ucb),
+            "ambiguous_final_return_legs": int(ambiguous_final_return_legs),
+            "missing_dual_gate_legs": int(missing_dual_gate_legs),
+            "missing_ucb_gate_legs": int(missing_ucb_gate_legs),
+            "ambiguous_final_return_damage_events": int(ambiguous_final_return_damage_events),
+            "unattributable_damage_events": int(unattributable_damage_events),
+            "recorded_feasible_checked_legs": int(rec_feas_checked_legs),
+            "dual_gate_vs_recorded_feasible_mismatch_legs": int(dual_vs_rec_mismatch_legs),
+        },
+        # 航段级可归属撞损代理（统一重建双门）
+        "leg_damage_miss_num_dual": int(leg_miss_dual),
+        "leg_damage_miss_den_dual": int(leg_eval_dual),
+        "leg_damage_miss_rate_dual": (float(leg_miss_dual / leg_eval_dual) if leg_eval_dual > 0 else None),
+        "leg_damaged_den_dual": int(leg_damaged_dual),
+        "leg_damage_miss_given_damaged_rate_dual": (
+            float(leg_miss_dual / leg_damaged_dual) if leg_damaged_dual > 0 else None
+        ),
+        "leg_overestimated_no_damage_num_dual": int(leg_overest_nodmg_dual),
+        "leg_overestimated_no_damage_rate_dual": (
+            float(leg_overest_nodmg_dual / leg_eval_dual) if leg_eval_dual > 0 else None
+        ),
+        "first_hop_damage_miss_num_dual": int(fh_miss_dual),
+        "first_hop_damage_miss_den_dual": int(fh_eval_dual),
+        "first_hop_damage_miss_rate_dual": (float(fh_miss_dual / fh_eval_dual) if fh_eval_dual > 0 else None),
+        "first_hop_damaged_den_dual": int(fh_damaged_dual),
+        # 航段级可归属撞损代理（统一纯碰撞风险门 UCB<=0.25）
+        "leg_damage_miss_num_ucb": int(leg_miss_ucb),
+        "leg_damage_miss_den_ucb": int(leg_eval_ucb),
+        "leg_damage_miss_rate_ucb": (float(leg_miss_ucb / leg_eval_ucb) if leg_eval_ucb > 0 else None),
+        "leg_damaged_den_ucb": int(leg_damaged_ucb),
+        "first_hop_damage_miss_num_ucb": int(fh_miss_ucb),
+        "first_hop_damage_miss_den_ucb": int(fh_eval_ucb),
+        "first_hop_damage_miss_rate_ucb": (float(fh_miss_ucb / fh_eval_ucb) if fh_eval_ucb > 0 else None),
+        "first_hop_damaged_den_ucb": int(fh_damaged_ucb),
+        # 诚实命名的回合级参考指标（非航段/非首跳漏报）
+        "init_decision_feasible_and_episode_accident_num_dual": int(ep_init_feas_and_acc_dual),
+        "init_decision_feasible_and_episode_accident_den_dual": int(ep_init_eval_dual),
+        "init_decision_feasible_and_episode_accident_rate_dual": (
+            float(ep_init_feas_and_acc_dual / ep_init_eval_dual) if ep_init_eval_dual > 0 else None
+        ),
+        "all_recorded_decisions_feasible_and_episode_accident_num_dual": int(ep_all_feas_and_acc_dual),
+        "all_recorded_decisions_feasible_and_episode_accident_den_dual": int(ep_all_eval_dual),
+        "all_recorded_decisions_feasible_and_episode_accident_rate_dual": (
+            float(ep_all_feas_and_acc_dual / ep_all_eval_dual) if ep_all_eval_dual > 0 else None
+        ),
+        "init_decision_feasible_and_episode_accident_num_ucb": int(ep_init_feas_and_acc_ucb),
+        "init_decision_feasible_and_episode_accident_den_ucb": int(ep_init_eval_ucb),
+        "init_decision_feasible_and_episode_accident_rate_ucb": (
+            float(ep_init_feas_and_acc_ucb / ep_init_eval_ucb) if ep_init_eval_ucb > 0 else None
+        ),
+        "decisions_total_recorded": int(dec_total_recorded),
+        "decisions_evaluated_dual": int(dec_eval_dual),
+        "decisions_dual_gate_pass_rate": (float(dec_pass_dual / dec_eval_dual) if dec_eval_dual > 0 else None),
         "mean_p_coll_ucb": float(np.mean(ucb_vals)) if ucb_vals else None,
         "mean_p_coll_mean": float(np.mean(mean_vals)) if mean_vals else None,
-        "feasible_source_breakdown": source_counts,
     }
 
 
@@ -683,16 +975,22 @@ def compute_unseen_miss_diagnostics(
     per_seed_evals: dict[int, dict[str, list[dict[str, Any]]]],
     seeds: list[int],
 ) -> dict[str, Any]:
-    """按 IID 六类/汇总与连续部署汇总单臂未见场景漏报诊断。"""
+    """按 IID 六类/汇总与连续部署汇总单臂未见场景可归属撞损航段漏报代理与回合参考诊断。"""
     categories = sorted(
         {str(r.get("category")) for s in seeds for r in per_seed_evals[s]["iid_confirm_320"]},
         key=lambda c: IID_CATEGORIES_ORDER.index(c) if c in IID_CATEGORIES_ORDER else 999,
     )
     metric_keys = (
-        "miss_all_feasible_rate",
-        "first_hop_miss_rate",
-        "overestimated_safe_rate",
-        "decisions_feasible_rate",
+        "leg_damage_miss_rate_dual",
+        "leg_damage_miss_given_damaged_rate_dual",
+        "leg_overestimated_no_damage_rate_dual",
+        "first_hop_damage_miss_rate_dual",
+        "leg_damage_miss_rate_ucb",
+        "first_hop_damage_miss_rate_ucb",
+        "init_decision_feasible_and_episode_accident_rate_dual",
+        "all_recorded_decisions_feasible_and_episode_accident_rate_dual",
+        "init_decision_feasible_and_episode_accident_rate_ucb",
+        "decisions_dual_gate_pass_rate",
         "mean_p_coll_ucb",
         "mean_p_coll_mean",
     )
@@ -702,8 +1000,28 @@ def compute_unseen_miss_diagnostics(
         for k in metric_keys:
             vals = [per_seed_map[s].get(k) for s in seeds]
             agg_metrics[k] = _mean_sd([float(v) for v in vals]) if all(v is not None for v in vals) else None
+        cov_keys = (
+            "attributable_legs_total",
+            "attributable_legs_evaluated_dual_gate",
+            "attributable_legs_evaluated_ucb_gate",
+            "ambiguous_final_return_legs",
+            "missing_dual_gate_legs",
+            "missing_ucb_gate_legs",
+            "ambiguous_final_return_damage_events",
+            "unattributable_damage_events",
+            "recorded_feasible_checked_legs",
+            "dual_gate_vs_recorded_feasible_mismatch_legs",
+        )
+        cov_totals = {ck: int(sum(int(per_seed_map[s]["coverage"][ck]) for s in seeds)) for ck in cov_keys}
+        cov_totals["missing_time_or_events_episodes"] = int(
+            sum(int(per_seed_map[s]["missing_time_or_events_episodes"]) for s in seeds)
+        )
+        cov_totals["unattributable_zero_damage_collision_episodes"] = int(
+            sum(int(per_seed_map[s]["unattributable_zero_damage_collision_episodes"]) for s in seeds)
+        )
         return {
             "metrics": agg_metrics,
+            "coverage_totals": cov_totals,
             "per_seed": {f"seed_{s}": per_seed_map[s] for s in seeds},
         }
 
@@ -723,7 +1041,11 @@ def compute_unseen_miss_diagnostics(
     by_scene["continual_dynamic"] = _agg(
         {s: _calc_unseen_miss_subset(per_seed_evals[s]["continual_dynamic"]) for s in seeds}
     )
-    return {"seeds": [int(s) for s in seeds], "by_scene": by_scene}
+    return {
+        "proxy_definition": "attributable_damage_event_legs_uniform_gate",
+        "seeds": [int(s) for s in seeds],
+        "by_scene": by_scene,
+    }
 
 
 def compute_paired_unseen_miss_deltas(
@@ -733,13 +1055,23 @@ def compute_paired_unseen_miss_deltas(
     *,
     pair_label: str,
 ) -> dict[str, Any]:
-    """计算两臂在未见评估场景上的配对漏报变化（first - second）。"""
+    """按跨臂严格同口径计算未见评估场景配对变化（first - second）；任一臂该口径缺失则列 None，绝不混用。"""
+    compare_keys = (
+        "leg_damage_miss_rate_dual",
+        "first_hop_damage_miss_rate_dual",
+        "leg_overestimated_no_damage_rate_dual",
+        "leg_damage_miss_rate_ucb",
+        "first_hop_damage_miss_rate_ucb",
+        "init_decision_feasible_and_episode_accident_rate_dual",
+        "all_recorded_decisions_feasible_and_episode_accident_rate_dual",
+        "mean_p_coll_ucb",
+    )
     out_scenes: dict[str, Any] = {}
     for sname in ("iid_confirm_320", "continual_dynamic"):
         ps_a = diag_first["by_scene"][sname]["per_seed"]
         ps_b = diag_second["by_scene"][sname]["per_seed"]
         deltas: dict[str, Any] = {}
-        for k in ("miss_all_feasible_rate", "first_hop_miss_rate", "overestimated_safe_rate", "mean_p_coll_ucb"):
+        for k in compare_keys:
             vals = []
             for s in seeds:
                 va = ps_a[f"seed_{s}"].get(k)
@@ -749,8 +1081,20 @@ def compute_paired_unseen_miss_deltas(
                     break
                 vals.append(float(va) - float(vb))
             deltas[k] = _mean_sd(vals) if len(vals) == len(seeds) else None
-        out_scenes[sname] = {"deltas": deltas}
-    return {"pair": pair_label, "by_scene": out_scenes}
+        out_scenes[sname] = {
+            "deltas": deltas,
+            "gate_consistency_mismatch_first": int(
+                diag_first["by_scene"][sname]["coverage_totals"]["dual_gate_vs_recorded_feasible_mismatch_legs"]
+            ),
+            "gate_consistency_mismatch_second": int(
+                diag_second["by_scene"][sname]["coverage_totals"]["dual_gate_vs_recorded_feasible_mismatch_legs"]
+            ),
+        }
+    return {
+        "pair": pair_label,
+        "proxy_definition": "attributable_damage_event_legs_uniform_gate",
+        "by_scene": out_scenes,
+    }
 
 
 def run_migration_smoke(
@@ -1257,11 +1601,29 @@ def _load_readonly_exp02_arm_r(
         }
         coev_r_p = branch_r_dir / "coevolution_summary.json"
         coev_r = json.loads(coev_r_p.read_text(encoding="utf-8")) if coev_r_p.is_file() else {}
+        tsum_r_p = branch_r_dir / "training_summary.json"
+        tsum_r = json.loads(tsum_r_p.read_text(encoding="utf-8")) if tsum_r_p.is_file() else {}
+        coev_r_wall = copy.deepcopy(coev_r.get("wall_seconds") or {})
         r_overheads[s] = {
-            "train_wall_seconds": float(bd.get("wall_seconds", 0.0)),
-            "eval_wall_seconds": float(meta.get("wall_seconds", 0.0)),
-            "sim_steps": copy.deepcopy(bd.get("sim_steps") or coev_r.get("sim_steps") or {}),
-            "coevolution_wall_seconds": copy.deepcopy(coev_r.get("wall_seconds") or {}),
+            "train_wall_seconds": _finite_float_or_none(bd.get("wall_seconds")),
+            "training_loop_elapsed_seconds": _finite_float_or_none(tsum_r.get("training_elapsed_seconds")),
+            "eval_wall_seconds": _finite_float_or_none(meta.get("wall_seconds")),
+            "sim_steps": copy.deepcopy(bd.get("sim_steps") or coev_r.get("sim_steps") or None),
+            "coevolution_wall_seconds": (
+                {
+                    "rollout_total": _finite_float_or_none(coev_r_wall.get("rollout_total")),
+                    "capability_update_total": _finite_float_or_none(coev_r_wall.get("capability_update_total")),
+                    "windows_total": _finite_float_or_none(coev_r_wall.get("windows_total")),
+                    "priority_index_total": None,
+                }
+                if coev_r_wall
+                else None
+            ),
+            "storage_overhead_bytes": _collect_storage_overhead_from_branch_dir(
+                branch_r_dir,
+                snapshot_state_filename="curriculum_state.pt",
+                priority_index_arrays_estimated_bytes=None,
+            ),
         }
     return r_evals, {"exp02_manifest_sha256": e2_mf_sha, "per_seed": r_metas}, r_overheads
 
@@ -1332,9 +1694,17 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
 
     unseen_miss = report.get("unseen_miss_diagnostics") or {}
     if unseen_miss:
-        lines.extend(["## 未见评估场景漏报诊断（SafeStep OFF）", ""])
-        lines.append("| 臂 | 套件 | 全可行仍事故率 (%) | 首跳可行仍事故率 (%) | 高估安全率 (%) | 均值 p_coll_ucb |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
+        lines.extend(
+            [
+                "## 未见评估场景可归属撞损航段漏报代理与回合参考（SafeStep OFF，跨臂统一门控）",
+                "",
+                "> 注：航段级指标仅覆盖可时间归属的 `damage_events` 撞损代理（不含无时间戳零损撞墙与已访全点后的返航歧义末段）；"
+                "回合级列已如实命名，不作为首跳或航段漏报。",
+                "",
+                "| 臂 | 套件 | 可归属航段撞损漏报率·双门 (%) | 首段撞损漏报率·双门 (%) | 航段撞损漏报率·UCB≤0.25 (%) | 初始选点可行且整回合事故率·双门 (%) | 均值 p_coll_ucb |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
         for arm_k, um in unseen_miss.items():
             bs = um.get("by_scene") or {}
             for sname in ("iid_confirm_320", "continual_dynamic"):
@@ -1342,10 +1712,35 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
                     continue
                 m = bs[sname].get("metrics") or {}
                 lines.append(
-                    f"| {arm_k} | {sname} | {_fmt_ms(m.get('miss_all_feasible_rate'), scale=100.0)} | "
-                    f"{_fmt_ms(m.get('first_hop_miss_rate'), scale=100.0)} | "
-                    f"{_fmt_ms(m.get('overestimated_safe_rate'), scale=100.0)} | "
+                    f"| {arm_k} | {sname} | {_fmt_ms(m.get('leg_damage_miss_rate_dual'), scale=100.0)} | "
+                    f"{_fmt_ms(m.get('first_hop_damage_miss_rate_dual'), scale=100.0)} | "
+                    f"{_fmt_ms(m.get('leg_damage_miss_rate_ucb'), scale=100.0)} | "
+                    f"{_fmt_ms(m.get('init_decision_feasible_and_episode_accident_rate_dual'), scale=100.0)} | "
                     f"{_fmt_ms(m.get('mean_p_coll_ucb'), digits=4)} |"
+                )
+        lines.append("")
+
+    paired_miss = report.get("paired_unseen_miss_deltas") or {}
+    if paired_miss:
+        lines.extend(
+            [
+                "## 未见场景配对撞损漏报代理差值（跨臂同口径，缺项列 N/A）",
+                "",
+                "| 对比 | 套件 | Δ可归属航段撞损漏报·双门 (%) | Δ首段撞损漏报·双门 (%) | Δ航段撞损漏报·UCB≤0.25 (%) | Δ均值 p_coll_ucb |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for pk, pm in paired_miss.items():
+            bs = pm.get("by_scene") or {}
+            for sname in ("iid_confirm_320", "continual_dynamic"):
+                if sname not in bs:
+                    continue
+                d = bs[sname].get("deltas") or {}
+                lines.append(
+                    f"| {pk} | {sname} | {_fmt_ms(d.get('leg_damage_miss_rate_dual'), scale=100.0, signed=True)} | "
+                    f"{_fmt_ms(d.get('first_hop_damage_miss_rate_dual'), scale=100.0, signed=True)} | "
+                    f"{_fmt_ms(d.get('leg_damage_miss_rate_ucb'), scale=100.0, signed=True)} | "
+                    f"{_fmt_ms(d.get('mean_p_coll_ucb'), digits=4, signed=True)} |"
                 )
         lines.append("")
     return "\n".join(lines) + "\n"
@@ -1843,6 +2238,7 @@ def run_exp03(
                     "wall_seconds": tr_wall,
                 }
                 atomic_write_json(marker_p, done_payload)
+                ledger["train_wall_seconds"] = float(tr_wall)
                 if drive_root is not None:
                     sync_batch_to_drive_atomic(
                         branch_dir,
@@ -1982,16 +2378,35 @@ def run_exp03(
         arms_summary["P"] = compute_arm_summary(arm_p_evals, seed_seq, smoke=smoke)
         unseen_miss_diagnostics["P"] = compute_unseen_miss_diagnostics(arm_p_evals, seed_seq)
 
-        # 单列实验 3 时间、存储与额外仿真开销（验证低成本目标）
+        # 单列实验 3 时间、存储与额外仿真开销（与 Arm R 严格同口径：外层 branch_*_done.wall_seconds、内层 training_elapsed_seconds、缺失记 None）
         p_overhead_per_seed: dict[str, Any] = {}
         for s in seed_seq:
             coev_p = branch_ledgers[s]["coevolution"]
+            p_branch_dir = Path(branch_ledgers[s]["run_dir"])
+            p_coev_wall = copy.deepcopy(coev_p.get("wall_seconds") or {})
+            p_est_arr = (coev_p.get("storage_overhead_bytes") or {}).get("priority_index_arrays_bytes")
             p_overhead_per_seed[f"seed_{s}"] = {
-                "training_wall_seconds": float(branch_ledgers[s]["training_wall_seconds"]),
-                "eval_wall_seconds": float(seed_ledgers[str(s)]["arm_P_eval"]["wall_seconds"] or 0.0),
-                "sim_steps": copy.deepcopy(coev_p["sim_steps"]),
-                "coevolution_wall_seconds": copy.deepcopy(coev_p["wall_seconds"]),
-                "storage_overhead_bytes": copy.deepcopy(coev_p["storage_overhead_bytes"]),
+                "train_wall_seconds": _finite_float_or_none(branch_ledgers[s].get("train_wall_seconds")),
+                "training_loop_elapsed_seconds": _finite_float_or_none(
+                    branch_ledgers[s].get("training_loop_elapsed_seconds")
+                ),
+                "eval_wall_seconds": _finite_float_or_none(seed_ledgers[str(s)]["arm_P_eval"].get("wall_seconds")),
+                "sim_steps": copy.deepcopy(coev_p.get("sim_steps")),
+                "coevolution_wall_seconds": (
+                    {
+                        "rollout_total": _finite_float_or_none(p_coev_wall.get("rollout_total")),
+                        "capability_update_total": _finite_float_or_none(p_coev_wall.get("capability_update_total")),
+                        "windows_total": _finite_float_or_none(p_coev_wall.get("windows_total")),
+                        "priority_index_total": _finite_float_or_none(p_coev_wall.get("priority_index_total")),
+                    }
+                    if p_coev_wall
+                    else None
+                ),
+                "storage_overhead_bytes": _collect_storage_overhead_from_branch_dir(
+                    p_branch_dir,
+                    snapshot_state_filename="priority_index_state.pt",
+                    priority_index_arrays_estimated_bytes=p_est_arr,
+                ),
             }
         overhead_comparison["P"] = p_overhead_per_seed
 
@@ -2052,6 +2467,29 @@ def run_exp03(
                 unseen_miss_diagnostics["R"], unseen_miss_diagnostics["P"], seed_seq, pair_label="R - P"
             )
             overhead_comparison["R"] = {f"seed_{s}": r_overheads[s] for s in seed_seq}
+            # 同口径 R - P 开销差值（任一臂缺失字段记 None，绝不以 0 代替缺失）
+            rp_ov_deltas: dict[str, Any] = {}
+            for metric_name, getter in (
+                ("train_wall_seconds", lambda o: o.get("train_wall_seconds")),
+                ("training_loop_elapsed_seconds", lambda o: o.get("training_loop_elapsed_seconds")),
+                ("eval_wall_seconds", lambda o: o.get("eval_wall_seconds")),
+                ("sim_steps_total_used", lambda o: (o.get("sim_steps") or {}).get("total_used")),
+                ("versions_dir_disk_bytes", lambda o: (o.get("storage_overhead_bytes") or {}).get("versions_dir_disk_bytes")),
+                (
+                    "latest_snapshot_state_file_bytes",
+                    lambda o: (o.get("storage_overhead_bytes") or {}).get("latest_snapshot_state_file_bytes"),
+                ),
+            ):
+                diffs = []
+                for s in seed_seq:
+                    vr = _finite_float_or_none(getter(r_overheads[s]))
+                    vp = _finite_float_or_none(getter(p_overhead_per_seed[f"seed_{s}"]))
+                    if vr is None or vp is None:
+                        diffs = []
+                        break
+                    diffs.append(vr - vp)
+                rp_ov_deltas[metric_name] = _mean_sd(diffs) if len(diffs) == len(seed_seq) else None
+            overhead_comparison["R_minus_P_deltas"] = rp_ov_deltas
 
     report: dict[str, Any] = {
         "experiment_id": "exp03_error_replay",
