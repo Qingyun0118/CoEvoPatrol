@@ -96,19 +96,23 @@ class Agent:
         return np.clip(actions, -1.0, 1.0).astype(np.float32)
 
     def observe(self, transition):
-        """接收 trainer 已编码的经验，包括 warmup 随机动作。"""
+        """接收 trainer 已编码的经验，包括 warmup 随机动作；返回写入的 (slot, generation)。"""
         if self.buffer is None:
             self.buffer = ReplayBuffer(self.state_dim, self.action_dim,
                                        self.config["buffer_size"], seed=self._buffer_seed)
-        self.buffer.add(transition)
+        return self.buffer.add(transition)
 
     def update(self):
         """执行一次 Critic 更新；只有真实更新才推进延迟计数。"""
         batch_size = self.config["batch_size"]
         if self.buffer is None or len(self.buffer) < batch_size:
             return {}
+        return self.update_from_batch(self.buffer.sample(batch_size))
+
+    def update_from_batch(self, raw_batch):
+        """使用给定经验批次执行完全相同的 TD3 Critic/Actor 更新（供有限混合采样复用，不改损失公式）。"""
         batch = {name: torch.as_tensor(value, dtype=torch.float32, device=self.device)
-                 for name, value in self.buffer.sample(batch_size).items()}
+                 for name, value in raw_batch.items()}
         self.update_count += 1
         state, action = batch["state"], batch["action"]
         with torch.no_grad():

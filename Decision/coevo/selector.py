@@ -31,7 +31,7 @@ from .features import (
     decode_local_trajectory_to_world,
     extract_context_leg_batch,
 )
-from .models import JointFlowMatchingCapability, ProbabilisticCapabilityEnsemble
+from .models import JointFlowMatchingCapability, OnlineResidualCapabilityHead, ProbabilisticCapabilityEnsemble
 from .nearfield_gpu import SIGMA_WEIGHTS, rollout_nearfield_stress
 from .tour_solver import (
     compute_planning_regret,
@@ -122,6 +122,8 @@ def resolve_coevo_config(config: dict[str, Any]) -> dict[str, Any]:
         # CoEvo v3 Phase 2A 闭环能力适配器（默认 None，向后兼容零影响）
         "closedloop_adapter_path": None,
         "closedloop_adapter_mode_override": None,
+        # 实验 2/3 共用冻结 F0 有界在线残差头路径（默认 None，向后兼容零影响）
+        "online_residual_path": None,
     }
     for k, v in defaults.items():
         resolved.setdefault(k, copy.deepcopy(v))
@@ -231,11 +233,91 @@ class CoEvoDreamSelector:
                 _ADAPTER_CACHE[cache_key] = bundle
             self.adapter_bundle = _ADAPTER_CACHE[cache_key]
 
+        # 实验 2/3 冻结 F0 上的不可变版本化在线残差头（支持下一次选点原子切换，当前航段沿用原预测快照）
+        self._online_residual_head: OnlineResidualCapabilityHead | None = None
+        self._online_residual_version: int = 0
+        self._online_residual_sha256: str | None = None
+        self._online_residual_path: str | None = None
+        self._staged_online_residual: dict[str, Any] | None = None
+        self._pending_version_applied_events: list[dict[str, Any]] = []
+        res_path_cfg = self.config.get("online_residual_path")
+        if res_path_cfg:
+            self.load_online_residual_immediate(res_path_cfg)
+
         # 跨回合/回合内状态
         self._online_risk_bias = 0.0
         self._online_cost_scale = 1.0
         self._online_calib_updates = 0
         self._reset_episode_state(keep_online=False)
+
+    def _load_residual_checkpoint(
+        self,
+        residual_path: str | Path,
+        expected_sha256: str | None = None,
+    ) -> tuple[OnlineResidualCapabilityHead, int, str, str]:
+        import hashlib as _hashlib
+
+        rp = project_path(residual_path).resolve()
+        if rp.is_symlink() or not rp.is_file():
+            raise FileNotFoundError(f"在线残差版本文件不存在或为符号链接：{rp}")
+        h = _hashlib.sha256()
+        with rp.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        got_sha = h.hexdigest()
+        if expected_sha256 is not None and got_sha != str(expected_sha256):
+            raise RuntimeError(f"在线残差版本 SHA256 失配：{got_sha} != {expected_sha256} ({rp})")
+        payload = torch.load(rp, map_location="cpu", weights_only=True)
+        arch = payload.get("arch") or {}
+        head = OnlineResidualCapabilityHead(
+            hidden_dim=int(arch.get("hidden_dim", 128)),
+            bottleneck_dim=int(arch.get("bottleneck_dim", 64)),
+            eff_bound=float(arch.get("eff_bound", 0.5)),
+            coll_bound=float(arch.get("coll_bound", 0.5)),
+        )
+        head.load_state_dict(payload["state_dict"])
+        head.to(self.device)
+        head.eval()
+        ver_id = int(payload.get("version_id", 0))
+        return head, ver_id, got_sha, str(rp)
+
+    def load_online_residual_immediate(
+        self,
+        residual_path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """部署或初始化期立即加载已发布在线残差头。"""
+        head, ver_id, got_sha, rp_str = self._load_residual_checkpoint(residual_path, expected_sha256)
+        self._online_residual_head = head
+        self._online_residual_version = ver_id
+        self._online_residual_sha256 = got_sha
+        self._online_residual_path = rp_str
+        return {"version_id": ver_id, "version_sha256": got_sha, "path": rp_str}
+
+    def stage_online_residual(
+        self,
+        residual_path: str | Path,
+        *,
+        expected_version_id: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """暂存不可变在线残差版本，在当前 worker 下一次选点时原子生效（当前航段沿用原预测快照）。"""
+        head, ver_id, got_sha, rp_str = self._load_residual_checkpoint(residual_path, expected_sha256)
+        if expected_version_id is not None and ver_id != int(expected_version_id):
+            raise RuntimeError(f"在线残差版本号失配：{ver_id} != {expected_version_id}")
+        self._staged_online_residual = {
+            "head": head,
+            "version_id": ver_id,
+            "version_sha256": got_sha,
+            "path": rp_str,
+        }
+        return {"version_id": ver_id, "version_sha256": got_sha, "path": rp_str}
+
+    def pop_version_applied_events(self) -> list[dict[str, Any]]:
+        ev = list(self._pending_version_applied_events)
+        self._pending_version_applied_events.clear()
+        return ev
 
     def set_sysid_provider(self, fn: Callable[[], dict[str, float]] | None) -> None:
         self._sysid_provider = fn
@@ -397,6 +479,7 @@ class CoEvoDreamSelector:
                     generator=gen,
                 )
             else:
+                res_head = None if is_future_batch else self._online_residual_head
                 out = self.model.predict(
                     t_ego,
                     t_obs,
@@ -408,6 +491,7 @@ class CoEvoDreamSelector:
                     online_risk_bias=self._online_risk_bias,
                     online_cost_scale=self._online_cost_scale,
                     generator=gen,
+                    residual_head=res_head,
                 )
         return {k: v.detach().cpu().numpy() for k, v in out.items()}
 
@@ -1050,6 +1134,24 @@ class CoEvoDreamSelector:
         self._maybe_detect_new_episode(context)
         self._update_online_calibration(context)
 
+        # 在新选点前原子激活已暂存的在线残差版本（当前航段绝不中途改版，下一次选点立即生效）
+        if self._staged_online_residual is not None:
+            st = self._staged_online_residual
+            self._staged_online_residual = None
+            self._online_residual_head = st["head"]
+            self._online_residual_version = int(st["version_id"])
+            self._online_residual_sha256 = str(st["version_sha256"])
+            self._online_residual_path = str(st["path"])
+            self._pending_version_applied_events.append(
+                {
+                    "version_id": int(self._online_residual_version),
+                    "version_sha256": self._online_residual_sha256,
+                    "elapsed_time": float(context.get("elapsed_time", 0.0)),
+                    "step_count": int(context.get("step_count", 0)),
+                    "decision_index": int(self._decision_count),
+                }
+            )
+
         visited = np.asarray(context["visited"], dtype=np.int8)
         remaining = np.flatnonzero(visited == 0)
         if len(remaining) == 0:
@@ -1120,17 +1222,29 @@ class CoEvoDreamSelector:
         if self.config.get("replan_mode") == "open_loop" and self._open_loop_plan is None:
             self._open_loop_plan = list(tour_wp)
 
-        # 保存本段预测快照，供到达后在线校准与中途防抖检测使用
+        # 保存本段预测快照，供到达后在线校准、中途防抖检测与实验 2/3 漏报/版本追溯使用
         norm_stats = self.model_meta.get("norm_stats", {})
         pt_mean = float(norm_stats.get("cost_mean", [0, 30, 0, 0, 0])[1])
         pt_std = float(norm_stats.get("cost_std", [1, 20, 1, 1, 1])[1])
+        cur_dmg_dec = float(context.get("damage", 0.0))
+        chosen_p_coll_mean = float(imm_pred["p_coll_mean"][chosen_local])
+        chosen_p_coll_ucb = float(imm_pred["p_coll_ucb"][chosen_local])
+        chosen_dmg_ucb = float(imm_pred["dmg_ucb"][chosen_local])
+        chosen_feasible = bool(
+            (chosen_p_coll_ucb <= float(self.config["coll_threshold"]))
+            and (cur_dmg_dec + chosen_dmg_ucb < 1.0 - float(self.config["damage_margin"]))
+        )
         self._active_leg_pred = {
             "target_index": chosen,
-            "p_coll_mean": float(imm_pred["p_coll_mean"][chosen_local]),
-            "p_coll_ucb": float(imm_pred["p_coll_ucb"][chosen_local]),
-            "dmg_ucb": float(imm_pred["dmg_ucb"][chosen_local]),
+            "p_coll_mean": chosen_p_coll_mean,
+            "p_coll_ucb": chosen_p_coll_ucb,
+            "dmg_ucb": chosen_dmg_ucb,
+            "cur_damage": cur_dmg_dec,
+            "feasible": chosen_feasible,
             "pred_pt_raw": max(2.0, float(imm_pred["cost_mean"][chosen_local, 1]) * pt_std + pt_mean),
             "epistemic": float(imm_pred["epistemic_score"][chosen_local]),
+            "predictor_version": int(self._online_residual_version),
+            "predictor_sha256": self._online_residual_sha256,
         }
         # 导出当前激活航段的梦境轨迹与下一跳方向，供训练期势能型奖励引导使用（零额外前向开销）
         p0_now = np.asarray(context["position"], dtype=np.float64).reshape(2)
@@ -1166,8 +1280,12 @@ class CoEvoDreamSelector:
             "chosen": chosen,
             "remaining": [int(x) for x in remaining],
             "planned_tour": tour_wp,
-            "p_coll_ucb": float(imm_pred["p_coll_ucb"][chosen_local]),
-            "dmg_ucb": float(imm_pred["dmg_ucb"][chosen_local]),
+            "p_coll_mean": chosen_p_coll_mean,
+            "p_coll_ucb": chosen_p_coll_ucb,
+            "dmg_ucb": chosen_dmg_ucb,
+            "feasible": chosen_feasible,
+            "predictor_version": int(self._online_residual_version),
+            "predictor_sha256": self._online_residual_sha256,
             "online_risk_bias": float(self._online_risk_bias),
             "online_cost_scale": float(self._online_cost_scale),
             "planning_seconds": elapsed,
@@ -1185,7 +1303,10 @@ class CoEvoDreamSelector:
                     "p_coll": float(bn["p_coll"]),
                     "regret": float(bn["regret"]),
                 })
+            opt_tour_wp = [int(remaining[int(node) - 1]) for node in regret_info["tour_opt"]]
             trace_item["regret"] = float(regret_info["regret"])
+            trace_item["opt_tour"] = opt_tour_wp
+            trace_item["opt_first_hop"] = int(opt_tour_wp[0]) if opt_tour_wp else chosen
             trace_item["bottlenecks"] = mapped_bn
         self.trace.append(trace_item)
         return chosen
@@ -1314,4 +1435,6 @@ class CoEvoDreamSelector:
             "online_risk_bias": float(self._online_risk_bias),
             "online_cost_scale": float(self._online_cost_scale),
             "online_calib_updates": int(self._online_calib_updates),
+            "online_residual_version": int(self._online_residual_version),
+            "online_residual_sha256": self._online_residual_sha256,
         }

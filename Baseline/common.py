@@ -18,6 +18,8 @@ class ReplayBuffer:
         self.rng = np.random.default_rng(seed)
         self.position = 0
         self.size = 0
+        self.total_writes = 0
+        self.slot_generation = np.zeros((self.capacity,), dtype=np.int64)
         self.data = {
             "state": np.empty((self.capacity, self.state_dim), dtype=np.float32),
             "action": np.empty((self.capacity, self.action_dim), dtype=np.float32),
@@ -42,10 +44,15 @@ class ReplayBuffer:
         values["reward"] = float(transition["reward"])
         values["terminated"] = bool(transition["terminated"])
         values["truncated"] = bool(transition["truncated"])
+        slot = int(self.position)
         for name, value in values.items():
-            self.data[name][self.position] = value
-        self.position = (self.position + 1) % self.capacity
+            self.data[name][slot] = value
+        self.total_writes += 1
+        gen = int(self.total_writes)
+        self.slot_generation[slot] = gen
+        self.position = (slot + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
+        return slot, gen
 
     def sample(self, batch_size):
         """均匀有放回采样，返回 NumPy 数组字典。"""
@@ -53,6 +60,38 @@ class ReplayBuffer:
             raise ValueError("经验池非空且 batch_size 为正时才能采样")
         indices = self.rng.integers(self.size, size=int(batch_size))
         return {name: values[indices] for name, values in self.data.items()}
+
+    def get_by_indices(self, indices):
+        """按显式槽位索引数组取出经验切片，不消耗采样随机数。"""
+        idx = np.asarray(indices, dtype=np.int64)
+        if idx.ndim != 1 or len(idx) == 0:
+            raise ValueError("indices 必须为非空一维索引数组")
+        if int(idx.min()) < 0 or int(idx.max()) >= self.size:
+            raise IndexError(f"indices 越界：range=[{int(idx.min())}, {int(idx.max())}], size={self.size}")
+        return {name: values[idx] for name, values in self.data.items()}
+
+    def sample_excluding(self, count, exclude_slots):
+        """使用本回放池独立 RNG 均匀采样 count 条经验，严格排除 exclude_slots 中的槽位。"""
+        n_need = int(count)
+        if n_need <= 0:
+            return None
+        if self.size == 0:
+            raise ValueError("经验池为空，无法采样")
+        excl = {int(s) for s in exclude_slots if 0 <= int(s) < self.size}
+        if not excl:
+            return self.sample(n_need)
+        if len(excl) >= self.size:
+            raise ValueError("exclude_slots 覆盖了整个回放池，无法补齐普通样本")
+        chosen: list[int] = []
+        while len(chosen) < n_need:
+            rem = n_need - len(chosen)
+            draw = self.rng.integers(self.size, size=max(rem * 2, 16))
+            for idx in draw.tolist():
+                if idx not in excl:
+                    chosen.append(idx)
+                    if len(chosen) == n_need:
+                        break
+        return self.get_by_indices(np.asarray(chosen, dtype=np.int64))
 
     def meta_state(self):
         """返回经验池标量状态与独立采样 RNG 状态（用于分支断点续训）。"""
@@ -62,6 +101,7 @@ class ReplayBuffer:
             "capacity": int(self.capacity),
             "position": int(self.position),
             "size": int(self.size),
+            "total_writes": int(self.total_writes),
             "rng_state": copy.deepcopy(self.rng.bit_generator.state),
         }
 
@@ -106,4 +146,6 @@ class ReplayBuffer:
                     arr[:size] = src
         self.size = size
         self.position = position
+        self.total_writes = int(meta.get("total_writes", 0))
+        self.slot_generation.fill(0)
         self.rng.bit_generator.state = copy.deepcopy(meta["rng_state"])
