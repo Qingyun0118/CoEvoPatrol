@@ -343,8 +343,7 @@ def reconstruct_and_verify_d0_splits(
         "norm_stats_verified_against_f0": bool(
             mean_diff <= float(norm_stats_tol) and std_diff <= float(norm_stats_tol)
         ),
-        "norm_stats_cost_mean_max_abs_diff": mean_diff,
-        "norm_stats_cost_std_max_abs_diff": std_diff,
+        "norm_stats_tol": float(norm_stats_tol),
         "train_episode_ids": train_ids,
         "val_select_episode_ids": [],
         "val_calib_episode_ids": [],
@@ -382,6 +381,11 @@ def reconstruct_and_verify_d0_splits(
         "splits_path": written_path,
         "d0_npz_sha256": d0_sha,
         "f0_ckpt_sha256": f0_sha,
+        "norm_stats_diagnostics": {
+            "cost_mean_max_abs_diff": mean_diff,
+            "cost_std_max_abs_diff": std_diff,
+            "tol": float(norm_stats_tol),
+        },
         "summary": {k: v for k, v in payload.items() if not k.endswith("_episode_ids")},
     }
 

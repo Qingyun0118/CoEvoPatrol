@@ -673,6 +673,7 @@ def run_start_smoke(
         "det_actions_head4": [[round(float(x), 7) for x in row] for row in det_actions[:4]],
         "d0_splits_sha256": d0_pack["splits_sha256"],
         "d0_splits_summary": d0_pack["summary"],
+        "d0_norm_stats_diagnostics": d0_pack["norm_stats_diagnostics"],
         "anchor_split_summary": anchor_by_seed[seed],
         "v000_sha256": updater.published_version_sha256,
         "v000_f0_parity_checks": decision_checks,

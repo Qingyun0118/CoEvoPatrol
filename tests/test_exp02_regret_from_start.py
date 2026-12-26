@@ -362,8 +362,9 @@ class TestExp02RegretFromStart(unittest.TestCase):
         self.assertEqual(sp["val_eval_row_count"], EXPECTED_D0_VAL_ROWS)
         self.assertEqual(sp["train_episode_count"], EXPECTED_D0_TRAIN_EPISODES)
         self.assertEqual(sp["train_row_count"], EXPECTED_D0_TRAIN_ROWS)
-        self.assertEqual(sp["norm_stats_cost_mean_max_abs_diff"], 0.0)
-        self.assertEqual(sp["norm_stats_cost_std_max_abs_diff"], 0.0)
+        self.assertTrue(sp["norm_stats_verified_against_f0"])
+        self.assertLessEqual(pack["norm_stats_diagnostics"]["cost_mean_max_abs_diff"], 1e-6)
+        self.assertLessEqual(pack["norm_stats_diagnostics"]["cost_std_max_abs_diff"], 1e-6)
         self.assertEqual(sp["val_select_episode_ids"], [])
         self.assertEqual(sp["val_calib_episode_ids"], [])
         self.assertFalse(set(sp["train_episode_ids"]) & set(sp["val_eval_episode_ids"]))
@@ -389,7 +390,20 @@ class TestExp02RegretFromStart(unittest.TestCase):
             # 这里验证 reconstruct_and_verify_d0_splits 显式标记 norm_stats_verified_against_f0=False
             pack = reconstruct_and_verify_d0_splits(d0_p, f0_p, smoke=True, norm_stats_tol=1e-6)
             self.assertFalse(pack["splits_payload"]["norm_stats_verified_against_f0"])
-            self.assertGreater(pack["splits_payload"]["norm_stats_cost_mean_max_abs_diff"], 4.9)
+            self.assertGreater(pack["norm_stats_diagnostics"]["cost_mean_max_abs_diff"], 4.9)
+
+            # 1-ULP 跨平台浮点误差（5.96e-8 <= 1e-6）必须通过且产生完全一致的跨机器 d0_f0_splits.json SHA256
+            f0_ulp = Path(td) / "f0_ulp.pt"
+            shutil.copy2(f0_p, f0_ulp)
+            _make_synthetic_d0_and_matching_f0(d0_p, f0_p, seed=1)
+            pack_exact = reconstruct_and_verify_d0_splits(d0_p, f0_p, smoke=True, norm_stats_tol=1e-6)
+            obj2 = torch.load(f0_p, map_location="cpu", weights_only=False)
+            obj2["norm_stats"]["cost_mean"][0] = float(obj2["norm_stats"]["cost_mean"][0] + 6e-8)
+            torch.save(obj2, f0_ulp)
+            pack_ulp = reconstruct_and_verify_d0_splits(d0_p, f0_ulp, smoke=True, norm_stats_tol=1e-6)
+            self.assertTrue(pack_ulp["splits_payload"]["norm_stats_verified_against_f0"])
+            self.assertEqual(pack_exact["splits_payload"]["train_episode_ids_sha256"], pack_ulp["splits_payload"]["train_episode_ids_sha256"])
+            self.assertNotIn("norm_stats_cost_mean_max_abs_diff", pack_ulp["splits_payload"])
 
     def test_input_manifest_isolation_rejects_forbidden_assets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
