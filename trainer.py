@@ -570,8 +570,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             raise ValueError(f"diagnostic_snapshot_every 必须为正整数：{diagnostic_snapshot_every}")
         saved_snapshot_dirs = []
 
-        def _save_diagnostic_snapshot(snap_step):
-            """每 N 步原子落盘诊断快照（含完整权重、回放与 RNG，显式标明中途精确续跑边界）。"""
+        def _save_diagnostic_snapshot(snap_step, pending_updates_count=0):
+            """每 N 步原子落盘诊断快照（禁止因快照额外 flush pending_updates，严格保持原异步调度不变）。"""
             import os as _os
             import shutil as _shutil
 
@@ -597,6 +597,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                     "format_version": 1,
                     "step": int(snap_step),
                     "update_count": int(agent.update_count),
+                    "pending_updates": int(pending_updates_count),
                     "checkpoint_path": str((final_dir / "models" / "latest.pt").resolve()),
                     "checkpoint_sha256": snap_ckpt_sha,
                     "buffer_npz_sha256": snap_buf_sha,
@@ -626,6 +627,7 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                 snap_manifest = {
                     "step": int(snap_step),
                     "update_count": int(agent.update_count),
+                    "pending_updates": int(pending_updates_count),
                     "buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
                     "completed_episodes": int(completed_episodes),
                     "collision_episodes": int(collision_episodes),
@@ -856,11 +858,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                     snap_bucket = step // snap_every
                     if snap_bucket > last_snap_bucket:
                         last_snap_bucket = snap_bucket
-                        if pending_updates > 0:
-                            for _ in range(pending_updates):
-                                window.add(agent.update())
-                            pending_updates = 0
-                        _save_diagnostic_snapshot(step)
+                        # 严禁因诊断快照提前 flush pending_updates，保持与关闭快照时 100% 一致的异步更新调度
+                        _save_diagnostic_snapshot(step, pending_updates_count=pending_updates)
 
                 if schedule.consider_step(step, total_steps):
                     print(f"步数课程达标：step={step}，将在当前回合结束后进入 stage={schedule.pending_stage}", flush=True)

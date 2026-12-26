@@ -251,6 +251,42 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
                 run_trainer(cfg_no_map, "closed", 0, run_id="nomap", device="cpu", resume_from=mig_shared_dir)
 
             # 4) 原地续训 vs 受限映射续训（含 8 步周期诊断快照），核对末点权重逐元素一致
+            # 专门按 gradient_steps=4、eval_freq=16、snap_every=8（step=24 不与验证重合）检验快照开关 100% 等价
+            cfg_s4 = build_ablation_td3_config(
+                stage_label="shared_smoke_g4",
+                seed=0,
+                cfm_ckpt=f0_p,
+                val_suite_path=val_p,
+                output_root=orig_repo / "train_shared_g4",
+                total_timesteps=16,
+                device="cpu",
+                num_envs=2,
+                smoke=True,
+            )
+            cfg_s4["training"]["gradient_steps"] = 4
+            cfg_s4["evaluation"]["frequency"] = 16
+            orig_g4_dir = Path(
+                run_trainer(
+                    cfg_s4,
+                    "closed",
+                    0,
+                    run_id="shared_g4_s0",
+                    device="cpu",
+                    pretrained=str(pretrain_p),
+                    save_resume_state=True,
+                )
+            ).resolve()
+            rel_g4 = orig_g4_dir.relative_to(orig_repo).as_posix()
+            mig_g4_dir = colab_inputs / rel_g4
+            shutil.copytree(orig_g4_dir, mig_g4_dir)
+            req_g4_rels = [
+                f"{rel_g4}/models/latest.pt",
+                f"{rel_g4}/resume_state/trainer_state.pt",
+                f"{rel_g4}/resume_state/replay_buffer.npz",
+            ]
+            mp_g4 = _write_manifest_for_dir(colab_inputs, str(orig_repo.resolve()), req_rels + req_g4_rels)
+            mapper_g4 = RestrictedPathMapper.from_manifest(colab_inputs, mp_g4)
+
             cfg_orig = build_ablation_td3_config(
                 stage_label="branch_orig",
                 seed=0,
@@ -263,6 +299,8 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
                 env_seed_override=POST_BRANCH_ENV_SEED_OFFSET,
                 smoke=True,
             )
+            cfg_orig["training"]["gradient_steps"] = 4
+            cfg_orig["evaluation"]["frequency"] = 16
             out_orig = Path(
                 run_trainer(
                     cfg_orig,
@@ -270,14 +308,14 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
                     0,
                     run_id="b_orig",
                     device="cpu",
-                    resume_from=orig_shared_dir,
-                    diagnostic_snapshot_every=8,
+                    resume_from=orig_g4_dir,
+                    diagnostic_snapshot_every=None,
                 )
             )
 
             snaps_seen: list[dict] = []
-            mapper_spec = mapper.to_dict(subset_relpaths=req_rels)
-            mapper_spec["expected_checkpoint_relpath"] = f"{rel_dir}/models/latest.pt"
+            mapper_spec = mapper_g4.to_dict(subset_relpaths=req_g4_rels)
+            mapper_spec["expected_checkpoint_relpath"] = f"{rel_g4}/models/latest.pt"
             cfg_mig = build_ablation_td3_config(
                 stage_label="branch_mig",
                 seed=0,
@@ -290,6 +328,8 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
                 env_seed_override=POST_BRANCH_ENV_SEED_OFFSET,
                 smoke=True,
             )
+            cfg_mig["training"]["gradient_steps"] = 4
+            cfg_mig["evaluation"]["frequency"] = 16
             out_mig = Path(
                 run_trainer(
                     cfg_mig,
@@ -297,7 +337,7 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
                     0,
                     run_id="b_mig",
                     device="cpu",
-                    resume_from=mig_shared_dir,
+                    resume_from=mig_g4_dir,
                     resume_path_mapper=mapper_spec,
                     diagnostic_snapshot_every=8,
                     snapshot_callback=lambda sm: snaps_seen.append(sm),
@@ -305,6 +345,7 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
             )
 
             self.assertEqual([s["step"] for s in snaps_seen], [24])
+            self.assertEqual(snaps_seen[0]["pending_updates"], 4)
             self.assertFalse(snaps_seen[0]["exact_midrun_resume_supported"])
             self.assertEqual(snaps_seen[0]["fallback_restart_anchor"], "shared_500k")
 
@@ -313,6 +354,18 @@ class TestTrainerMigratedResumeAndSnapshots(unittest.TestCase):
             self.assertEqual(int(w_orig["update_count"]), int(w_mig["update_count"]))
             for k in w_orig["actor"]:
                 self.assertTrue(torch.equal(w_orig["actor"][k], w_mig["actor"][k]), f"actor mismatch on {k}")
+            for k in w_orig["critic"]:
+                self.assertTrue(torch.equal(w_orig["critic"][k], w_mig["critic"][k]), f"critic mismatch on {k}")
+            # 同样校验 24 步非验证点快照不改变确定性动作输出与评估行为
+            obs_probe = torch.linspace(-0.3, 0.3, 45).view(1, 45)
+            from Baseline.TD3.networks import Actor
+            a1, a2 = Actor(45, 2, [256, 256]), Actor(45, 2, [256, 256])
+            a1.load_state_dict(w_orig["actor"])
+            a2.load_state_dict(w_mig["actor"])
+            self.assertTrue(torch.equal(a1(obs_probe), a2(obs_probe)))
+            # 将 mapper_spec 切回原 mig_shared_dir 供下方 CUDA 负例测试使用
+            mapper_spec = mapper.to_dict(subset_relpaths=req_rels)
+            mapper_spec["expected_checkpoint_relpath"] = f"{rel_dir}/models/latest.pt"
 
             # 5) 真实核验 CUDA 续训缺少或损坏 torch_cuda_rng_state 时必须严格报错，严禁静默重置
             if torch.cuda.is_available():
@@ -672,7 +725,7 @@ class TestExp01EndToEndSmoke(unittest.TestCase):
             self.assertEqual(em_e["controller_ckpt_sha256"], em_f["controller_ckpt_sha256"])
             self.assertTrue(rep["additive_decomposition_check"]["iid_confirm_320"]["passed"])
             self.assertTrue(rep["additive_decomposition_check"]["continual_dynamic"]["passed"])
-            self.assertTrue((drive_dir / "train/seed_0/branch_fixed_1m/_SYNC_DONE.json").is_file())
+            self.assertTrue((drive_dir / "train/branch_fixed_1m/TD3/pi1_finetune/branch_fixed_s0/closed/seed_0/_SYNC_DONE.json").is_file())
             self.assertTrue((drive_dir / "eval/group_e/seed_0/_SYNC_DONE.json").is_file())
 
             # 3) 验证连续评估从单条轨迹边界恢复：删掉 track_01 与 eval_meta，resume 仅补跑 track_01
@@ -700,13 +753,15 @@ class TestExp01EndToEndSmoke(unittest.TestCase):
 
             # 4) 验证 G 输入缺失时单列缺失原因，不阻塞 E/F
             g_file = colab_inputs / _rel_g_nn_ecs_latest(0)
+            g_backup = tdp / "g_backup.pt"
+            shutil.copy2(g_file, g_backup)
             g_file.unlink()
             out_nog = tdp / "exp01_nog"
-            # 复制已训好的 branch_fixed_1m，仅测 eval 模式
             shutil.copytree(out_dir / "train", out_nog / "train")
             shutil.copy2(out_dir / "exp01_manifest.json", out_nog / "exp01_manifest.json")
             shutil.copy2(out_dir / "exp01_manifest.sha256", out_nog / "exp01_manifest.sha256")
             shutil.copy2(out_dir / "exp01_config.json", out_nog / "exp01_config.json")
+            shutil.copy2(out_dir / "exp01_config.sha256", out_nog / "exp01_config.sha256")
             rep_nog = run_exp01(
                 mode="eval",
                 input_root=colab_inputs,
@@ -724,6 +779,308 @@ class TestExp01EndToEndSmoke(unittest.TestCase):
             self.assertIn("F", rep_nog["arms_summary"])
             self.assertNotIn("G", rep_nog["arms_summary"])
             self.assertIn("seed_0", rep_nog["g_missing_reasons"])
+            shutil.copy2(g_backup, g_file)
+
+            # 5) 跨机器换根只读 aggregate 检验：把 out_dir 与 colab_inputs 全量迁至全新根目录并删除源目录后汇总
+            reloc_out = tdp / "local_downloaded_archive"
+            reloc_in = tdp / "local_inputs_relocated"
+            shutil.copytree(out_dir, reloc_out)
+            shutil.copytree(colab_inputs, reloc_in)
+            shutil.rmtree(out_dir)
+            shutil.rmtree(colab_inputs)
+            reloc_mp = reloc_in / "input_manifest.json"
+            cfg_sha_before = sha256_file(reloc_out / "exp01_config.json")
+            mf_sha_before = sha256_file(reloc_out / "exp01_manifest.json")
+            with mock.patch(
+                "experiments.coevo_benchmark.eval_ablation_suite.load_checkpoint",
+                side_effect=AssertionError("aggregate 严禁触发模型加载或推理"),
+            ):
+                agg_rep = run_exp01(
+                    mode="aggregate",
+                    input_root=reloc_in,
+                    input_manifest=reloc_mp,
+                    output_root=reloc_out,
+                    seeds=[0],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    local_group_a_root=local_ga,
+                    smoke=True,
+                )
+            self.assertTrue(agg_rep["additive_decomposition_check"]["iid_confirm_320"]["passed"])
+            self.assertEqual(sha256_file(reloc_out / "exp01_config.json"), cfg_sha_before)
+            self.assertEqual(sha256_file(reloc_out / "exp01_manifest.json"), mf_sha_before)
+
+            # 6) aggregate 严格只读负例：移走 E eval_meta 必报错且绝不调用推理；缺 A 目录必报错；篡改 branch_fixed_done 必报错
+            e_meta_p = reloc_out / "eval/group_e/seed_0/eval_meta.json"
+            e_meta_bak = e_meta_p.read_text(encoding="utf-8")
+            e_meta_p.unlink()
+            with mock.patch(
+                "experiments.coevo_benchmark.eval_ablation_suite.load_checkpoint",
+                side_effect=AssertionError("aggregate 严禁触发补算"),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    run_exp01(
+                        mode="aggregate",
+                        input_root=reloc_in,
+                        input_manifest=reloc_mp,
+                        output_root=reloc_out,
+                        seeds=[0],
+                        device="cpu",
+                        midpoint_steps=16,
+                        total_steps=32,
+                        local_group_a_root=local_ga,
+                        smoke=True,
+                    )
+            e_meta_p.write_text(e_meta_bak, encoding="utf-8")
+
+            with self.assertRaises(FileNotFoundError):
+                run_exp01(
+                    mode="aggregate",
+                    input_root=reloc_in,
+                    input_manifest=reloc_mp,
+                    output_root=reloc_out,
+                    seeds=[0],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    local_group_a_root=tdp / "nonexistent_group_a",
+                    smoke=True,
+                )
+
+            bd_p = reloc_out / "train/branch_fixed_1m/TD3/pi1_finetune/branch_fixed_s0/closed/seed_0/branch_fixed_done.json"
+            bd_bak = bd_p.read_text(encoding="utf-8")
+            bd_tampered = json.loads(bd_bak)
+            bd_tampered["latest_ckpt_sha256"] = "0" * 64
+            atomic_write_json(bd_p, bd_tampered)
+            with self.assertRaises(RuntimeError):
+                run_exp01(
+                    mode="aggregate",
+                    input_root=reloc_in,
+                    input_manifest=reloc_mp,
+                    output_root=reloc_out,
+                    seeds=[0],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    local_group_a_root=local_ga,
+                    smoke=True,
+                )
+            with self.assertRaises(RuntimeError):
+                run_exp01(
+                    mode="eval",
+                    input_root=reloc_in,
+                    input_manifest=reloc_mp,
+                    output_root=reloc_out,
+                    seeds=[0],
+                    arms=["E"],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    resume=True,
+                    smoke=True,
+                )
+            bd_p.write_text(bd_bak, encoding="utf-8")
+
+            # 7) resume 在输入清单哈希变化时必须先拒绝，不改写已有 exp01_config.json / exp01_manifest.json
+            alt_mf = json.loads(reloc_mp.read_text(encoding="utf-8"))
+            alt_mf["input_id"] = "tampered_input_id"
+            alt_mp = tdp / "alt_manifest.json"
+            atomic_write_json(alt_mp, alt_mf)
+            atomic_write_text(alt_mp.with_suffix(".sha256"), f"{sha256_file(alt_mp)}  {alt_mp.name}\n")
+            with self.assertRaises(RuntimeError):
+                run_exp01(
+                    mode="train",
+                    input_root=reloc_in,
+                    input_manifest=alt_mp,
+                    output_root=reloc_out,
+                    seeds=[0],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    resume=True,
+                    smoke=True,
+                )
+            self.assertEqual(sha256_file(reloc_out / "exp01_config.json"), cfg_sha_before)
+            self.assertEqual(sha256_file(reloc_out / "exp01_manifest.json"), mf_sha_before)
+
+            # 8) Drive 同步严禁拷贝 snapshots/ 或活动 launcher 文件，并独立保留多 run 报告；且下载目录可直接只读 aggregate
+            self.assertFalse((drive_dir / "train/branch_fixed_1m/TD3/pi1_finetune/branch_fixed_s0/closed/seed_0/snapshots").exists())
+            self.assertTrue((drive_dir / "snapshots/seed_0/step_000000024/_SYNC_DONE.json").is_file())
+            self.assertTrue((drive_dir / "manifests/_SYNC_DONE.json").is_file())
+            self.assertTrue((drive_dir / "exp01_manifest.json").is_file())
+            self.assertEqual(len(list((drive_dir / "reports").glob("*/_SYNC_DONE.json"))), 1)
+            dl_from_drive = tdp / "dl_from_drive"
+            shutil.copytree(drive_dir, dl_from_drive)
+            with mock.patch(
+                "experiments.coevo_benchmark.eval_ablation_suite.load_checkpoint",
+                side_effect=AssertionError("从 Drive 下载目录 aggregate 严禁触发推理"),
+            ):
+                drive_agg = run_exp01(
+                    mode="aggregate",
+                    input_root=reloc_in,
+                    input_manifest=reloc_mp,
+                    output_root=dl_from_drive,
+                    seeds=[0],
+                    device="cpu",
+                    midpoint_steps=16,
+                    total_steps=32,
+                    local_group_a_root=local_ga,
+                    smoke=True,
+                )
+            self.assertTrue(drive_agg["additive_decomposition_check"]["iid_confirm_320"]["passed"])
+
+    def test_sequential_multiseed_resume_drive_isolation_and_export_config(self) -> None:
+        # 1) 验证离线正式配置导出稳定且确定
+        exp_cfg = run_exp01(mode="export_config", smoke=False)
+        self.assertEqual(len(exp_cfg["config_sha256"]), 64)
+        self.assertEqual(exp_cfg["config"]["hyperparams"]["expected_full_critic_updates"], 487500)
+
+        pretrain_p = _locate_local_asset(DEFAULT_PRETRAIN_CKPT)
+        f0_p = _locate_local_asset(DEFAULT_PURE_F0_CKPT)
+        if not (pretrain_p.is_file() and f0_p.is_file()):
+            self.skipTest("缺少本地 pretrain_base 或 F0 权重")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            orig_repo = tdp / "orig_repo"
+            smoke_assets = _create_smoke_scenes(tdp / "smoke_scenes")
+            val_src = Path(smoke_assets["val_suite_path"])
+            f0_orig = orig_repo / REL_F0_CKPT
+            f0_orig.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f0_p, f0_orig)
+            val_orig = orig_repo / REL_VAL_SUITE
+            val_orig.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(val_src, val_orig)
+
+            rels_to_pack = [REL_F0_CKPT, REL_VAL_SUITE]
+            for s in (0, 1):
+                shared_rel = _rel_shared_500k_dir(s)
+                cfg_s = build_ablation_td3_config(
+                    stage_label="shared_500k_f0",
+                    seed=s,
+                    cfm_ckpt=f0_orig,
+                    val_suite_path=val_orig,
+                    output_root=orig_repo / "Results/coevo_experiments/ablation_wosafestep/train/shared_500k",
+                    total_timesteps=16,
+                    device="cpu",
+                    num_envs=2,
+                    smoke=True,
+                )
+                s_dir = Path(
+                    run_trainer(
+                        cfg_s,
+                        "closed",
+                        s,
+                        run_id=f"shared_500k_s{s}",
+                        device="cpu",
+                        pretrained=str(pretrain_p),
+                        save_resume_state=True,
+                    )
+                ).resolve()
+                l_sha = sha256_file(s_dir / "models/latest.pt")
+                atomic_write_json(
+                    s_dir / "shared_500k_done.json",
+                    {
+                        "manifest_sha256": "smoke-ga-manifest",
+                        "seed": s,
+                        "run_dir": str(s_dir),
+                        "latest_ckpt": str((s_dir / "models/latest.pt").resolve()),
+                        "latest_ckpt_sha256": l_sha,
+                        "best_ckpt": str((s_dir / "models/best.pt").resolve()),
+                        "best_ckpt_sha256": sha256_file(s_dir / "models/best.pt"),
+                        "actual_new_env_steps": 16,
+                        "actual_critic_updates": 4,
+                        "decision_model_path": str(f0_orig.resolve()),
+                        "decision_model_sha256": sha256_file(f0_orig),
+                        "resume_trainer_state_sha256": sha256_file(s_dir / "resume_state/trainer_state.pt"),
+                        "resume_buffer_sha256": sha256_file(s_dir / "resume_state/replay_buffer.npz"),
+                    },
+                )
+                f1_dir = orig_repo / _rel_midpoint_f1_dir(s)
+                f1_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f0_orig, f1_dir / f"f1_s{s}.pt")
+                atomic_write_json(f1_dir / f"f1_s{s}.splits.json", {"train": [1]})
+                atomic_write_json(
+                    f1_dir / "midpoint_f1_done.json",
+                    {
+                        "manifest_sha256": "smoke-ga-manifest",
+                        "seed": s,
+                        "source_500k_ckpt_sha256": l_sha,
+                        "f1_ckpt_path": str((f1_dir / f"f1_s{s}.pt").resolve()),
+                        "f1_ckpt_sha256": sha256_file(f1_dir / f"f1_s{s}.pt"),
+                        "f1_splits_path": str((f1_dir / f"f1_s{s}.splits.json").resolve()),
+                        "f1_splits_sha256": sha256_file(f1_dir / f"f1_s{s}.splits.json"),
+                    },
+                )
+                rels_to_pack.extend(
+                    [
+                        f"{shared_rel}/models/latest.pt",
+                        f"{shared_rel}/resume_state/trainer_state.pt",
+                        f"{shared_rel}/resume_state/replay_buffer.npz",
+                        f"{shared_rel}/config.json",
+                        f"{shared_rel}/training_summary.json",
+                        f"{shared_rel}/shared_500k_done.json",
+                        f"{_rel_midpoint_f1_dir(s)}/f1_s{s}.pt",
+                        f"{_rel_midpoint_f1_dir(s)}/f1_s{s}.splits.json",
+                        f"{_rel_midpoint_f1_dir(s)}/midpoint_f1_done.json",
+                    ]
+                )
+
+            colab_in = tdp / "colab_in"
+            for rel in rels_to_pack:
+                dst = colab_in / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(orig_repo / rel, dst)
+            mp = _write_manifest_for_dir(colab_in, str(orig_repo.resolve()), rels_to_pack)
+            atomic_write_json(colab_in / "_smoke_scene_bindings.json", smoke_assets["scene_bindings"])
+
+            out_dir = tdp / "colab_run"
+            drive_dir = tdp / "drive_run"
+            # 模拟活动 launcher 目录位于 out_dir 下，验证 Drive 同步完全隔离它
+            (out_dir / "_launcher_s0").mkdir(parents=True, exist_ok=True)
+            (out_dir / "_launcher_s0/runner.log").write_text("live streaming log\n", encoding="utf-8")
+
+            run_exp01(
+                mode="all",
+                input_root=colab_in,
+                input_manifest=mp,
+                output_root=out_dir,
+                run_id="seq_s0",
+                seeds=[0],
+                arms=["E", "F"],
+                device="cpu",
+                midpoint_steps=16,
+                total_steps=32,
+                snapshot_every=8,
+                drive_sync_dir=drive_dir,
+                smoke=True,
+            )
+            run_exp01(
+                mode="all",
+                input_root=colab_in,
+                input_manifest=mp,
+                output_root=out_dir,
+                run_id="seq_s1",
+                seeds=[1],
+                arms=["E", "F"],
+                device="cpu",
+                midpoint_steps=16,
+                total_steps=32,
+                snapshot_every=8,
+                drive_sync_dir=drive_dir,
+                resume=True,
+                smoke=True,
+            )
+            # 两个种子的独立报告均保留，且 Drive 不含活动 launcher 与重复 snapshots
+            self.assertTrue((drive_dir / "reports/seq_s0/_SYNC_DONE.json").is_file())
+            self.assertTrue((drive_dir / "reports/seq_s1/_SYNC_DONE.json").is_file())
+            drive_all_paths = [p.relative_to(drive_dir).as_posix() for p in drive_dir.rglob("*")]
+            self.assertFalse(any("_launcher" in p for p in drive_all_paths))
+            for s in (0, 1):
+                self.assertFalse(
+                    (drive_dir / f"train/branch_fixed_1m/TD3/pi1_finetune/branch_fixed_s{s}/closed/seed_{s}/snapshots").exists()
+                )
 
 
 if __name__ == "__main__":

@@ -176,6 +176,59 @@ def _verify_episode_keys(
             raise RuntimeError(f"{label} continual track_id 失配：{k}")
 
 
+def load_verified_arm_eval_readonly(
+    *,
+    arm_name: str,
+    seed: int,
+    eval_dir: Path,
+    expected_manifest_sha: str,
+    expected_controller_sha: str,
+    expected_capability_sha: str,
+    scene_bindings: dict[str, Any],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    """严格只读加载并校验已完成的单臂评估产物；缺失或校验不符立即报错，绝不触发任何模型加载或补算。"""
+    ed = Path(eval_dir)
+    meta_path = ed / "eval_meta.json"
+    iid_ep_path = ed / "iid_confirm_320" / "episodes.json"
+    cont_ep_path = ed / "continual_dynamic" / "episodes.json"
+    label = f"ReadOnlyEval[{arm_name},s={seed}]"
+    for p in (ed, meta_path, iid_ep_path, cont_ep_path):
+        if p.is_symlink() or not p.exists():
+            raise FileNotFoundError(f"{label} 缺少已完成评估产物或含非法符号链接：{p}")
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("arm") != arm_name:
+        raise RuntimeError(f"{label} eval_meta.arm 失配：{meta.get('arm')!r} != {arm_name!r}")
+    if int(meta.get("seed", -999)) != int(seed):
+        raise RuntimeError(f"{label} eval_meta.seed 失配：{meta.get('seed')} != {seed}")
+    if meta.get("manifest_sha256") != expected_manifest_sha:
+        raise RuntimeError(
+            f"{label} eval_meta.manifest_sha256 失配：{meta.get('manifest_sha256')} != {expected_manifest_sha}"
+        )
+    if meta.get("safestep_enabled") is not False:
+        raise RuntimeError(f"{label} safestep_enabled 必须为 False：{meta.get('safestep_enabled')!r}")
+    if meta.get("controller_ckpt_sha256") != expected_controller_sha:
+        raise RuntimeError(
+            f"{label} 控制器 SHA256 失配：{meta.get('controller_ckpt_sha256')} != {expected_controller_sha}"
+        )
+    if meta.get("capability_ckpt_sha256") != expected_capability_sha:
+        raise RuntimeError(
+            f"{label} 能力模型 SHA256 失配：{meta.get('capability_ckpt_sha256')} != {expected_capability_sha}"
+        )
+
+    got_iid_sha = sha256_file(iid_ep_path)
+    got_cont_sha = sha256_file(cont_ep_path)
+    if got_iid_sha != meta.get("iid_episodes_sha256"):
+        raise RuntimeError(f"{label} iid episodes.json SHA256 与 eval_meta 不一致")
+    if got_cont_sha != meta.get("continual_episodes_sha256"):
+        raise RuntimeError(f"{label} continual episodes.json SHA256 与 eval_meta 不一致")
+
+    iid_recs = json.loads(iid_ep_path.read_text(encoding="utf-8"))
+    cont_recs = json.loads(cont_ep_path.read_text(encoding="utf-8"))
+    _verify_episode_keys(iid_recs, cont_recs, scene_bindings, label=label)
+    return {"iid_confirm_320": iid_recs, "continual_dynamic": cont_recs}, meta
+
+
 def evaluate_arm_seed(
     *,
     arm_name: str,

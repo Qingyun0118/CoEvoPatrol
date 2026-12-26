@@ -328,11 +328,57 @@ class RestrictedPathMapper:
         }
 
 
-def build_directory_file_manifest(root_dir: Path) -> list[dict[str, Any]]:
-    """遍历目录生成按相对路径排序的文件清单（bytes + sha256），拒绝符号链接。"""
+def verify_portable_path_matches_relpath(
+    recorded_path: str | Path,
+    expected_relpath: str,
+    trusted_roots: Iterable[str | Path],
+    *,
+    label: str = "recorded_path",
+) -> str:
+    """只读核验历史日志中的绝对路径确实归属于某个受信源根下的指定相对路径（不要求该旧绝对路径在当前机器存在）。"""
+    raw_str = str(recorded_path).replace("\\", "/")
+    pp = PurePosixPath(raw_str)
+    if not pp.is_absolute() or any(part == ".." for part in pp.parts):
+        raise PermissionError(f"{label} 非合法绝对 POSIX 路径：{recorded_path!r}")
+    exp_norm = _normalize_relpath(expected_relpath)
+    seen_roots: list[str] = []
+    for root in trusted_roots:
+        if not root:
+            continue
+        r_str = str(root).replace("\\", "/").rstrip("/")
+        if not r_str.startswith("/"):
+            continue
+        r_pp = PurePosixPath(r_str)
+        if any(part == ".." for part in r_pp.parts):
+            continue
+        seen_roots.append(r_pp.as_posix())
+        try:
+            rel = _normalize_relpath(pp.relative_to(r_pp).as_posix())
+        except ValueError:
+            continue
+        if rel == exp_norm:
+            return rel
+        raise PermissionError(
+            f"{label} 在受信源根 {r_pp.as_posix()} 下的相对路径失配（拒绝跨种子/越权来源）：got={rel!r} != expected={exp_norm!r}"
+        )
+    raise PermissionError(
+        f"{label} 不属于任何受信源根：{raw_str!r}（受信根={sorted(set(seen_roots))}，预期相对路径={exp_norm!r}）"
+    )
+
+
+def build_directory_file_manifest(
+    root_dir: Path,
+    *,
+    exclude_dirs: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """遍历目录生成按相对路径排序的文件清单（bytes + sha256），拒绝符号链接，支持排除子目录。"""
     root_res = root_dir.resolve()
+    excl = {str(x).strip("/") for x in exclude_dirs if str(x).strip("/")}
     entries: list[dict[str, Any]] = []
     for p in sorted(root_res.rglob("*")):
+        rel_parts = p.relative_to(root_res).parts
+        if any(part in excl for part in rel_parts):
+            continue
         if p.is_symlink():
             raise RuntimeError(f"持久化目录包含非法符号链接：{p}")
         if p.is_file():
@@ -348,6 +394,7 @@ def sync_batch_to_drive_atomic(
     batch_meta: dict[str, Any] | None = None,
     previous_batch_dir: str | Path | None = None,
     prune_previous_after_verify: bool = False,
+    exclude_dirs: Iterable[str] = (),
 ) -> dict[str, Any]:
     """原子同步一个完整快照或评估批次到 Drive：先传临时目录、回读核验每文件字节数与 SHA256，最后落完成标记。"""
     src = Path(src_dir).resolve()
@@ -359,9 +406,14 @@ def sync_batch_to_drive_atomic(
     if tmp.exists():
         shutil.rmtree(tmp)
 
-    src_entries = build_directory_file_manifest(src)
+    excl = {str(x).strip("/") for x in exclude_dirs if str(x).strip("/")}
+    src_entries = build_directory_file_manifest(src, exclude_dirs=excl)
+
+    def _ignore(_cur_dir: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in excl}
+
     try:
-        shutil.copytree(src, tmp, symlinks=False)
+        shutil.copytree(src, tmp, symlinks=False, ignore=_ignore if excl else None)
         # 在 Drive 端逐文件回读核验字节数与 SHA256
         for item in src_entries:
             tp = tmp / item["relpath"]
