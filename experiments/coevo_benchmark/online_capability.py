@@ -45,6 +45,9 @@ from experiments.coevo_benchmark.train_capability import (
     _fixed_threshold_stats,
     _transform_cost_raw,
 )
+from experiments.coevo_benchmark.policy_conditioning import (
+    ConditionedResidualHead, PolicyProbes, fingerprint_diagnostic,
+)
 from runtime import project_path, resolve_device
 
 DEFAULT_ONLINE_COEVO_CONFIG_PATH = "experiments/coevo_benchmark/configs/online_coevolution_v1.json"
@@ -430,6 +433,7 @@ class OnlineCapabilityUpdater:
         device: str | torch.device,
         versions_dir: str | Path,
         expected_f0_sha256: str | None = None,
+        probes: PolicyProbes | None = None,
     ) -> None:
         self.seed = int(seed)
         self.device = resolve_device(device)
@@ -502,10 +506,12 @@ class OnlineCapabilityUpdater:
             "eff_bound": float(self.shared_cfg["eff_residual_bound"]),
             "coll_bound": float(self.shared_cfg["coll_logit_residual_bound"]),
         }
+        self.probes = probes
+        self.head_class = ConditionedResidualHead if probes is not None else OnlineResidualCapabilityHead
         self.head_arch = dict(head_kwargs)
-        self.published_head = OnlineResidualCapabilityHead(**head_kwargs).to(self.device)
+        self.published_head = self.head_class(**head_kwargs).to(self.device)
         self.published_head.eval()
-        self.working_head = OnlineResidualCapabilityHead(**head_kwargs).to(self.device)
+        self.working_head = self.head_class(**head_kwargs).to(self.device)
         self.working_head.load_state_dict(self.published_head.state_dict())
         self.optimizer = torch.optim.Adam(
             self.working_head.parameters(),
@@ -741,6 +747,16 @@ class OnlineCapabilityUpdater:
             "arch": copy.deepcopy(self.head_arch),
             "state_dict": {k: v.detach().cpu().clone() for k, v in self.published_head.state_dict().items()},
         }
+        if self.probes is not None:
+            # worker 读取普通头，训练侧仍保留完整条件参数供复核。
+            payload["policy"] = {
+                "probe_sha256": self.probes.digest,
+                "reference_step": self.probes.reference_step,
+                "controller_step": trigger_step or self.probes.reference_step,
+                "fingerprint": self.published_head.active_z.cpu().clone(),
+                "full_state_dict": payload["state_dict"],
+            }
+            payload["state_dict"] = self.published_head.folded_state()
         _atomic_torch_save(payload, v_path)
         v_sha = sha256_file(v_path)
         atomic_write_text(v_path.with_suffix(".sha256"), f"{v_sha}  {v_path.name}\n")
@@ -780,11 +796,20 @@ class OnlineCapabilityUpdater:
         new_records: list[dict[str, Any]],
         decision_snapshots_for_flip: list[dict[str, Any]] | None = None,
         max_updates_override: int | None = None,
+        policy_z: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """执行一次窗口在线残差更新（等量混采 + 20% EMA + 固定锚点 P95<=0.03 门控 + 不可变发布）。"""
         t0 = time.perf_counter()
         self.assert_f0_frozen()
 
+        if (policy_z is None) != (self.probes is None):
+            raise ValueError("条件化设置与本窗策略指纹不匹配")
+        if policy_z is not None:
+            if policy_z.shape != (16,) or not np.isfinite(policy_z).all():
+                raise ValueError("本窗策略指纹无效")
+            if any(r.get("meta", {}).get("controller_step") != trigger_step
+                   or r["meta"].get("seed") != self.seed for r in new_records):
+                raise ValueError("在线样本与控制器版本或种子失配")
         old_eval = self.evaluate_head_on_anchor(self.published_head)
         if not old_eval["finite"]:
             raise RuntimeError("当前已发布残差头在锚点上出现非有限数值")
@@ -840,7 +865,14 @@ class OnlineCapabilityUpdater:
                 num_steps=int(self.shared_cfg["fit_num_steps"]),
                 sample_seed=int(self.shared_cfg["fit_seed_base"]) + self.seed * 100 + int(window_idx),
             )
+            if policy_z is not None:
+                rec_cache["policy_z"] = np.repeat(policy_z[None, :], len(valid_recs), axis=0)
+                rec_cache["controller_step"] = np.array([trigger_step], dtype=np.int64)
+                z_t = torch.as_tensor(policy_z, dtype=torch.float32, device=self.device)
+                diagnostic = fingerprint_diagnostic(self.published_head, rec_cache, z_t, self.coll_temperature)
             self.recent_windows.append(rec_cache)
+            if policy_z is not None:
+                recent_z = np.concatenate([w["policy_z"] for w in self.recent_windows])
 
             # 合并最近 3 窗的在线完整航段
             recent_h = np.concatenate([w["h_leg"] for w in self.recent_windows], axis=0)
@@ -907,7 +939,12 @@ class OnlineCapabilityUpdater:
                     np.concatenate([recent_yfail[idx_r], d1_yfail[idx_d]], axis=0)
                 ).to(self.device)
 
-                delta_eff, delta_coll = self.working_head(h_b)
+                if policy_z is None:
+                    delta_eff, delta_coll = self.working_head(h_b)
+                else:
+                    # D1 全部来自 500k Actor，其相对指纹严格为零。
+                    z_b = np.concatenate([recent_z[idx_r], np.zeros((len(idx_d), 16), dtype=np.float32)])
+                    delta_eff, delta_coll = self.working_head(h_b, torch.as_tensor(z_b, device=self.device))
                 # 1) 碰撞监督（全部完整航段，温度缩放前加残差并与 predict 概率路径严格一致）
                 p_coll_mean = torch.sigmoid((lg_b + delta_coll) / t_eff).mean(dim=1).clamp(1e-5, 1.0 - 1e-5)
                 bce_raw = F.binary_cross_entropy(p_coll_mean, yc_b, reduction="none")
@@ -982,8 +1019,10 @@ class OnlineCapabilityUpdater:
                 else:
                     ema_sd[k] = v_cand.detach().clone()
 
-            ema_head = OnlineResidualCapabilityHead(**self.head_arch).to(self.device)
+            ema_head = self.head_class(**self.head_arch).to(self.device)
             ema_head.load_state_dict(ema_sd)
+            if policy_z is not None:
+                ema_head.active_z.copy_(z_t)
             ema_head.eval()
             new_eval = self.evaluate_head_on_anchor(ema_head)
 
@@ -1017,6 +1056,8 @@ class OnlineCapabilityUpdater:
                         rng_seed=int(self.shared_cfg["anchor_sample_seed_base"]) + self.seed * 100 + int(window_idx),
                     )
                     self.published_head.load_state_dict(ema_sd)
+                    if policy_z is not None:
+                        self.published_head.active_z.copy_(z_t)
                     self.published_head.eval()
                     self.working_head.load_state_dict(ema_sd)
                     self._publish_version_file(
@@ -1058,6 +1099,7 @@ class OnlineCapabilityUpdater:
                     else None
                 ),
                 "first_hop_flip": flip_info,
+                **({"pre_fit_policy_comparison": diagnostic} if policy_z is not None else {}),
                 "wall_seconds": float(time.perf_counter() - t0),
             }
             self.window_reports.append(rep)
@@ -1089,6 +1131,9 @@ class OnlineCapabilityUpdater:
             "version_history": copy.deepcopy(self.version_history),
             "window_reports": copy.deepcopy(self.window_reports),
         }
+        if self.probes is not None:
+            payload["probes"] = self.probes.payload()
+            payload["published_z"] = self.published_head.active_z.cpu().clone()
         _atomic_torch_save(payload, state_path)
         return {
             "updater_state_file": state_path.name,

@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 
 from experiments.coevo_benchmark.input_migration import atomic_write_json, sha256_file
+from experiments.coevo_benchmark.policy_conditioning import PolicyProbes
 from experiments.coevo_benchmark.online_capability import (
     OnlineCapabilityUpdater,
     _atomic_torch_save,
@@ -68,8 +69,10 @@ class ErrorReplayHook:
         expiry_main_steps_override: int | None = None,
         pre_event_context_steps_override: int | None = None,
         snapshot_sample_every_override: int | None = None,
+        policy_conditioned: bool = False,
     ) -> None:
         self.seed = int(seed)
+        self.policy_conditioned = policy_conditioned
         self.f0_path = Path(f0_path)
         self.d1_npz_path = Path(d1_npz_path)
         self.splits_json_path = Path(splits_json_path)
@@ -358,7 +361,12 @@ class ErrorReplayHook:
         versions_dir = cap_dir / "versions"
         versions_dir.mkdir(parents=True, exist_ok=True)
 
+        probes = None
+        if self.policy_conditioned:
+            probes = PolicyProbes.from_agent(agent, self.seed, start_step)
+            _atomic_torch_save(probes.payload(), cap_dir / "policy_probes.pt")
         self.updater = OnlineCapabilityUpdater(
+            probes=probes,
             f0_path=self.f0_path,
             d1_npz_path=self.d1_npz_path,
             splits_json_path=self.splits_json_path,
@@ -913,13 +921,19 @@ class ErrorReplayHook:
 
         # 共享在线残差能力更新 + worker 下一次选点原子切换
         t_upd0 = time.perf_counter()
+        probes = self.updater.probes
+        policy_z = probes.delta(agent) if probes is not None else None
         upd_report = self.updater.update_window(
+            policy_z=policy_z,
             window_idx=win_idx,
             trigger_step=int(step),
             new_records=window_cap_records,
             decision_snapshots_for_flip=flip_snaps,
             max_updates_override=self.max_updates_per_window,
         )
+        if probes is not None:
+            upd_report.update(probe_sha256=probes.digest, policy_z=policy_z.tolist(),
+                              active_z=self.updater.published_head.active_z.cpu().tolist())
         cap_update_wall_s = float(time.perf_counter() - t_upd0)
         self._total_cap_update_wall_seconds += cap_update_wall_s
 

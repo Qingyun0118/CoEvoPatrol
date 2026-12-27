@@ -46,6 +46,7 @@ from experiments.coevo_benchmark.eval_ablation_suite import (
 )
 from experiments.coevo_benchmark.eval_coevo import make_coevo_decision_config
 from experiments.coevo_benchmark.exp03_error_replay import ErrorReplayHook
+from experiments.coevo_benchmark.policy_conditioning import PROTOCOL, PolicyProbes, verify_policy_binding
 from experiments.coevo_benchmark.input_migration import (
     RestrictedPathMapper,
     atomic_write_json,
@@ -116,6 +117,7 @@ EXP03_CORE_DEPENDENCY_FILES: tuple[str, ...] = (
     "experiments/coevo_benchmark/configs/online_coevolution_v1.json",
     "experiments/coevo_benchmark/online_capability.py",
     "experiments/coevo_benchmark/exp03_error_replay.py",
+    "experiments/coevo_benchmark/policy_conditioning.py",
     "experiments/coevo_benchmark/run_exp03_error_replay.py",
 )
 
@@ -185,6 +187,7 @@ def build_exp03_config_dict(
     total_steps: int = FULL_BUDGET_STEPS,
     snapshot_every: int = 50_000,
     f0_sha256: str = EXPECTED_PURE_F0_SHA256,
+    policy_conditioned: bool = False,
 ) -> dict[str, Any]:
     """构建实验 3 正式/冒烟确定性配置字典（供 --mode export_config 离线哈希与运行绑定）。"""
     eff_mid = 32 if smoke else int(midpoint_steps)
@@ -218,12 +221,13 @@ def build_exp03_config_dict(
         eff_pre_ctx = int(e3["pre_event_context_steps"])
 
     return {
-        "experiment_id": "exp03_error_replay",
+        "experiment_id": "exp03_policy_conditioned" if policy_conditioned else "exp03_error_replay",
         "schema_version": 1,
         "physics_version": ENV_PHYSICS_VERSION,
         "smoke": bool(smoke),
         "safestep_enabled": False,
-        "deploy_arm": "P",
+        "deploy_arm": "P-PC" if policy_conditioned else "P",
+        **({"policy_conditioning": copy.deepcopy(PROTOCOL)} if policy_conditioned else {}),
         "controller_variant": "latest_1m",
         "online_coevolution_config_relpath": DEFAULT_ONLINE_COEVO_CONFIG_PATH,
         "online_coevolution_config_sha256": str(online_cfg_sha256),
@@ -594,6 +598,8 @@ def _verify_arm_p_eval_binding_readonly(
     if bind_p.is_symlink() or not bind_p.is_file():
         raise FileNotFoundError(f"Arm P seed={seed} 缺少版本绑定文件：{bind_p}")
     bind = json.loads(bind_p.read_text(encoding="utf-8"))
+    if bind.get("arm") != eval_meta.get("arm"):
+        raise RuntimeError("评估臂与绑定清单失配")
     if int(bind.get("seed", -999)) != int(seed):
         raise RuntimeError("arm_p_eval_binding seed 失配")
     if int(bind.get("online_residual_version_id", -1)) != int(expected_version_id):
@@ -1111,6 +1117,7 @@ def run_migration_smoke(
     expected_midpoint_updates: int,
     expected_group_a_manifest_sha: str | None,
     expected_f0_sha: str,
+    policy_conditioned: bool = False,
 ) -> dict[str, Any]:
     """实验 3 固定输入迁移冒烟：核对 500k 恢复、CUDA RNG、零残差 v000==F0 及 D1 锚点划分（绝不触碰确认集）。"""
     t0 = time.perf_counter()
@@ -1166,6 +1173,7 @@ def run_migration_smoke(
     finally:
         env_probe.close()
 
+    probes = PolicyProbes.from_agent(agent, seed, expected_midpoint_steps) if policy_conditioned else None
     probe_rng = np.random.default_rng(20261226 + int(seed))
     probe_states = probe_rng.normal(0.0, 0.25, size=(8, encoder.state_dim)).astype(np.float32)
     det_actions = agent.act_batch(probe_states, deterministic=True)
@@ -1205,6 +1213,7 @@ def run_migration_smoke(
         seed=seed,
         device=dev,
         versions_dir=smoke_vers_dir,
+        probes=probes,
         expected_f0_sha256=expected_f0_sha,
     )
     v000_path = updater.published_version_path
@@ -1262,7 +1271,7 @@ def run_migration_smoke(
 
     report = {
         "mode": "migration_smoke",
-        "experiment_id": "exp03_error_replay",
+        "experiment_id": "exp03_policy_conditioned" if policy_conditioned else "exp03_error_replay",
         "seed": int(seed),
         "online_coevolution_config_sha256": online_cfg_sha256,
         "runtime_env_fingerprint": collect_runtime_env_fingerprint(str(dev)),
@@ -1277,6 +1286,7 @@ def run_migration_smoke(
         "first_update_max_abs_delta": max_param_delta,
         "anchor_split_summary": {k: v for k, v in anc["meta"].items() if k != "anchor_episode_ids"},
         "v000_sha256": updater.published_version_sha256,
+        **({"probe_sha256": probes.digest, "reference": probes.reference.tolist()} if probes else {}),
         "v000_f0_parity_checks": decision_checks,
         "wall_seconds": float(time.perf_counter() - t0),
     }
@@ -1640,8 +1650,9 @@ def _fmt_ms(obj: dict[str, Any] | None, *, scale: float = 1.0, digits: int = 2, 
 
 
 def _render_exp03_markdown(report: dict[str, Any]) -> str:
+    arm = report.get("deploy_arm", "P")
     lines = [
-        "# 实验 3（`exp/03-error-replay`）汇总报告（SafeStep OFF）",
+        f"# 实验 3 {arm} 汇总报告（SafeStep OFF）",
         "",
         f"- `run_id`: `{report['run_id']}`",
         f"- `manifest_sha256`: `{report['manifest_sha256']}`",
@@ -1650,12 +1661,12 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
         f"- `seeds`: `{report['seeds']}` | `smoke`: `{report['smoke']}`",
         "",
     ]
-    p_sum = (report.get("arms_summary") or {}).get("P")
+    p_sum = (report.get("arms_summary") or {}).get(arm)
     if p_sum:
         bs = p_sum.get("by_scene") or {}
         lines.extend(
             [
-                "## Arm P 总体与分场景指标（均值 ± 样本标准差）",
+                f"## Arm {arm} 总体与分场景指标（均值 ± 样本标准差）",
                 "",
                 "| 场景 | CF-SR (%) | CR (%) | Dmg | SR (%) | PL (m) | EC (N·s) |",
                 "| --- | --- | --- | --- | --- | --- | --- |",
@@ -1664,10 +1675,10 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
         for sname, sdata in bs.items():
             m = sdata.get("metrics") or {}
             lines.append(
-                f"| {sname} | {_fmt_ms(m.get('cf_sr'), scale=100.0)} | "
-                f"{_fmt_ms(m.get('cr'), scale=100.0)} | "
+                f"| {sname} | {_fmt_ms(m.get('cf_sr'))} | "
+                f"{_fmt_ms(m.get('cr'))} | "
                 f"{_fmt_ms(m.get('dmg'), digits=4)} | "
-                f"{_fmt_ms(m.get('sr'), scale=100.0)} | "
+                f"{_fmt_ms(m.get('sr'))} | "
                 f"{_fmt_ms(m.get('pl'))} | {_fmt_ms(m.get('ec'), digits=1)} |"
             )
         lines.append("")
@@ -1675,7 +1686,7 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
     paired = report.get("paired_comparisons") or {}
     if paired:
         lines.extend(["## 配对比较摘要（IID / Continual）", ""])
-        lines.append("| 对比 | 套件 | ΔCF-SR (%) | ΔCR (%) | ΔDmg | 共同成功 ΔPL (m) | 共同成功 ΔEC (N·s) |")
+        lines.append("| 对比 | 套件 | ΔCF-SR (pp) | ΔCR (pp) | ΔDmg | 共同成功 ΔPL (m) | 共同成功 ΔEC (N·s) |")
         lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for k, cmp_obj in paired.items():
             bs = cmp_obj.get("by_scene") or {}
@@ -1684,8 +1695,8 @@ def _render_exp03_markdown(report: dict[str, Any]) -> str:
                     continue
                 d = bs[sname].get("deltas") or {}
                 lines.append(
-                    f"| {k} | {sname} | {_fmt_ms(d.get('cf_sr'), scale=100.0, signed=True)} | "
-                    f"{_fmt_ms(d.get('cr'), scale=100.0, signed=True)} | "
+                    f"| {k} | {sname} | {_fmt_ms(d.get('cf_sr'), signed=True)} | "
+                    f"{_fmt_ms(d.get('cr'), signed=True)} | "
                     f"{_fmt_ms(d.get('dmg'), digits=4, signed=True)} | "
                     f"{_fmt_ms(bs[sname].get('common_success_pl_delta'), signed=True)} | "
                     f"{_fmt_ms(bs[sname].get('common_success_ec_delta'), digits=1, signed=True)} |"
@@ -1764,6 +1775,9 @@ def run_exp03(
     local_group_a_root: str | Path | None = None,
     local_exp01_root: str | Path | None = None,
     local_exp02_root: str | Path | None = None,
+    local_p_root: str | Path | None = None,
+    policy_conditioned: bool = False,
+    _read_p_only: bool = False,
     resume: bool = False,
     smoke: bool = False,
 ) -> dict[str, Any]:
@@ -1774,6 +1788,13 @@ def run_exp03(
 
     online_cfg, online_cfg_sha, _ = load_online_coevolution_config(online_config_path)
 
+    arm = "P-PC" if policy_conditioned else "P"
+    if _read_p_only and (mode != "aggregate" or policy_conditioned):
+        raise ValueError("历史 P 仅可只读加载")
+    if local_p_root is not None and (mode != "aggregate" or not policy_conditioned):
+        raise ValueError("--local-p-root 仅供 P-PC 本地配对汇总")
+    if policy_conditioned and output_root is None and mode != "export_config":
+        raise ValueError("P-PC 必须显式指定独立输出目录")
     if mode == "export_config":
         cfg_dict = build_exp03_config_dict(
             online_cfg=online_cfg,
@@ -1784,12 +1805,15 @@ def run_exp03(
             total_steps=total_steps,
             snapshot_every=snapshot_every,
             f0_sha256=EXPECTED_PURE_F0_SHA256,
+            policy_conditioned=policy_conditioned,
         )
         cfg_sha = _canonical_json_sha256(cfg_dict)
         if output_root is not None:
             od = project_path(output_root).resolve()
             od.mkdir(parents=True, exist_ok=True)
             cp = od / "exp03_config.json"
+            if (od / "exp03_manifest.json").exists() or (cp.exists() and sha256_file(cp) != cfg_sha):
+                raise FileExistsError(f"拒绝覆盖已有实验配置：{cp}")
             atomic_write_json(cp, cfg_dict)
             atomic_write_text(od / "exp03_config.sha256", f"{cfg_sha}  {cp.name}\n")
         return {
@@ -1850,6 +1874,7 @@ def run_exp03(
         total_steps=total_steps,
         snapshot_every=snapshot_every,
         f0_sha256=f0_sha,
+        policy_conditioned=policy_conditioned,
     )
     config_sha = _canonical_json_sha256(exp03_config)
     hp = exp03_config["hyperparams"]
@@ -1880,6 +1905,7 @@ def run_exp03(
                 online_cfg_sha256=online_cfg_sha,
                 output_dir=out_root / "migration_smoke" / eff_run_id,
                 device=device,
+                policy_conditioned=policy_conditioned,
                 expected_midpoint_steps=eff_midpoint_steps,
                 expected_midpoint_updates=exp_mid_updates,
                 expected_group_a_manifest_sha=expected_ga_sha,
@@ -1998,7 +2024,7 @@ def run_exp03(
         atomic_write_text(config_sha_path, f"{config_sha}  {config_path.name}\n")
 
         manifest = {
-            "experiment_id": "exp03_error_replay",
+            "experiment_id": "exp03_policy_conditioned" if policy_conditioned else "exp03_error_replay",
             "schema_version": 1,
             "physics_version": ENV_PHYSICS_VERSION,
             "smoke": bool(smoke),
@@ -2123,6 +2149,7 @@ def run_exp03(
                 )
 
                 hook = ErrorReplayHook(
+                    policy_conditioned=policy_conditioned,
                     seed=s,
                     f0_path=f0_p,
                     d1_npz_path=d1_info["d1_npz_path"],
@@ -2151,7 +2178,7 @@ def run_exp03(
                         snap_src,
                         snap_dst,
                         batch_meta={
-                            "experiment": "exp03_error_replay",
+                            "experiment": exp03_config["experiment_id"],
                             "run_id": eff_run_id,
                             "seed": int(_s),
                             "step": int(snap_mf["step"]),
@@ -2245,7 +2272,7 @@ def run_exp03(
                         drive_root / "train" / "branch_p_1m" / "TD3" / "pi1_finetune"
                         / f"branch_p_1m_s{s}" / "closed" / f"seed_{s}",
                         batch_meta={
-                            "experiment": "exp03_error_replay",
+                            "experiment": exp03_config["experiment_id"],
                             "run_id": eff_run_id,
                             "seed": int(s),
                             "status": "train_complete",
@@ -2280,6 +2307,10 @@ def run_exp03(
                 require_done_marker=True,
             )
 
+        if policy_conditioned:
+            ledger["probe_sha256"] = verify_policy_binding(
+                branch_dir / "online_capability" / "policy_probes.pt", ledger["last_active_version_path"],
+                s, eff_midpoint_steps, ledger["coevolution"]["updater"]["window_reports"])
         branch_ledgers[s] = ledger
         seed_ledgers[str(s)] = {
             "branch_p_1m": {k: v for k, v in ledger.items() if k != "coevolution"},
@@ -2290,10 +2321,10 @@ def run_exp03(
     if mode in ("eval", "all", "aggregate"):
         for s in seed_seq:
             bl = branch_ledgers[s]
-            eval_dir_p = out_root / "eval" / "arm_P" / f"seed_{s}"
+            eval_dir_p = out_root / "eval" / f"arm_{arm}" / f"seed_{s}"
             if mode == "aggregate":
                 recs_p, meta_p = load_verified_arm_eval_readonly(
-                    arm_name="P",
+                    arm_name=arm,
                     seed=s,
                     eval_dir=eval_dir_p,
                     expected_manifest_sha=manifest_sha,
@@ -2314,9 +2345,9 @@ def run_exp03(
                 )
                 dec_p["online_residual_path"] = str(Path(bl["last_active_version_path"]).resolve())
                 dec_p["record_regret"] = False
-                drive_ev = (drive_root / "eval" / "arm_P" / f"seed_{s}") if drive_root is not None else None
+                drive_ev = (drive_root / "eval" / f"arm_{arm}" / f"seed_{s}") if drive_root is not None else None
                 recs_p, meta_p = evaluate_arm_seed(
-                    arm_name="P",
+                    arm_name=arm,
                     seed=s,
                     controller_ckpt=Path(bl["latest_ckpt"]),
                     capability_ckpt=f0_p,
@@ -2329,7 +2360,7 @@ def run_exp03(
                     drive_eval_sync_dir=drive_ev,
                 )
                 bind_payload = {
-                    "arm": "P",
+                    "arm": arm,
                     "seed": int(s),
                     "manifest_sha256": manifest_sha,
                     "config_sha256": config_sha,
@@ -2346,7 +2377,7 @@ def run_exp03(
                     sync_batch_to_drive_atomic(
                         eval_dir_p,
                         drive_ev,
-                        batch_meta={"arm": "P", "seed": int(s), "status": "complete_with_binding"},
+                        batch_meta={"arm": arm, "seed": int(s), "status": "complete_with_binding"},
                     )
 
             bind_verified = _verify_arm_p_eval_binding_readonly(
@@ -2361,12 +2392,16 @@ def run_exp03(
                 expected_anchor_ids_sha256=bl["anchor_episode_ids_sha256"],
             )
             arm_p_evals[s] = recs_p
-            seed_ledgers[str(s)]["arm_P_eval"] = {
+            seed_ledgers[str(s)][f"arm_{arm}_eval"] = {
                 "wall_seconds": meta_p.get("wall_seconds"),
                 "binding": bind_verified,
             }
 
-    # === 阶段 3：汇总、未见场景漏报变化与跨分支严格只读配对比较（P-F / P-A / R-P + R/P 开销） ===
+    if _read_p_only:
+        # 复用 P 的训练及评估溯源校验，在写报告之前返回，历史目录完全只读。
+        return {"episodes": arm_p_evals, "manifest_sha256": manifest_sha, "config_sha256": config_sha}
+
+    # === 阶段 3：汇总、未见场景漏报变化与跨分支严格只读配对比较 ===
     arms_summary: dict[str, Any] = {}
     paired_comparisons: dict[str, Any] = {}
     external_bindings: dict[str, Any] = {}
@@ -2375,8 +2410,8 @@ def run_exp03(
     overhead_comparison: dict[str, Any] = {}
 
     if arm_p_evals:
-        arms_summary["P"] = compute_arm_summary(arm_p_evals, seed_seq, smoke=smoke)
-        unseen_miss_diagnostics["P"] = compute_unseen_miss_diagnostics(arm_p_evals, seed_seq)
+        arms_summary[arm] = compute_arm_summary(arm_p_evals, seed_seq, smoke=smoke)
+        unseen_miss_diagnostics[arm] = compute_unseen_miss_diagnostics(arm_p_evals, seed_seq)
 
         # 单列实验 3 时间、存储与额外仿真开销（与 Arm R 严格同口径：外层 branch_*_done.wall_seconds、内层 training_elapsed_seconds、缺失记 None）
         p_overhead_per_seed: dict[str, Any] = {}
@@ -2390,7 +2425,7 @@ def run_exp03(
                 "training_loop_elapsed_seconds": _finite_float_or_none(
                     branch_ledgers[s].get("training_loop_elapsed_seconds")
                 ),
-                "eval_wall_seconds": _finite_float_or_none(seed_ledgers[str(s)]["arm_P_eval"].get("wall_seconds")),
+                "eval_wall_seconds": _finite_float_or_none(seed_ledgers[str(s)][f"arm_{arm}_eval"].get("wall_seconds")),
                 "sim_steps": copy.deepcopy(coev_p.get("sim_steps")),
                 "coevolution_wall_seconds": (
                     {
@@ -2408,7 +2443,22 @@ def run_exp03(
                     priority_index_arrays_estimated_bytes=p_est_arr,
                 ),
             }
-        overhead_comparison["P"] = p_overhead_per_seed
+        overhead_comparison[arm] = p_overhead_per_seed
+        if local_p_root is not None:
+            original = run_exp03(
+                mode="aggregate", input_root=in_root, input_manifest=in_mf_p, output_root=local_p_root,
+                online_config_path=online_config_path, seeds=seed_seq, device="cpu", num_envs=num_envs,
+                midpoint_steps=midpoint_steps, total_steps=total_steps, snapshot_every=snapshot_every,
+                smoke=smoke, _read_p_only=True,
+            )
+            control = original.pop("episodes")
+            external_bindings["original_P"] = original
+            arms_summary["P"] = compute_arm_summary(control, seed_seq, smoke=smoke)
+            paired_comparisons["P-PC_minus_P"] = compute_paired_comparison(
+                arm_p_evals, control, seed_seq, label_first=arm, label_second="P")
+            unseen_miss_diagnostics["P"] = compute_unseen_miss_diagnostics(control, seed_seq)
+            paired_unseen_miss_deltas["P-PC_minus_P"] = compute_paired_unseen_miss_deltas(
+                unseen_miss_diagnostics[arm], unseen_miss_diagnostics["P"], seed_seq, pair_label="P-PC - P")
 
         if local_exp01_root is not None:
             f_evals, f_bind = _load_readonly_exp01_arm_f(
@@ -2422,12 +2472,12 @@ def run_exp03(
             )
             external_bindings["exp01_arm_F"] = f_bind
             arms_summary["F"] = compute_arm_summary(f_evals, seed_seq, smoke=smoke)
-            paired_comparisons["P_minus_F"] = compute_paired_comparison(
-                arm_p_evals, f_evals, seed_seq, label_first="P", label_second="F"
+            paired_comparisons[f"{arm}_minus_F"] = compute_paired_comparison(
+                arm_p_evals, f_evals, seed_seq, label_first=arm, label_second="F"
             )
             unseen_miss_diagnostics["F"] = compute_unseen_miss_diagnostics(f_evals, seed_seq)
-            paired_unseen_miss_deltas["P_minus_F"] = compute_paired_unseen_miss_deltas(
-                unseen_miss_diagnostics["P"], unseen_miss_diagnostics["F"], seed_seq, pair_label="P - F"
+            paired_unseen_miss_deltas[f"{arm}_minus_F"] = compute_paired_unseen_miss_deltas(
+                unseen_miss_diagnostics[arm], unseen_miss_diagnostics["F"], seed_seq, pair_label=f"{arm} - F"
             )
 
         if local_group_a_root is not None:
@@ -2436,12 +2486,12 @@ def run_exp03(
             )
             external_bindings["group_a"] = a_bind
             arms_summary["A"] = compute_arm_summary(a_evals, seed_seq, smoke=smoke)
-            paired_comparisons["P_minus_A"] = compute_paired_comparison(
-                arm_p_evals, a_evals, seed_seq, label_first="P", label_second="A"
+            paired_comparisons[f"{arm}_minus_A"] = compute_paired_comparison(
+                arm_p_evals, a_evals, seed_seq, label_first=arm, label_second="A"
             )
             unseen_miss_diagnostics["A"] = compute_unseen_miss_diagnostics(a_evals, seed_seq)
-            paired_unseen_miss_deltas["P_minus_A"] = compute_paired_unseen_miss_deltas(
-                unseen_miss_diagnostics["P"], unseen_miss_diagnostics["A"], seed_seq, pair_label="P - A"
+            paired_unseen_miss_deltas[f"{arm}_minus_A"] = compute_paired_unseen_miss_deltas(
+                unseen_miss_diagnostics[arm], unseen_miss_diagnostics["A"], seed_seq, pair_label=f"{arm} - A"
             )
 
         if local_exp02_root is not None:
@@ -2459,12 +2509,12 @@ def run_exp03(
             external_bindings["exp02_arm_R"] = r_bind
             arms_summary["R"] = compute_arm_summary(r_evals, seed_seq, smoke=smoke)
             # 按 §1 口径报告 R − P（方向：R 减 P）
-            paired_comparisons["R_minus_P"] = compute_paired_comparison(
-                r_evals, arm_p_evals, seed_seq, label_first="R", label_second="P"
+            paired_comparisons[f"R_minus_{arm}"] = compute_paired_comparison(
+                r_evals, arm_p_evals, seed_seq, label_first="R", label_second=arm
             )
             unseen_miss_diagnostics["R"] = compute_unseen_miss_diagnostics(r_evals, seed_seq)
-            paired_unseen_miss_deltas["R_minus_P"] = compute_paired_unseen_miss_deltas(
-                unseen_miss_diagnostics["R"], unseen_miss_diagnostics["P"], seed_seq, pair_label="R - P"
+            paired_unseen_miss_deltas[f"R_minus_{arm}"] = compute_paired_unseen_miss_deltas(
+                unseen_miss_diagnostics["R"], unseen_miss_diagnostics[arm], seed_seq, pair_label=f"R - {arm}"
             )
             overhead_comparison["R"] = {f"seed_{s}": r_overheads[s] for s in seed_seq}
             # 同口径 R - P 开销差值（任一臂缺失字段记 None，绝不以 0 代替缺失）
@@ -2489,10 +2539,10 @@ def run_exp03(
                         break
                     diffs.append(vr - vp)
                 rp_ov_deltas[metric_name] = _mean_sd(diffs) if len(diffs) == len(seed_seq) else None
-            overhead_comparison["R_minus_P_deltas"] = rp_ov_deltas
+            overhead_comparison[f"R_minus_{arm}_deltas"] = rp_ov_deltas
 
     report: dict[str, Any] = {
-        "experiment_id": "exp03_error_replay",
+        "experiment_id": "exp03_policy_conditioned" if policy_conditioned else "exp03_error_replay",
         "run_id": eff_run_id,
         "mode": mode,
         "manifest_sha256": manifest_sha,
@@ -2503,6 +2553,7 @@ def run_exp03(
         "safestep_enabled": False,
         "seeds": seed_seq,
         "anchor_episode_ids_sha256_by_seed": {str(s): anchor_sha_by_seed[s] for s in seed_seq},
+        "deploy_arm": arm,
         "external_bindings": external_bindings,
         "seed_ledgers": seed_ledgers,
         "arms_summary": arms_summary,
@@ -2557,6 +2608,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--local-group-a-root", default=None)
     parser.add_argument("--local-exp01-root", default=None)
     parser.add_argument("--local-exp02-root", default=None)
+    parser.add_argument("--policy-conditioned", action="store_true", help="启用 P-PC 策略指纹")
+    parser.add_argument("--local-p-root", help="只读对照 P 的已归档目录")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
@@ -2577,6 +2630,8 @@ def main(argv: list[str] | None = None) -> None:
         local_group_a_root=args.local_group_a_root,
         local_exp01_root=args.local_exp01_root,
         local_exp02_root=args.local_exp02_root,
+        local_p_root=args.local_p_root,
+        policy_conditioned=args.policy_conditioned,
         resume=args.resume,
         smoke=args.smoke,
     )
