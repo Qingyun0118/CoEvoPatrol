@@ -31,6 +31,7 @@ class LossWindow:
 
     def __init__(self):
         self.totals, self.counts = {}, {}
+        self.last_flushed_means = {}
 
     def add(self, values):
         for key, value in values.items():
@@ -42,13 +43,28 @@ class LossWindow:
                 self.counts[key] = 0
             self.counts[key] += 1
 
+    def snapshot_means(self):
+        """只读返回当前累计（或最近一次刷新）的标量均值，不清空累计器。"""
+        if self.totals:
+            out = {}
+            for key, total in self.totals.items():
+                val = total / self.counts[key]
+                out[key.removesuffix("_loss")] = float(val.detach().cpu().item()) if isinstance(val, torch.Tensor) else float(val)
+            return out
+        return copy.deepcopy(self.last_flushed_means)
+
     def flush(self, writer, step):
         # 两类损失按各自实际更新次数取均值，Actor 未更新时不会填零。
-        means = {key.removesuffix("_loss"): total / self.counts[key]
-                 for key, total in self.totals.items()}
-        write_scalars(writer, "loss", means, step)
-        self.totals.clear()
-        self.counts.clear()
+        if self.totals:
+            means = {key.removesuffix("_loss"): total / self.counts[key]
+                     for key, total in self.totals.items()}
+            self.last_flushed_means = {
+                k: float(v.detach().cpu().item()) if isinstance(v, torch.Tensor) else float(v)
+                for k, v in means.items()
+            }
+            write_scalars(writer, "loss", means, step)
+            self.totals.clear()
+            self.counts.clear()
 
 
 def validation_score(summary, decision_config=None, num_waypoints=None, *,
@@ -190,7 +206,8 @@ def _verify_worker_decision_provenance(worker_provenance, decision):
 
 def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
           save_resume_state=False, resume_from=None, resume_path_mapper=None,
-          diagnostic_snapshot_every=None, snapshot_callback=None, coevolution_hook=None):
+          diagnostic_snapshot_every=None, snapshot_callback=None, coevolution_hook=None,
+          diagnostic_eval_steps=None):
     """共用单次训练循环；实验差异由阶段、观测和验证套件表达。"""
     config = copy.deepcopy(config)
     config["evaluation"] = resolve_selection_reference(config["evaluation"], pretrained=pretrained)
@@ -355,6 +372,16 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             raise ValueError(
                 f"续训检查点 update_count={agent.update_count} 与 trainer_state={rstate['update_count']} 不一致"
             )
+        if "critic_update_count" in rstate and hasattr(agent, "critic_update_count"):
+            if int(agent.critic_update_count) != int(rstate["critic_update_count"]):
+                raise ValueError(
+                    f"续训检查点 critic_update_count={agent.critic_update_count} 与 trainer_state={rstate['critic_update_count']} 不一致"
+                )
+        if "actor_update_count" in rstate and hasattr(agent, "actor_update_count"):
+            if int(agent.actor_update_count) != int(rstate["actor_update_count"]):
+                raise ValueError(
+                    f"续训检查点 actor_update_count={agent.actor_update_count} 与 trainer_state={rstate['actor_update_count']} 不一致"
+                )
         loaded_train_cfg = (loaded_meta.get("config") or {}).get("training") or {}
         loaded_reward = resolve_learning_reward(loaded_train_cfg.get("learning_reward"))
         if loaded_reward != learning_reward:
@@ -429,6 +456,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
     training_seconds = None
     completed_episodes = collision_episodes = 0
     worker_provenance = []
+    diag_eval_steps_sorted = sorted({int(s) for s in diagnostic_eval_steps}) if diagnostic_eval_steps else []
+    diag_eval_steps_set = set(diag_eval_steps_sorted)
+    diag_eval_recorded: set[int] = set()
+    adaptation_diag_records: list[dict] = []
     if resume_rng_payload is not None:
         exploration_rng.bit_generator.state = copy.deepcopy(resume_rng_payload["trainer_exploration_rng_state"])
         completed_episodes = int(resume_rng_payload.get("completed_episodes", 0))
@@ -524,6 +555,81 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
         print(f"[{name or task} seed={seed}] step={step} stage={schedule.current_stage} "
               f"success={summary['success_rate']:.3f} cf_sr={cf_sr:.3f} par={par_r:.3f} "
               f"visited={summary['num_visited_mean']:.2f}", flush=True)
+        if int(step) in diag_eval_steps_set and int(step) not in diag_eval_recorded:
+            diag_eval_recorded.add(int(step))
+            diag_rec = {
+                "step": int(step),
+                "reused_regular_validation": True,
+                "pending_updates": 0,
+                "update_count": int(agent.update_count),
+                "summary": copy.deepcopy(summary),
+                "telemetry": window.snapshot_means(),
+            }
+            if hasattr(agent, "critic_update_count"):
+                diag_rec["critic_update_count"] = int(agent.critic_update_count)
+            if hasattr(agent, "actor_update_count"):
+                diag_rec["actor_update_count"] = int(agent.actor_update_count)
+            adaptation_diag_records.append(diag_rec)
+            write_json(run_dir / "adaptation_diagnostics" / f"diag_step_{int(step):09d}.json", diag_rec)
+
+    def _run_isolated_diagnostic_eval(diag_step, *, pending_updates_count=0):
+        """额外适应期诊断检查：严格隔离执行，不提前 flush pending_updates，不改动任何 RNG、best.pt 或选模状态。"""
+        py_state = random.getstate()
+        np_state = np.random.get_state()
+        cpu_state = torch.random.get_rng_state().clone()
+        cuda_state = (
+            torch.cuda.get_rng_state(device=device).clone()
+            if device.type == "cuda" and torch.cuda.is_available()
+            else None
+        )
+        agent_rng_before = (
+            agent.rng.get_state().detach().cpu().clone()
+            if hasattr(agent, "rng") and isinstance(agent.rng, torch.Generator)
+            else None
+        )
+        cur_dec_kwargs = copy.deepcopy(decision_kwargs)
+        if coevolution_hook is not None and hasattr(coevolution_hook, "validation_decision_config"):
+            ov = coevolution_hook.validation_decision_config(validation_decision)
+            if ov is not None:
+                cur_dec_kwargs["decision_config"] = ov
+        try:
+            if name:
+                summary, _ = evaluate_suite(agent, encoder, final_suite, output_dir=None, **cur_dec_kwargs)
+            else:
+                summary, _ = evaluate(agent, eval_env, encoder, validation_seeds, output_dir=None)
+        finally:
+            random.setstate(py_state)
+            np.random.set_state(np_state)
+            torch.random.set_rng_state(cpu_state)
+            if cuda_state is not None:
+                torch.cuda.set_rng_state(cuda_state, device=device)
+        if agent_rng_before is not None:
+            agent_rng_after = agent.rng.get_state().detach().cpu()
+            if not torch.equal(agent_rng_before, agent_rng_after):
+                raise RuntimeError(f"适应期隔离诊断意外修改了策略独立 RNG（step={diag_step}）")
+        diag_eval_recorded.add(int(diag_step))
+        diag_rec = {
+            "step": int(diag_step),
+            "reused_regular_validation": False,
+            "pending_updates": int(pending_updates_count),
+            "update_count": int(agent.update_count),
+            "summary": copy.deepcopy(summary),
+            "telemetry": window.snapshot_means(),
+        }
+        if hasattr(agent, "critic_update_count"):
+            diag_rec["critic_update_count"] = int(agent.critic_update_count)
+        if hasattr(agent, "actor_update_count"):
+            diag_rec["actor_update_count"] = int(agent.actor_update_count)
+        adaptation_diag_records.append(diag_rec)
+        write_json(run_dir / "adaptation_diagnostics" / f"diag_step_{int(diag_step):09d}.json", diag_rec)
+        print(
+            f"[Diag:{name or task} seed={seed}] step={diag_step} isolated=True "
+            f"cf_sr={summary.get('collision_free_success_rate', 0.0):.3f} "
+            f"cr={summary.get('collision_rate', 0.0):.3f} "
+            f"dmg={summary.get('damage_mean', 0.0):.4f} "
+            f"pending={pending_updates_count}",
+            flush=True,
+        )
 
     print(f"训练目录：{run_dir}\n实际设备：{device}，输入维度：{encoder.state_dim}，并行环境：{num_envs}", flush=True)
     step = start_step
@@ -626,6 +732,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                         else None
                     ),
                 }
+                if hasattr(agent, "critic_update_count"):
+                    snap_tstate["critic_update_count"] = int(agent.critic_update_count)
+                if hasattr(agent, "actor_update_count"):
+                    snap_tstate["actor_update_count"] = int(agent.actor_update_count)
                 snap_tstate_path = snap_rstate_dir / "trainer_state.pt"
                 torch.save(snap_tstate, snap_tstate_path)
                 snap_tstate_sha = _sha256_file(snap_tstate_path)
@@ -734,6 +844,8 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                     window.flush(writer, step)
                 if step % frequency == 0:
                     validate(step)
+                if step in diag_eval_steps_set and step not in diag_eval_recorded:
+                    _run_isolated_diagnostic_eval(step, pending_updates_count=0)
                 if snap_every > 0 and step < total_steps and step % snap_every == 0:
                     _save_diagnostic_snapshot(step)
                 if schedule.consider_step(step, total_steps):
@@ -792,9 +904,11 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
             last_snap_bucket = (start_step // snap_every) if snap_every > 0 else 0
             while step < total_steps:
                 prev_states = states
+                prev_loop_step = step
                 is_expl_action = bool(
                     (step < learning_starts and warmup_source == "uniform")
                     or (float(getattr(agent, "config", {}).get("exploration_noise", 0.0)) > 0.0)
+                    or bool(getattr(agent, "uses_stochastic_exploration", False))
                 )
                 if step < learning_starts and warmup_source == "uniform":
                     actions = exploration_rng.uniform(-1.0, 1.0, size=(num_envs, 2)).astype(np.float32)
@@ -910,6 +1024,13 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                         pending_updates = 0
                     validate(step)
 
+                if diag_eval_steps_sorted:
+                    for target_diag in diag_eval_steps_sorted:
+                        if prev_loop_step < target_diag <= step and target_diag not in diag_eval_recorded:
+                            # 严格隔离：不提前 flush pending_updates，不改变异步调度/RNG/选模
+                            _run_isolated_diagnostic_eval(step, pending_updates_count=pending_updates)
+                            diag_eval_recorded.add(int(target_diag))
+
                 if coevolution_hook is not None and coevolution_hook.should_run_window(step):
                     coevolution_hook.on_window(
                         step=step,
@@ -1000,6 +1121,10 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                     else None
                 ),
             }
+            if hasattr(agent, "critic_update_count"):
+                trainer_state["critic_update_count"] = int(agent.critic_update_count)
+            if hasattr(agent, "actor_update_count"):
+                trainer_state["actor_update_count"] = int(agent.actor_update_count)
             trainer_state_path = resume_state_dir / "trainer_state.pt"
             torch.save(trainer_state, trainer_state_path)
             report["resume_state"] = {
@@ -1012,8 +1137,19 @@ def train(config, task, seed, *, run_id=None, device=None, pretrained=None,
                 "update_count": int(agent.update_count),
                 "buffer_size": int(len(agent.buffer)) if agent.buffer is not None else 0,
             }
-        report.update(training_completed=True, completed_episodes=completed_episodes,
-                      collision_episodes=collision_episodes)
+        report.update(
+            training_completed=True,
+            completed_episodes=completed_episodes,
+            collision_episodes=collision_episodes,
+            update_count=int(agent.update_count),
+        )
+        if hasattr(agent, "critic_update_count"):
+            report["critic_update_count"] = int(agent.critic_update_count)
+        if hasattr(agent, "actor_update_count"):
+            report["actor_update_count"] = int(agent.actor_update_count)
+        if adaptation_diag_records:
+            report["adaptation_diagnostics"] = adaptation_diag_records
+            write_json(run_dir / "adaptation_diagnostics" / "summary.json", adaptation_diag_records)
         if coevolution_hook is not None and hasattr(coevolution_hook, "summary"):
             coev_summary = coevolution_hook.summary()
             report["coevolution"] = coev_summary

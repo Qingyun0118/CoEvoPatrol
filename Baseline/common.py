@@ -105,16 +105,21 @@ class ReplayBuffer:
             "rng_state": copy.deepcopy(self.rng.bit_generator.state),
         }
 
-    def save_arrays(self, npz_path):
-        """仅将已写入的有效切片无压缩保存为 .npz，兼顾精确性与落盘速度。"""
+    def save_arrays(self, npz_path, *, save_slot_generation=False):
+        """仅将已写入的有效切片无压缩保存为 .npz；默认保持既有 TD3 格式，SAC 续训可显式持久化槽代际。"""
         path = Path(npz_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         valid = {name: arr[:self.size] for name, arr in self.data.items()}
+        if save_slot_generation:
+            valid["slot_generation"] = self.slot_generation[:self.size]
         np.savez(path, **valid)
-        return self.meta_state()
+        meta = self.meta_state()
+        if save_slot_generation:
+            meta["has_slot_generation"] = True
+        return meta
 
-    def load_arrays(self, npz_path, meta):
-        """从 .npz 与元状态精确恢复经验池内容、写指针与独立采样 RNG。"""
+    def load_arrays(self, npz_path, meta, *, require_slot_generation=False):
+        """从 .npz 与元状态精确恢复经验池内容、写指针、槽代际与独立采样 RNG。"""
         if (int(meta["state_dim"]), int(meta["action_dim"])) != (self.state_dim, self.action_dim):
             raise ValueError(
                 f"回放池维度不匹配：存档 ({meta['state_dim']}, {meta['action_dim']}) != 当前 ({self.state_dim}, {self.action_dim})"
@@ -133,6 +138,18 @@ class ReplayBuffer:
             raise ValueError(
                 f"未满回放池写指针不一致：size={size} < capacity={self.capacity}，但 position={position}"
             )
+        total_writes = int(meta.get("total_writes", 0))
+        if total_writes < 0:
+            raise ValueError(f"回放池 total_writes 不得为负：{total_writes}")
+        must_have_gen = bool(require_slot_generation) or bool(meta.get("has_slot_generation", False))
+        if must_have_gen:
+            expected_size = min(total_writes, self.capacity)
+            expected_pos = total_writes % self.capacity
+            if size != expected_size or position != expected_pos:
+                raise ValueError(
+                    f"回放池写入计数与指针/长度不一致：total_writes={total_writes}, "
+                    f"size={size} (expected {expected_size}), position={position} (expected {expected_pos})"
+                )
         with np.load(Path(npz_path)) as loaded:
             for name, arr in self.data.items():
                 if name not in loaded:
@@ -144,8 +161,34 @@ class ReplayBuffer:
                     raise ValueError(f"回放池字段 {name} 形状失配：{src.shape} vs ({size}, {arr.shape[1:]})")
                 if size > 0:
                     arr[:size] = src
+            self.slot_generation.fill(0)
+            if "slot_generation" in loaded:
+                gen_src = loaded["slot_generation"]
+                if gen_src.dtype != np.int64:
+                    raise ValueError(f"回放池字段 slot_generation 类型失配：{gen_src.dtype} != int64")
+                if gen_src.shape != (size,):
+                    raise ValueError(f"回放池字段 slot_generation 形状失配：{gen_src.shape} vs ({size},)")
+                if must_have_gen and size > 0:
+                    if total_writes <= self.capacity:
+                        expected_gen = np.arange(1, total_writes + 1, dtype=np.int64)
+                    else:
+                        expected_gen = np.empty((self.capacity,), dtype=np.int64)
+                        if position > 0:
+                            expected_gen[:position] = np.arange(total_writes - position + 1, total_writes + 1, dtype=np.int64)
+                        expected_gen[position:] = np.arange(total_writes - self.capacity + 1, total_writes - position + 1, dtype=np.int64)
+                    if not np.array_equal(gen_src, expected_gen):
+                        raise ValueError("回放池 slot_generation 与环形写入顺序不一致（疑似清零、颠倒或损坏）")
+                elif size > 0:
+                    if int(gen_src.min()) < 0 or int(gen_src.max()) > total_writes:
+                        raise ValueError(
+                            f"回放池 slot_generation 越界：range=[{int(gen_src.min())}, {int(gen_src.max())}], "
+                            f"total_writes={total_writes}"
+                        )
+                if size > 0:
+                    self.slot_generation[:size] = gen_src
+            elif must_have_gen:
+                raise KeyError("回放池存档缺少 slot_generation 字段，禁止静默清零")
         self.size = size
         self.position = position
-        self.total_writes = int(meta.get("total_writes", 0))
-        self.slot_generation.fill(0)
+        self.total_writes = total_writes
         self.rng.bit_generator.state = copy.deepcopy(meta["rng_state"])

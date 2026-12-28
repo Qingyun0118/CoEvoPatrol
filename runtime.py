@@ -20,7 +20,7 @@ from Env.observation import create_encoder, encoder_from_metadata
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-AGENT_MODULES = {"TD3": "Baseline.TD3.agent"}
+AGENT_MODULES = {"TD3": "Baseline.TD3.agent", "SAC": "Baseline.stochastic"}
 
 
 def project_path(path):
@@ -159,12 +159,23 @@ def initialize_pretrained(agent, checkpoint_path, encoder, transfer_mode="actor_
         raise ValueError("预训练模型的状态/动作维度与微调模型不一致")
     if checkpoint["config"]["hidden_sizes"] != agent.config["hidden_sizes"]:
         raise ValueError("预训练 Actor 的网络结构与微调模型不一致")
+    src_algo = checkpoint["config"].get("name")
+    dst_algo = agent.config.get("name")
+    if src_algo != dst_algo:
+        raise ValueError(f"禁止跨算法迁移预训练权重：source={src_algo!r} != target={dst_algo!r}")
     agent.actor.load_state_dict(checkpoint["actor"])
-    agent.actor_target.load_state_dict(agent.actor.state_dict())
+    if hasattr(agent, "actor_target"):
+        agent.actor_target.load_state_dict(agent.actor.state_dict())
     components = ["actor"]
+    if hasattr(agent, "std_head"):
+        if "std_head" not in checkpoint:
+            raise ValueError("同算法随机策略预训练检查点缺少 std_head 参数")
+        agent.std_head.load_state_dict(checkpoint["std_head"])
+        components.append("std_head")
     if transfer_mode == "actor_critic":
         agent.critic.load_state_dict(checkpoint["critic"])
-        agent.critic_target.load_state_dict(agent.critic.state_dict())
+        if hasattr(agent, "critic_target"):
+            agent.critic_target.load_state_dict(agent.critic.state_dict())
         components.append("critic")
     source_budget = metadata.get(
         "training_budget_steps", metadata.get("config", {}).get("training", {}).get("total_timesteps"))
