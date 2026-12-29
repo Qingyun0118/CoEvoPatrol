@@ -1454,6 +1454,144 @@ class TestExp05SimulatedSmokeMigrationAndRecovery(unittest.TestCase):
                 rep2["arm_summaries"]["V-Route"]["by_scene"]["iid_confirm_320"]["metrics"]["cf_sr"]["mean"],
             )
 
+    def test_parallel_eval_workers_bit_identical_to_serial_and_smoke_concurrency_gate(self) -> None:
+        from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+            EXP05_ARMS,
+            EXP05_SEEDS,
+            _enforce_formal_cli_contracts,
+            _verify_prerequisite_smoke,
+            collect_code_sha256,
+            collect_git_info,
+            run_exp05,
+        )
+
+        # 1) 非法 --eval-workers 范围必须拒绝
+        for bad_w in (0, -1, 9):
+            with self.assertRaises(ValueError):
+                _enforce_formal_cli_contracts(
+                    mode="smoke", smoke=True, resume=False, seeds=[0], arms=list(EXP05_ARMS),
+                    detreg_epochs=1, detreg_batch_size=256, input_manifest=None,
+                    expected_input_manifest_sha=None, expected_git_sha=None,
+                    drive_root=None, verified_smoke_dir=None, eval_workers=bad_w,
+                )
+
+        sim_root = Path(
+            os.environ.get(
+                "EXP05_SIM_INPUT_ROOT",
+                str(
+                    project_path(
+                        "Results/coevo_experiments/exp05_t4_review/sim_inputs/coevo_exp05_capflow_caproute_inputs_v1"
+                    )
+                ),
+            )
+        )
+        sim_manifest = Path(
+            os.environ.get(
+                "EXP05_SIM_INPUT_MANIFEST",
+                str(
+                    project_path(
+                        "Results/coevo_experiments/exp05_t4_review/coevo_exp05_capflow_caproute_inputs_v1/input_manifest.json"
+                    )
+                ),
+            )
+        )
+        if not (sim_root.is_dir() and sim_manifest.is_file()):
+            self.skipTest("缺少模拟输入包与 input_manifest.json（clean clone 跳过）")
+
+        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_serial = td_p / "serial_run"
+            out_parallel = td_p / "parallel_run"
+            dr_parallel = td_p / "parallel_drive"
+
+            rep_s = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_serial,
+                run_id="parity_serial",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                eval_workers=1,
+            )
+            rep_p = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_parallel,
+                drive_root=dr_parallel,
+                run_id="parity_parallel",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                eval_workers=3,
+            )
+
+            # 2) 所有物理、安全、能耗、首跳与逐决策候选在串行 vs 并行下必须逐航次比特等价（仅排除墙钟计时项）
+            phys_keys = ("cf_sr", "sr", "cr", "par", "dmg", "pl", "pt", "ec", "sm", "all_infeasible_decision_rate_pct")
+            for arm in EXP05_ARMS:
+                for sc in ("iid_confirm_320", "continual_dynamic", "scale_dynamic_15"):
+                    ms = rep_s["arm_summaries"][arm]["by_scene"][sc]["metrics"]
+                    mp = rep_p["arm_summaries"][arm]["by_scene"][sc]["metrics"]
+                    for k in phys_keys:
+                        self.assertEqual(ms.get(k), mp.get(k), f"串并行汇总物理指标不一致：{arm}/{sc}/{k}")
+                for sub_rel in ("iid_confirm_320/episodes.json", "continual_dynamic/episodes.json"):
+                    eps_s = json.loads((out_serial / "eval" / arm / "seed_0" / sub_rel).read_text(encoding="utf-8"))
+                    eps_p = json.loads((out_parallel / "eval" / arm / "seed_0" / sub_rel).read_text(encoding="utf-8"))
+                    self.assertEqual(len(eps_s), len(eps_p))
+                    for rs, rp in zip(eps_s, eps_p):
+                        for ek in ("case_id", "seed", "success", "collision", "damage", "path_length", "elapsed_time", "energy_proxy", "path_smoothness", "termination_reason"):
+                            self.assertEqual(rs.get(ek), rp.get(ek), f"串并行逐航次不一致：{arm}/{sub_rel}/{ek}")
+                        ts = (rs.get("decision") or {}).get("trace") or []
+                        tp = (rp.get("decision") or {}).get("trace") or []
+                        self.assertEqual(len(ts), len(tp))
+                        for ds, dp in zip(ts, tp):
+                            for dk in ("chosen", "remaining", "planned_tour", "all_candidates_infeasible", "candidates"):
+                                self.assertEqual(ds.get(dk), dp.get(dk), f"串并行逐决策不一致：{arm}/{sub_rel}/{dk}")
+            for pid in rep_s["paired_comparisons"]:
+                for sc in ("iid_confirm_320", "continual_dynamic"):
+                    ps = rep_s["paired_comparisons"][pid]["by_scene"][sc]
+                    pp = rep_p["paired_comparisons"][pid]["by_scene"][sc]
+                    self.assertEqual(ps["fail_to_cf_success_total"], pp["fail_to_cf_success_total"])
+                    self.assertEqual(ps["cf_success_to_fail_total"], pp["cf_success_to_fail_total"])
+                    self.assertEqual(ps["first_hop_change_rate_pct"], pp["first_hop_change_rate_pct"])
+                    self.assertEqual(ps["common_success_pl_delta"], pp["common_success_pl_delta"])
+                    self.assertEqual(ps["common_success_ec_delta"], pp["common_success_ec_delta"])
+
+            # 3) 核验并发记录与 formal_eval_workers <= verified_eval_workers 前置门禁
+            sv_p = rep_p["smoke_verified"]
+            self.assertGreaterEqual(int(sv_p["observed_max_concurrent_workers"]), 2)
+            self.assertGreaterEqual(int(sv_p["verified_eval_workers"]), 2)
+            self.assertGreater(float(sv_p["overall_resource_peaks"]["peak_concurrent_total_rss_mib"]), 0.0)
+            mf_p = json.loads((out_parallel / "manifests" / "exp05_manifest.json").read_text(encoding="utf-8"))
+            cur_code = collect_code_sha256()
+            cur_git = collect_git_info(require_clean_formal=False)
+            _verify_prerequisite_smoke(
+                out_parallel,
+                expected_code_sha=cur_code,
+                expected_git_head=cur_git.get("head"),
+                expected_input_manifest_sha=mf_p["input_bundle"]["input_manifest_sha256"],
+                platform_fp=mf_p["platform_fingerprint"],
+                requested_eval_workers=int(sv_p["verified_eval_workers"]),
+            )
+            with self.assertRaises(RuntimeError):
+                _verify_prerequisite_smoke(
+                    out_parallel,
+                    expected_code_sha=cur_code,
+                    expected_git_head=cur_git.get("head"),
+                    expected_input_manifest_sha=mf_p["input_bundle"]["input_manifest_sha256"],
+                    platform_fp=mf_p["platform_fingerprint"],
+                    requested_eval_workers=int(sv_p["verified_eval_workers"]) + 1,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

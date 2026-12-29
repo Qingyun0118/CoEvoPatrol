@@ -203,6 +203,20 @@ def _read_proc_meminfo_mib() -> dict[str, float]:
     return out
 
 
+def read_pid_rss_mib(pid: int) -> float:
+    """读取指定存活进程当前 VmRSS（MiB）；进程已退出或不可读时返回 0.0。"""
+    st = Path(f"/proc/{int(pid)}/status")
+    if not st.is_file():
+        return 0.0
+    try:
+        for line in st.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                return round(float(line.split()[1]) / 1024.0, 2)
+    except OSError:
+        return 0.0
+    return 0.0
+
+
 def _read_self_rss_mib() -> tuple[float, float]:
     """返回 (当前进程 VmRSS MiB, 进程生命周期峰值 RSS MiB)。"""
     cur_rss = 0.0

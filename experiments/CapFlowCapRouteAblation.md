@@ -58,7 +58,7 @@ V 行的 v009 只直接修正当前候选航段，未来边仍由 F₀ 预测，
 
 不使用历史 CFM_step0、F₁、P0 控制器、best 或其他种子残差。TD3 使用确定性动作。CapFlow 的采样种子固定为 0，每航次按原评估入口重建决策器。连续部署沿用轨迹顺序和各航次预设，保持 `keep_online_state=False`。
 
-**正式平台**　DetReg 临时拟合、校准、全量拟合、留出诊断和六组评估全部使用用户提供的单张 Colab T4。固定 FP32、Torch 线程 1、数据加载子进程 0，每次只执行一个阶段、一个组和一个种子。首次 T4 预检记录 GPU 型号、总显存、驱动、Python、NumPy、PyTorch、CUDA 和精度开关，恢复与汇总时核对同批运行环境。可用显存、内存等动态指标另记。环境不兼容时隔离结果，不混合汇总。历史 T4 与本机结果只供核查。开发机的 `rlenv` 只用于测试和隔离冒烟。
+**正式平台**　DetReg 临时拟合、校准、全量拟合、留出诊断和六组评估全部使用用户提供的单张 Colab T4（上次同款 8 核实例）。固定 FP32、每个工作子进程 Torch 线程 1、数据加载子进程 0。训练与流式汇总严格单进程串行且绝不与评估重叠；评估阶段允许通过 `--eval-workers N`（默认 1，8 核 T4 建议 4）对 18 个彼此独立的 `(arm, seed)` 评估子进程做受控并行，物理与决策指标与单进程串行逐位等价，并在报告中如实披露并发度对毫秒级 `IT/dec` 的轻度影响。正式并发数不得超过同实例前置冒烟实测通过的 `verified_eval_workers`。首次 T4 预检记录 GPU 型号、总显存、驱动、Python、NumPy、PyTorch、CUDA 和精度开关，恢复与汇总时核对同批运行环境。可用显存、内存等动态指标另记。环境不兼容时隔离结果，不混合汇总。历史 T4 与本机结果只供核查。开发机的 `rlenv` 只用于测试和隔离冒烟。
 
 ## 3. CapFlow 对照怎样做
 
@@ -163,7 +163,7 @@ cd "$src"
 | `/content/drive/MyDrive/CoEvoPatrol/runs/<run_id>/` | 分阶段持久化的结果、状态和校验记录 |
 
 1. **预检**　确认用户的 Drive 已挂载、挂载目录可写并能回读，验证 T4 真实设备、输入清单、11 份场景和三个种子的权重指纹。只用隔离开发数据验证训练批和最大 15 点推理，记录 CPU 峰值 RSS、最低可用主存、峰值已分配及已保留显存、最低空闲显存、磁盘与同步耗时。预检结果不计入正式实验。
-2. **避免 OOM**　训练和评估不重叠，推理关闭梯度，按阶段释放模型和缓存。逐组、逐种子归约统计后丢弃大对象。检查启动和阶段内的内存、显存与磁盘余量。余量不足时安全暂停，记录原因并保留上一个完整进度。发生 OOM 时退出当前进程，不能无条件循环重试、降低批量、删减样本或终止无关进程。
+2. **避免 OOM**　训练、评估与汇总三阶段严格不重叠，推理关闭梯度，每个阶段与评估单元都在独立子进程中执行并退出彻底释放显存和主存。启用 `--eval-workers N` 并行评估时，主进程派发新并发子进程前实时核查宿主/cgroup 有效可用内存（按每额外并发单元预留 2,048 MiB）与空闲显存（每额外并发单元预留 384 MiB），余量不足自动限流等待释放；正式 `--eval-workers` 严禁高于同机前置冒烟实测通过的 `verified_eval_workers`。逐组、逐种子归约统计后丢弃大对象。基础余量不足时安全暂停，记录原因并保留上一个完整进度。任一子进程发生 OOM 或异常时停止派发剩余单元、待在途原子批次落盘后退出，不能无条件循环重试、降低批量、删减样本或终止无关进程。
 3. **保存与恢复**　将训练阶段、IID 完整批次及完整连续轨迹先写入实例盘，再同步至 Drive。回读核对哈希及字节数，最后发布完成标记。断线后核对旧任务状态，确认无重复运行才能恢复。只接受完整、同一审定版本和配置的记录，未完成部分从最近可验证的边界重跑，训练缺少完整状态则从该训练阶段起点重跑。不得覆盖历史结果。
 4. **验收**　核实 18 个组与种子组合的 5,760 个独立场景航次和 1,440 个连续部署航次。把可复核的完整结果与指纹回传至第 6 节的本地独立目录。不得在 Notebook 中临时改动实验逻辑。
 
@@ -222,6 +222,7 @@ runs=/content/drive/MyDrive/CoEvoPatrol/runs
 mkdir -p "$runs" /content/runs
 batch="${RUN_ID:?请设置正式实验的唯一编号}"
 trial="${CHECK_ID:?请为本次预检和冒烟另设唯一编号}"
+workers="${EVAL_WORKERS:-4}"
 test "$batch" != "$trial"
 common=(--input-root "$inputs" --input-manifest "$inputs/input_manifest.json"
   --expected-input-manifest-sha 48da0a48123412cdf5ecbf8d6f9a08cf3555f66b1608a499e33096420221b920
@@ -234,14 +235,14 @@ launch_exp05() {
     --drive-root "$runs/$id" "${common[@]}" "$@"
 }
 launch_exp05 preflight "${trial}_preflight"
-launch_exp05 smoke "$trial" --detreg-epochs 1
+launch_exp05 smoke "$trial" --detreg-epochs 1 --eval-workers "$workers"
 (cd "/content/runs/$trial" && sha256sum -c smoke_verified.sha256)
 ```
 
-核对 `smoke_verified.json` 的设备、输入、15 点推理和余量，以及 `reports/exp05_report.json` 的开发数据覆盖。冒烟使用 18 个组合，每个组合 3 个独立航次和 4 个连续航次，共 126 个截短航次。它们只验证流程。检查通过后，首次正式运行执行下列命令。
+核对 `smoke_verified.json` 的设备、输入、15 点推理、并发度（`verified_eval_workers`）和并发资源峰值，以及 `reports/exp05_report.json` 的开发数据覆盖。冒烟使用 18 个组合，每个组合 3 个独立航次和 4 个连续航次，共 126 个截短航次。它们只验证流程。检查通过后，首次正式运行执行下列命令（正式 `--eval-workers` 不得大于 `verified_eval_workers`）。
 
 ```bash
-launch_exp05 all "$batch" --verified-smoke-dir "/content/runs/$trial"
+launch_exp05 all "$batch" --verified-smoke-dir "/content/runs/$trial" --eval-workers "$workers"
 ```
 
 若会话中断，确认前一任务已停止后，按同一审阅版本、同一正式编号重新完成环境检查，再为上述正式命令追加 `--resume`。保留旧批次。若平台或输入指纹不一致则停止恢复并记录差异。
