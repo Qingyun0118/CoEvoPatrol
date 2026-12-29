@@ -165,3 +165,82 @@ cd "$src"
 2. **避免 OOM**　训练和评估不重叠，推理关闭梯度，按阶段释放模型和缓存。逐组、逐种子归约统计后丢弃大对象。检查启动和阶段内的内存、显存与磁盘余量。余量不足时安全暂停，记录原因并保留上一个完整进度。发生 OOM 时退出当前进程，不能无条件循环重试、降低批量、删减样本或终止无关进程。
 3. **保存与恢复**　将训练阶段、IID 完整批次及完整连续轨迹先写入实例盘，再同步至 Drive。回读核对哈希及字节数，最后发布完成标记。断线后核对旧任务状态，确认无重复运行才能恢复。只接受完整、同一审定版本和配置的记录，未完成部分从最近可验证的边界重跑，训练缺少完整状态则从该训练阶段起点重跑。不得覆盖历史结果。
 4. **验收**　核实 18 个组与种子组合的 5,760 个独立场景航次和 1,440 个连续部署航次。把可复核的完整结果与指纹回传至第 6 节的本地独立目录。不得在 Notebook 中临时改动实验逻辑。
+
+### 已核验的输入包
+
+本批输入包为 `coevo_exp05_capflow_caproute_inputs_v1`。anti 将审阅目录 `Results/coevo_experiments/exp05_t4_review/` 下的同名子目录原样传至上表的 Drive 输入位置，内含压缩包、清单和两份校验文件。压缩包共 26,178,776 字节，展开后 33 份输入共 31,682,616 字节。以下命令在检出的仓库根目录运行。重复执行时复核已有输入，校验失败时保留现场并停止。
+
+```bash
+set -eu
+input_id=coevo_exp05_capflow_caproute_inputs_v1
+bundle="/content/drive/MyDrive/CoEvoPatrol/inputs/$input_id"
+inputs="/content/inputs/$input_id"
+manifest_sha=48da0a48123412cdf5ecbf8d6f9a08cf3555f66b1608a499e33096420221b920
+archive_sha=41a2369455ca28643921978a08ae8a82a9e6fc879728dbd15f35b274c5199fbb
+(
+  cd "$bundle"
+  printf '%s  %s\n' "$manifest_sha" input_manifest.json "$archive_sha" "$input_id.tar.gz" | sha256sum -c -
+)
+mkdir -p "$(dirname "$inputs")"
+test ! -L "$inputs"
+if [ ! -e "$inputs" ]; then
+  staging=$(mktemp -d "$inputs.tmp.XXXXXXXX")
+  tar -xzf "$bundle/$input_id.tar.gz" --no-same-owner -C "$staging"
+  cp "$bundle/input_manifest.json" "$bundle/input_manifest.sha256" "$staging/"
+  mv -T "$staging" "$inputs"
+fi
+python - "$inputs" "$manifest_sha" <<'PY'
+from pathlib import Path
+import sys
+from experiments.coevo_benchmark.input_migration import RestrictedPathMapper
+
+root = Path(sys.argv[1])
+mapper = RestrictedPathMapper.from_manifest(
+    root, root / "input_manifest.json", expected_manifest_sha256=sys.argv[2],
+)
+audit = mapper.verify_bundle()
+if audit["verified_file_count"] != 33 or audit["verified_total_bytes"] != 31682616:
+    raise RuntimeError("输入数量或字节数不符")
+print(audit)
+PY
+```
+
+### 执行次序
+
+anti 在同一 Bash 会话中设置三个变量。用 `REVIEWED_SHA` 固定审阅记录中的远端提交，`RUN_ID` 标识正式批次，`CHECK_ID` 标识本次独立检查。每次重新连接都先核对旧进程并选用新的检查编号。已核验输入保存在实例盘时可直接复用。
+
+```bash
+set -eu
+test "$(git rev-parse HEAD)" = "${REVIEWED_SHA:?请设置已审完整提交号}"
+test -z "$(git status --porcelain)"
+mountpoint -q /content/drive
+test -d /content/drive/MyDrive
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+inputs="/content/inputs/coevo_exp05_capflow_caproute_inputs_v1"
+runs=/content/drive/MyDrive/CoEvoPatrol/runs
+mkdir -p "$runs" /content/runs
+batch="${RUN_ID:?请设置正式实验的唯一编号}"
+trial="${CHECK_ID:?请为本次预检和冒烟另设唯一编号}"
+test "$batch" != "$trial"
+common=(--input-root "$inputs" --input-manifest "$inputs/input_manifest.json"
+  --expected-input-manifest-sha 48da0a48123412cdf5ecbf8d6f9a08cf3555f66b1608a499e33096420221b920
+  --expected-git-sha "$REVIEWED_SHA" --device cuda --seeds 0 1 2)
+launch_exp05() {
+  local stage="$1" id="$2"
+  shift 2
+  python -m experiments.coevo_benchmark.run_exp05_capflow_caproute \
+    --mode "$stage" --run-id "$id" --output-root "/content/runs/$id" \
+    --drive-root "$runs/$id" "${common[@]}" "$@"
+}
+launch_exp05 preflight "${trial}_preflight"
+launch_exp05 smoke "$trial" --detreg-epochs 1
+(cd "/content/runs/$trial" && sha256sum -c smoke_verified.sha256)
+```
+
+核对 `smoke_verified.json` 的设备、输入、15 点推理和余量，以及 `reports/exp05_report.json` 的开发数据覆盖。冒烟使用 18 个组合，每个组合 3 个独立航次和 4 个连续航次，共 126 个截短航次。它们只验证流程。检查通过后，首次正式运行执行下列命令。
+
+```bash
+launch_exp05 all "$batch" --verified-smoke-dir "/content/runs/$trial"
+```
+
+若会话中断，确认前一任务已停止后，按同一审阅版本、同一正式编号重新完成环境检查，再为上述正式命令追加 `--resume`。保留旧批次。若平台或输入指纹不一致则停止恢复并记录差异。
