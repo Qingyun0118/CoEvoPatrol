@@ -177,8 +177,8 @@ EXP05_CORE_DEPENDENCY_FILES: tuple[str, ...] = (
     "experiments/coevo_benchmark/run_exp05_capflow_caproute.py",
 )
 
-# 禁止同步到 Drive 的锁文件与临时文件
-_DRIVE_SYNC_EXCLUDE = ("exp05_active.flock", "exp05_active.lock.json")
+# 禁止同步到 Drive 的锁文件与瞬态运行标记
+_DRIVE_SYNC_EXCLUDE = ("exp05_active.flock", "exp05_active.lock.json", ".active_eval_compute")
 
 
 def _rel_p_binding(seed: int) -> str:
@@ -1345,6 +1345,36 @@ def _run_eval_unit(
         min_disk_free_mib=min_disk_mib,
     )
 
+    active_marker_dir = out_root / ".active_eval_compute"
+    active_marker_path = active_marker_dir / f"{arm}__s{int(seed)}__{os.getpid()}.json"
+    compute_intervals: list[list[float]] = []
+    enter_stack: list[float] = []
+
+    def _on_compute_lifecycle(evt: str) -> None:
+        if evt == "compute_enter":
+            t_now = time.time()
+            enter_stack.append(t_now)
+            active_marker_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                active_marker_path,
+                {
+                    "arm": arm,
+                    "seed": int(seed),
+                    "pid": int(os.getpid()),
+                    "entered_epoch": t_now,
+                },
+            )
+        elif evt == "compute_exit":
+            t_end = time.time()
+            try:
+                active_marker_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if enter_stack:
+                t_start = enter_stack.pop()
+                if t_end > t_start:
+                    compute_intervals.append([float(t_start), float(t_end)])
+
     try:
         recs, meta = evaluate_arm_seed(
             arm_name=arm,
@@ -1362,23 +1392,61 @@ def _run_eval_unit(
             resource_check_callback=lambda st: guard.record(st, enforce=True),
             inference_mode=True,
             runtime_fingerprint_override=platform_fp,
+            compute_lifecycle_callback=_on_compute_lifecycle,
         )
         del recs
         clear_model_cache()
         release_memory(dev)
-        guard.record(f"{arm}_s{seed}_released", enforce=False)
-        res_summary = guard.summary()
-        atomic_write_json(eval_dir / "resource_summary.json", res_summary)
-        if drive_eval_dir is not None:
-            sync_batch_to_drive_atomic(
-                eval_dir,
-                drive_eval_dir,
-                batch_meta={"arm": arm, "seed": int(seed), "status": "complete_with_resources"},
-                exclude_dirs=_DRIVE_SYNC_EXCLUDE,
+
+        did_compute = len(compute_intervals) > 0
+        res_path = eval_dir / "resource_summary.json"
+        if (not did_compute) and res_path.is_file():
+            # 纯缓存命中恢复：严禁覆写原真实评估资源证据与计算区间，仅确保已同步至 Drive
+            res_summary = json.loads(res_path.read_text(encoding="utf-8"))
+            if drive_eval_dir is not None:
+                ensure_drive_batch_synced(
+                    eval_dir,
+                    drive_eval_dir,
+                    batch_meta={"arm": arm, "seed": int(seed), "status": "complete_with_resources"},
+                    exclude_dirs=_DRIVE_SYNC_EXCLUDE,
+                )
+        else:
+            guard.record(f"{arm}_s{seed}_released", enforce=False)
+            res_summary = guard.summary()
+            prev_intervals: list[list[float]] = []
+            if res_path.is_file():
+                try:
+                    prev_rs = json.loads(res_path.read_text(encoding="utf-8"))
+                    prev_intervals = list(prev_rs.get("compute_intervals") or [])
+                    for max_k in ("peak_rss_mib", "peak_cuda_allocated_mib", "peak_cuda_reserved_mib", "cuda_total_mib"):
+                        if prev_rs.get(max_k) is not None:
+                            cur_v = res_summary.get(max_k)
+                            res_summary[max_k] = float(prev_rs[max_k]) if cur_v is None else max(float(cur_v), float(prev_rs[max_k]))
+                    for min_k in ("min_host_mem_available_mib", "min_cgroup_mem_available_mib", "min_effective_mem_available_mib", "min_cuda_free_mib"):
+                        if prev_rs.get(min_k) is not None:
+                            cur_v = res_summary.get(min_k)
+                            res_summary[min_k] = float(prev_rs[min_k]) if cur_v is None else min(float(cur_v), float(prev_rs[min_k]))
+                except Exception:
+                    prev_intervals = []
+            merged_intervals = prev_intervals + compute_intervals
+            res_summary["did_compute"] = bool(did_compute or bool(prev_intervals))
+            res_summary["compute_intervals"] = merged_intervals
+            res_summary["compute_wall_seconds"] = round(
+                sum(float(b) - float(a) for a, b in merged_intervals if float(b) > float(a)),
+                4,
             )
+            atomic_write_json(res_path, res_summary)
+            if drive_eval_dir is not None:
+                sync_batch_to_drive_atomic(
+                    eval_dir,
+                    drive_eval_dir,
+                    batch_meta={"arm": arm, "seed": int(seed), "status": "complete_with_resources"},
+                    exclude_dirs=_DRIVE_SYNC_EXCLUDE,
+                )
         return {
             "arm": arm,
             "seed": int(seed),
+            "did_compute": did_compute,
             "wall_seconds": meta.get("wall_seconds"),
             "extra_binding": extra_binding,
             "resource_summary": res_summary,
@@ -1394,6 +1462,11 @@ def _run_eval_unit(
             resource_summary=guard.summary(),
         )
         raise
+    finally:
+        try:
+            active_marker_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _spawn_child_stage(
@@ -1401,15 +1474,133 @@ def _spawn_child_stage(
     *,
     lock: RunDirectoryLock,
 ) -> None:
-    """以独立子进程顺序执行子阶段，子进程退出即由 OS 彻底回收显存与宿主内存。"""
+    """以独立子进程顺序执行子阶段，子进程继承真实内核锁描述符并在退出时由 OS 彻底回收显存与宿主内存。"""
     env = os.environ.copy()
     env.update(lock.child_env_overrides())
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:128")
     env["PYTHONUNBUFFERED"] = "1"
+    pass_fds = lock.child_pass_fds()
     cmd = [sys.executable, "-m", "experiments.coevo_benchmark.run_exp05_capflow_caproute", *args_list]
-    res = subprocess.run(cmd, cwd=str(project_path(".").resolve()), env=env)
+    res = subprocess.run(cmd, cwd=str(project_path(".").resolve()), env=env, pass_fds=pass_fds)
     if res.returncode != 0:
         raise RuntimeError(f"独立子进程执行失败（returncode={res.returncode}）：{' '.join(args_list)}")
+
+
+def _compute_max_interval_overlap(intervals: list[tuple[float, float]]) -> int:
+    """精确扫描线计算真实模型评估区间 `[t_start, t_end]` 的最大同时活跃并发数（端点相接不计重叠）。"""
+    events: list[tuple[float, int]] = []
+    for s, e in intervals:
+        sf, ef = float(s), float(e)
+        if ef > sf:
+            events.append((sf, 1))
+            events.append((ef, -1))
+    if not events:
+        return 0
+    # 同一时刻结束 (-1) 排在开始 (+1) 之前，确保严格串行相邻区间不误判为并发
+    events.sort(key=lambda x: (x[0], x[1]))
+    cur = 0
+    best = 0
+    for _, delta in events:
+        cur += delta
+        if cur > best:
+            best = cur
+    return int(best)
+
+
+def check_parallel_admission_headroom(
+    snap: dict[str, Any],
+    *,
+    active_workers_info: list[dict[str, Any]],
+    min_ram_mib: float,
+    min_vram_mib: float,
+    min_disk_mib: float,
+    per_worker_ram_reserve_mib: float = DEFAULT_PER_WORKER_RAM_RESERVE_MIB,
+    per_worker_vram_reserve_mib: float = DEFAULT_PER_WORKER_VRAM_RESERVE_MIB,
+    vram_warmup_seconds: float = 10.0,
+) -> tuple[bool, str, dict[str, float | None]]:
+    """并行派发前资源准入核查：扣除已派发但尚未占满内存/显存的在途预留，杜绝短时超发。"""
+    is_first = len(active_workers_info) == 0
+    pending_ram_mib = 0.0
+    pending_vram_mib = 0.0
+    if not is_first:
+        for w in active_workers_info:
+            cur_rss = max(0.0, float(w.get("cur_rss_mib") or 0.0))
+            pending_ram_mib += max(0.0, float(per_worker_ram_reserve_mib) - cur_rss)
+            if float(w.get("age_seconds") or 0.0) < float(vram_warmup_seconds):
+                pending_vram_mib += float(per_worker_vram_reserve_mib)
+
+    eff_ram = snap.get("effective_mem_available_mib")
+    projected_ram = (float(eff_ram) - pending_ram_mib) if eff_ram is not None else None
+    c_free = snap.get("cuda_free_mib")
+    projected_vram = (float(c_free) - pending_vram_mib) if c_free is not None else None
+
+    ram_req = float(min_ram_mib) if is_first else (float(min_ram_mib) + float(per_worker_ram_reserve_mib))
+    vram_req = float(min_vram_mib) if is_first else (float(min_vram_mib) + float(per_worker_vram_reserve_mib))
+    diag = {
+        "effective_mem_available_mib": float(eff_ram) if eff_ram is not None else None,
+        "pending_ram_reserve_mib": round(pending_ram_mib, 2),
+        "projected_ram_available_mib": round(projected_ram, 2) if projected_ram is not None else None,
+        "ram_required_mib": round(ram_req, 2),
+        "cuda_free_mib": float(c_free) if c_free is not None else None,
+        "pending_vram_reserve_mib": round(pending_vram_mib, 2),
+        "projected_vram_free_mib": round(projected_vram, 2) if projected_vram is not None else None,
+        "vram_required_mib": round(vram_req, 2),
+    }
+    if projected_ram is not None and projected_ram < ram_req:
+        return (
+            False,
+            f"projected_ram={projected_ram:.1f} MiB (raw={float(eff_ram):.1f} - pending={pending_ram_mib:.1f}) < {ram_req:.1f} MiB",
+            diag,
+        )
+    if projected_vram is not None and projected_vram < vram_req:
+        return (
+            False,
+            f"projected_vram={projected_vram:.1f} MiB (raw={float(c_free):.1f} - pending={pending_vram_mib:.1f}) < {vram_req:.1f} MiB",
+            diag,
+        )
+    for dp, dfree in (snap.get("disks_free_mib") or {}).items():
+        if float(dfree) < float(min_disk_mib):
+            return False, f"disk_free[{dp}]={float(dfree):.1f} MiB < {float(min_disk_mib):.1f} MiB", diag
+    return True, "", diag
+
+
+def _collect_unit_compute_intervals(
+    out_root: Path,
+    units: list[tuple[str, int]],
+    *,
+    since_epoch: float | None = None,
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[str], list[str]]:
+    """汇总各评估单元 resource_summary.json 中真实模型评估区间，区分本轮实算与纯缓存命中单元。"""
+    all_intervals: list[tuple[float, float]] = []
+    this_run_intervals: list[tuple[float, float]] = []
+    computed_this_run: list[str] = []
+    cache_hit_this_run: list[str] = []
+    for arm, s in units:
+        tag = f"{arm}/seed_{int(s)}"
+        rp = out_root / "eval" / arm / f"seed_{int(s)}" / "resource_summary.json"
+        if not rp.is_file():
+            cache_hit_this_run.append(tag)
+            continue
+        try:
+            rs = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception:
+            cache_hit_this_run.append(tag)
+            continue
+        raw_ivs = rs.get("compute_intervals") or []
+        unit_ran_now = False
+        for iv in raw_ivs:
+            if isinstance(iv, (list, tuple)) and len(iv) == 2:
+                a, b = float(iv[0]), float(iv[1])
+                if b > a:
+                    all_intervals.append((a, b))
+                    if since_epoch is None or b >= float(since_epoch):
+                        this_run_intervals.append((a, b))
+                        unit_ran_now = True
+        if unit_ran_now:
+            computed_this_run.append(tag)
+        else:
+            cache_hit_this_run.append(tag)
+    return all_intervals, this_run_intervals, computed_this_run, cache_hit_this_run
 
 
 def _run_eval_units_parallel(
@@ -1428,19 +1619,30 @@ def _run_eval_units_parallel(
     per_worker_vram_reserve_mib: float = DEFAULT_PER_WORKER_VRAM_RESERVE_MIB,
     stagger_seconds: float = 0.5,
 ) -> dict[str, Any]:
-    """受控并行调度独立 `(arm, seed)` 评估子进程，带实时 RAM/VRAM 准入保护与全局并发峰值采样。
+    """受控并行调度独立 `(arm, seed)` 评估子进程，带未兑现内存预留扣减、异常收尾与真实计算并发审计。
 
     安全不变量：
-      - 每个 `(arm, seed)` 仍为完全独立的子进程与互斥目录，物理与决策结果和单进程串行比特等价；
-      - 当 `eval_workers == 1` 时退化为严格顺序 `_spawn_child_stage`；
-      - 当 `eval_workers > 1` 且已有活跃子进程时，仅当有效可用内存 >= `min_ram + per_worker_ram_reserve`
-        且空闲显存 >= `min_vram + per_worker_vram_reserve` 才准入下一个并发子进程，否则自动限流等待释放；
-      - 任一子进程异常/OOM 时立即停止派发剩余单元，静待已在途子进程优雅完成当前原子批次后再统一落盘报错。
+      - 每个 `(arm, seed)` 继承父进程真实内核 `flock` 描述符（`pass_fds`）且绝不提前解锁，
+        即使父进程异常崩溃，在途子进程退出前同目录 `--resume` 仍被内核排他锁拦截；
+      - 派发循环处于 `try/except BaseException` 保护中：发生中断或异常时立即停止派发、终止并收拢本进程派发的在途子进程；
+      - 准入控制扣除已派发子进程尚未兑现的 RAM/VRAM 预留，避免启动期短时超发 OOM；
+      - 并发度严格基于真正执行 `evaluate_suite` 的重叠区间与实时 `.active_eval_compute` 标记核算，
+        排除进程启动、纯缓存命中与 Drive 同步；纯缓存恢复不覆写原始调度资源记录。
     """
     eff_workers = max(1, min(int(eval_workers), MAX_EVAL_WORKERS, max(1, len(units))))
     t0 = time.perf_counter()
+    dispatch_start_epoch = time.time()
     watch_paths = [out_root] + ([Path(drive_root)] if drive_root is not None else [])
     dev_obj = torch.device(device)
+    active_marker_dir = out_root / ".active_eval_compute"
+    st_dir = out_root / "status"
+    disp_path = st_dir / "eval_dispatch_summary.json"
+    prev_dispatch_summary: dict[str, Any] | None = None
+    if disp_path.is_file():
+        try:
+            prev_dispatch_summary = json.loads(disp_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_dispatch_summary = None
 
     if eff_workers == 1:
         for arm, s in units:
@@ -1448,12 +1650,24 @@ def _run_eval_units_parallel(
                 ["--mode", "eval_unit", "--arm", arm, "--seed", str(s), *common_flags],
                 lock=lock,
             )
+        all_ivs, this_ivs, computed_now, cache_hit_now = _collect_unit_compute_intervals(
+            out_root, units, since_epoch=dispatch_start_epoch
+        )
+        sweep_all = _compute_max_interval_overlap(all_ivs)
+        sweep_now = _compute_max_interval_overlap(this_ivs)
         summary = {
             "requested_eval_workers": int(eval_workers),
             "effective_eval_workers_cap": 1,
-            "observed_max_concurrent_workers": 1 if units else 0,
+            "observed_max_concurrent_spawned_workers": 1 if units else 0,
+            "live_max_concurrent_compute_workers": 1 if computed_now else 0,
+            "sweep_this_run_compute_workers": int(sweep_now),
+            "sweep_all_units_compute_workers": int(sweep_all),
+            "observed_max_concurrent_compute_workers": int(sweep_all),
+            "observed_max_concurrent_workers": int(sweep_all),
             "num_units_total": len(units),
             "num_units_completed": len(units),
+            "units_computed_this_run": computed_now,
+            "units_cache_hit_this_run": cache_hit_now,
             "admission_throttles": 0,
             "peak_concurrent_total_rss_mib": None,
             "min_host_mem_available_mib": None,
@@ -1463,9 +1677,19 @@ def _run_eval_units_parallel(
             "cuda_total_mib": None,
             "wall_seconds": round(float(time.perf_counter() - t0), 3),
         }
-        st_dir = out_root / "status"
+        if (not computed_now) and prev_dispatch_summary is not None:
+            # 纯缓存命中恢复：保留原真实评估调度记录，仅追加恢复审计字段
+            preserved = copy.deepcopy(prev_dispatch_summary)
+            preserved["last_cache_only_resume"] = {
+                "utc": datetime.now(timezone.utc).isoformat(),
+                "requested_eval_workers": int(eval_workers),
+                "units_cache_hit_count": len(cache_hit_now),
+            }
+            summary_to_write = preserved
+        else:
+            summary_to_write = summary
         st_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(st_dir / "eval_dispatch_summary.json", summary)
+        atomic_write_json(disp_path, summary_to_write)
         if drive_root is not None:
             sync_batch_to_drive_atomic(
                 st_dir,
@@ -1479,13 +1703,15 @@ def _run_eval_units_parallel(
     env.update(lock.child_env_overrides())
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:128")
     env["PYTHONUNBUFFERED"] = "1"
+    pass_fds = lock.child_pass_fds()
     cwd_str = str(project_path(".").resolve())
 
     pending = list(units)
     active: list[dict[str, Any]] = []
     completed: list[tuple[str, int]] = []
     failed: list[dict[str, Any]] = []
-    max_concurrent = 0
+    max_spawned_concurrent = 0
+    live_max_compute_concurrent = 0
     admission_throttles = 0
     last_spawn_ts = 0.0
     last_throttle_log_ts = 0.0
@@ -1497,43 +1723,67 @@ def _run_eval_units_parallel(
     min_cuda_free: float | None = None
     cuda_total: float | None = None
 
-    def _sample_concurrent(tag: str) -> dict[str, Any]:
-        nonlocal peak_total_rss, min_host_avail, min_cg_avail, min_eff_avail, min_cuda_free, cuda_total
-        snap = sample_resource_snapshot(tag, device=dev_obj, watch_paths=watch_paths)
-        child_rss_sum = sum(read_pid_rss_mib(item["proc"].pid) for item in active)
-        total_rss = round(float(snap.get("rss_current_mib") or 0.0) + float(child_rss_sum), 2)
-        if peak_total_rss is None or total_rss > peak_total_rss:
-            peak_total_rss = total_rss
-        if snap.get("host_mem_available_mib") is not None:
-            v = float(snap["host_mem_available_mib"])
-            min_host_avail = v if min_host_avail is None else min(min_host_avail, v)
-        if snap.get("cgroup_mem_available_mib") is not None:
-            v = float(snap["cgroup_mem_available_mib"])
-            min_cg_avail = v if min_cg_avail is None else min(min_cg_avail, v)
-        if snap.get("effective_mem_available_mib") is not None:
-            v = float(snap["effective_mem_available_mib"])
-            min_eff_avail = v if min_eff_avail is None else min(min_eff_avail, v)
-        if snap.get("cuda_free_mib") is not None:
-            v = float(snap["cuda_free_mib"])
-            min_cuda_free = v if min_cuda_free is None else min(min_cuda_free, v)
-        if snap.get("cuda_total_mib") is not None:
-            v = float(snap["cuda_total_mib"])
-            cuda_total = v if cuda_total is None else max(cuda_total, v)
-        return snap
+    def _count_live_computing_workers() -> int:
+        if not active or not active_marker_dir.is_dir():
+            return 0
+        active_pids = {int(item["proc"].pid) for item in active if item["proc"].poll() is None}
+        if not active_pids:
+            return 0
+        cnt = 0
+        try:
+            for mp in active_marker_dir.iterdir():
+                if not mp.is_file() or mp.suffix != ".json":
+                    continue
+                parts = mp.stem.rsplit("__", 1)
+                if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) in active_pids:
+                    cnt += 1
+        except OSError:
+            pass
+        return cnt
 
-    def _has_admission_headroom(snap: dict[str, Any], *, is_first: bool) -> tuple[bool, str]:
-        ram_req = float(min_ram_mib) if is_first else (float(min_ram_mib) + float(per_worker_ram_reserve_mib))
-        vram_req = float(min_vram_mib) if is_first else (float(min_vram_mib) + float(per_worker_vram_reserve_mib))
-        eff_ram = snap.get("effective_mem_available_mib")
-        if eff_ram is not None and float(eff_ram) < ram_req:
-            return False, f"effective_mem_available={eff_ram:.1f} MiB < {ram_req:.1f} MiB"
-        c_free = snap.get("cuda_free_mib")
-        if c_free is not None and float(c_free) < vram_req:
-            return False, f"cuda_free={c_free:.1f} MiB < {vram_req:.1f} MiB"
-        for dp, dfree in (snap.get("disks_free_mib") or {}).items():
-            if float(dfree) < float(min_disk_mib):
-                return False, f"disk_free[{dp}]={dfree:.1f} MiB < {min_disk_mib:.1f} MiB"
-        return True, ""
+    def _sample_concurrent(tag: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        nonlocal peak_total_rss, min_host_avail, min_cg_avail, min_eff_avail, min_cuda_free, cuda_total
+        nonlocal live_max_compute_concurrent
+        snap = sample_resource_snapshot(tag, device=dev_obj, watch_paths=watch_paths)
+        now_m = time.monotonic()
+        workers_info: list[dict[str, Any]] = []
+        child_rss_sum = 0.0
+        for item in active:
+            if item["proc"].poll() is not None:
+                continue
+            rss_i = read_pid_rss_mib(item["proc"].pid)
+            child_rss_sum += rss_i
+            workers_info.append(
+                {
+                    "pid": int(item["proc"].pid),
+                    "cur_rss_mib": rss_i,
+                    "age_seconds": max(0.0, now_m - float(item["started_at"])),
+                }
+            )
+        live_comp = _count_live_computing_workers()
+        if live_comp > live_max_compute_concurrent:
+            live_max_compute_concurrent = live_comp
+        # 仅在确有活跃真实计算子进程（或作为准入检查）时记录并发资源峰值，避免纯缓存读覆盖
+        if live_comp > 0:
+            total_rss = round(float(snap.get("rss_current_mib") or 0.0) + float(child_rss_sum), 2)
+            if peak_total_rss is None or total_rss > peak_total_rss:
+                peak_total_rss = total_rss
+            if snap.get("host_mem_available_mib") is not None:
+                v = float(snap["host_mem_available_mib"])
+                min_host_avail = v if min_host_avail is None else min(min_host_avail, v)
+            if snap.get("cgroup_mem_available_mib") is not None:
+                v = float(snap["cgroup_mem_available_mib"])
+                min_cg_avail = v if min_cg_avail is None else min(min_cg_avail, v)
+            if snap.get("effective_mem_available_mib") is not None:
+                v = float(snap["effective_mem_available_mib"])
+                min_eff_avail = v if min_eff_avail is None else min(min_eff_avail, v)
+            if snap.get("cuda_free_mib") is not None:
+                v = float(snap["cuda_free_mib"])
+                min_cuda_free = v if min_cuda_free is None else min(min_cuda_free, v)
+            if snap.get("cuda_total_mib") is not None:
+                v = float(snap["cuda_total_mib"])
+                cuda_total = v if cuda_total is None else max(cuda_total, v)
+        return snap, workers_info
 
     print(
         f"[EvalDispatch] Starting parallel eval: units={len(units)}, requested_eval_workers={eval_workers}, "
@@ -1541,76 +1791,120 @@ def _run_eval_units_parallel(
         flush=True,
     )
 
-    while pending or active:
-        # 1) 回收已完成子进程
-        still_active: list[dict[str, Any]] = []
-        for item in active:
-            rc = item["proc"].poll()
-            if rc is None:
-                still_active.append(item)
-            elif rc == 0:
-                completed.append((item["arm"], item["seed"]))
-            else:
-                failed.append(
-                    {
-                        "arm": item["arm"],
-                        "seed": item["seed"],
-                        "returncode": int(rc),
-                        "pid": int(item["proc"].pid),
-                    }
-                )
-        active = still_active
-
-        # 若已有子进程失败，停止派发新单元，仅等待在途子进程优雅完成原子批次
-        if failed:
-            pending.clear()
-
-        # 2) 按动态资源准入规则派发新评估子进程
-        while pending and (len(active) < eff_workers):
-            now = time.monotonic()
-            if active and (now - last_spawn_ts) < float(stagger_seconds):
-                break
-            snap = _sample_concurrent("eval_dispatch_admission")
-            ok_admit, reason = _has_admission_headroom(snap, is_first=(len(active) == 0))
-            if not ok_admit:
-                if len(active) == 0:
-                    exc = InsufficientResourceError(f"[eval_dispatch_admission] 基础余量不足，安全暂停：{reason}")
-                    _record_pause_or_oom(out_root, drive_root, stage="eval_parallel", exc=exc)
-                    raise exc
-                admission_throttles += 1
-                if (now - last_throttle_log_ts) >= 10.0:
-                    print(
-                        f"[EvalDispatch] Dynamic admission throttle (active={len(active)}/{eff_workers}): {reason}",
-                        flush=True,
+    try:
+        while pending or active:
+            # 1) 回收已完成子进程
+            still_active: list[dict[str, Any]] = []
+            for item in active:
+                rc = item["proc"].poll()
+                if rc is None:
+                    still_active.append(item)
+                elif rc == 0:
+                    completed.append((item["arm"], item["seed"]))
+                else:
+                    failed.append(
+                        {
+                            "arm": item["arm"],
+                            "seed": item["seed"],
+                            "returncode": int(rc),
+                            "pid": int(item["proc"].pid),
+                        }
                     )
-                    last_throttle_log_ts = now
-                break
-            arm, s = pending.pop(0)
-            args_list = ["--mode", "eval_unit", "--arm", arm, "--seed", str(s), *common_flags]
-            cmd = [sys.executable, "-m", "experiments.coevo_benchmark.run_exp05_capflow_caproute", *args_list]
-            proc = subprocess.Popen(cmd, cwd=cwd_str, env=env)
-            active.append({"arm": arm, "seed": int(s), "proc": proc, "started_at": time.monotonic()})
-            last_spawn_ts = time.monotonic()
-            if len(active) > max_concurrent:
-                max_concurrent = len(active)
-            print(
-                f"[EvalDispatch] Spawned eval_unit ({arm}, seed={s}) pid={proc.pid} "
-                f"[active={len(active)}/{eff_workers}, remaining={len(pending)}]",
-                flush=True,
-            )
+            active = still_active
 
-        if active:
-            _sample_concurrent("eval_dispatch_running")
-            time.sleep(0.5)
+            # 若已有子进程失败，停止派发新单元，仅等待在途子进程优雅完成原子批次
+            if failed:
+                pending.clear()
+
+            # 2) 按动态资源准入规则（含在途未兑现预留扣减）派发新评估子进程
+            while pending and (len(active) < eff_workers):
+                now = time.monotonic()
+                if active and (now - last_spawn_ts) < float(stagger_seconds):
+                    break
+                snap, workers_info = _sample_concurrent("eval_dispatch_admission")
+                ok_admit, reason, _ = check_parallel_admission_headroom(
+                    snap,
+                    active_workers_info=workers_info,
+                    min_ram_mib=min_ram_mib,
+                    min_vram_mib=min_vram_mib,
+                    min_disk_mib=min_disk_mib,
+                    per_worker_ram_reserve_mib=per_worker_ram_reserve_mib,
+                    per_worker_vram_reserve_mib=per_worker_vram_reserve_mib,
+                )
+                if not ok_admit:
+                    if len(active) == 0:
+                        exc = InsufficientResourceError(f"[eval_dispatch_admission] 基础余量不足，安全暂停：{reason}")
+                        _record_pause_or_oom(out_root, drive_root, stage="eval_parallel", exc=exc)
+                        raise exc
+                    admission_throttles += 1
+                    if (now - last_throttle_log_ts) >= 10.0:
+                        print(
+                            f"[EvalDispatch] Dynamic admission throttle (active={len(active)}/{eff_workers}): {reason}",
+                            flush=True,
+                        )
+                        last_throttle_log_ts = now
+                    break
+                arm, s = pending.pop(0)
+                args_list = ["--mode", "eval_unit", "--arm", arm, "--seed", str(s), *common_flags]
+                cmd = [sys.executable, "-m", "experiments.coevo_benchmark.run_exp05_capflow_caproute", *args_list]
+                proc = subprocess.Popen(cmd, cwd=cwd_str, env=env, pass_fds=pass_fds)
+                active.append({"arm": arm, "seed": int(s), "proc": proc, "started_at": time.monotonic()})
+                last_spawn_ts = time.monotonic()
+                if len(active) > max_spawned_concurrent:
+                    max_spawned_concurrent = len(active)
+                print(
+                    f"[EvalDispatch] Spawned eval_unit ({arm}, seed={s}) pid={proc.pid} "
+                    f"[active={len(active)}/{eff_workers}, remaining={len(pending)}]",
+                    flush=True,
+                )
+
+            if active:
+                _sample_concurrent("eval_dispatch_running")
+                time.sleep(0.2)
+    except BaseException:
+        # 父进程中断、派发异常或退出收尾：停止派发，温和收拢本进程派发的在途子进程；
+        # 若仍有子进程未能及时退出，严禁删除锁元数据，交由子进程继承的真实 flock 描述符维持互斥。
+        pending.clear()
+        for item in active:
+            if item["proc"].poll() is None:
+                try:
+                    item["proc"].terminate()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + 15.0
+        for item in active:
+            if item["proc"].poll() is None:
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    item["proc"].wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    pass
+        if any(item["proc"].poll() is None for item in active):
+            lock.mark_children_alive()
+        raise
+
+    all_ivs, this_ivs, computed_now, cache_hit_now = _collect_unit_compute_intervals(
+        out_root, units, since_epoch=dispatch_start_epoch
+    )
+    sweep_all = _compute_max_interval_overlap(all_ivs)
+    sweep_now = _compute_max_interval_overlap(this_ivs)
+    observed_compute_concurrent = max(int(live_max_compute_concurrent), int(sweep_all))
 
     summary = {
         "requested_eval_workers": int(eval_workers),
         "effective_eval_workers_cap": int(eff_workers),
-        "observed_max_concurrent_workers": int(max_concurrent),
+        "observed_max_concurrent_spawned_workers": int(max_spawned_concurrent),
+        "live_max_concurrent_compute_workers": int(live_max_compute_concurrent),
+        "sweep_this_run_compute_workers": int(sweep_now),
+        "sweep_all_units_compute_workers": int(sweep_all),
+        "observed_max_concurrent_compute_workers": int(observed_compute_concurrent),
+        "observed_max_concurrent_workers": int(observed_compute_concurrent),
         "num_units_total": len(units),
         "num_units_completed": len(completed),
         "num_units_failed": len(failed),
         "failed_units": failed,
+        "units_computed_this_run": computed_now,
+        "units_cache_hit_this_run": cache_hit_now,
         "admission_throttles": int(admission_throttles),
         "peak_concurrent_total_rss_mib": peak_total_rss,
         "min_host_mem_available_mib": min_host_avail,
@@ -1620,9 +1914,22 @@ def _run_eval_units_parallel(
         "cuda_total_mib": cuda_total,
         "wall_seconds": round(float(time.perf_counter() - t0), 3),
     }
-    st_dir = out_root / "status"
+
+    if (not computed_now) and prev_dispatch_summary is not None:
+        # 纯缓存恢复严禁覆盖原真实评估并发峰值与调度证据
+        preserved = copy.deepcopy(prev_dispatch_summary)
+        preserved["last_cache_only_resume"] = {
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "requested_eval_workers": int(eval_workers),
+            "spawned_cache_workers": int(max_spawned_concurrent),
+            "units_cache_hit_count": len(cache_hit_now),
+        }
+        summary_to_write = preserved
+    else:
+        summary_to_write = summary
+
     st_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(st_dir / "eval_dispatch_summary.json", summary)
+    atomic_write_json(disp_path, summary_to_write)
     if drive_root is not None:
         sync_batch_to_drive_atomic(
             st_dir,
@@ -1640,8 +1947,10 @@ def _run_eval_units_parallel(
 
     print(
         f"[EvalDispatch] Completed all {len(completed)}/{len(units)} eval units in {summary['wall_seconds']:.1f}s "
-        f"(max_concurrent={max_concurrent}, peak_total_rss={peak_total_rss} MiB, "
-        f"min_eff_ram={min_eff_avail} MiB, min_cuda_free={min_cuda_free} MiB, throttles={admission_throttles})",
+        f"(computed={len(computed_now)}, cache_hit={len(cache_hit_now)}, "
+        f"compute_concurrent={observed_compute_concurrent} [live={live_max_compute_concurrent}, sweep={sweep_all}], "
+        f"peak_total_rss={peak_total_rss} MiB, min_eff_ram={min_eff_avail} MiB, "
+        f"min_cuda_free={min_cuda_free} MiB, throttles={admission_throttles})",
         flush=True,
     )
     return summary
@@ -2866,7 +3175,31 @@ def run_exp05(
             rep_p = out_p / "reports" / "exp05_report.json"
             rep_obj = json.loads(rep_p.read_text(encoding="utf-8"))
             if eff_smoke:
-                # 汇总全部阶段与 15 点评估峰值资源（含多进程并发峰值），落盘 smoke_verified.json 供正式阶段门禁核验
+                # 汇总全部阶段与 15 点评估峰值资源（仅凭真实模型计算区间授予并发度，绝不凭缓存恢复提升上限或覆盖原始证据）
+                sv_p = out_p / "smoke_verified.json"
+                sv_sha_p = out_p / "smoke_verified.sha256"
+                prev_sv: dict[str, Any] | None = None
+                if resume and sv_p.is_file() and sv_sha_p.is_file():
+                    try:
+                        _verify_sidecar_sha256(sv_p, sv_sha_p, label="prev_smoke_verified")
+                        cand_sv = json.loads(sv_p.read_text(encoding="utf-8"))
+                        if (
+                            cand_sv.get("manifest_sha256") == manifest_sha
+                            and cand_sv.get("code_sha256_digest") == _canonical_json_sha256(code_sha)
+                        ):
+                            assert_platform_compatible(
+                                cand_sv["platform_fingerprint"], platform_fp, label="prev_smoke_platform"
+                            )
+                            prev_sv = cand_sv
+                    except Exception:
+                        prev_sv = None
+
+                computed_this_run = list((eval_dispatch_summary or {}).get("units_computed_this_run") or [])
+                if (len(computed_this_run) == 0) and prev_sv is not None:
+                    # 纯缓存命中恢复：原样保留既有真实评估验证结果，不覆盖资源峰值、不提升并发上限
+                    rep_obj["smoke_verified"] = prev_sv
+                    return rep_obj
+
                 stage_res: dict[str, Any] = {}
                 for lbl, rp in (
                     ("temp_calib", out_p / "detreg" / "temp_calib" / "temp_calib_done.json"),
@@ -2880,15 +3213,24 @@ def run_exp05(
                         erp = out_p / "eval" / arm / f"seed_{s}" / "resource_summary.json"
                         if erp.is_file():
                             stage_res[f"eval_{arm}_s{s}"] = json.loads(erp.read_text(encoding="utf-8"))
-                if eval_dispatch_summary is not None:
+                # 仅当本轮确有真实模型计算时，才把并发调度采样纳入资源峰值汇总
+                if eval_dispatch_summary is not None and len(computed_this_run) > 0:
                     stage_res["eval_concurrent_dispatch"] = eval_dispatch_summary
 
                 def _agg_stat(key: str, fn) -> float | None:
                     vals = [float(v[key]) for v in stage_res.values() if isinstance(v, dict) and v.get(key) is not None]
                     return fn(vals) if vals else None
 
-                obs_workers = int((eval_dispatch_summary or {}).get("observed_max_concurrent_workers", 1))
-                verified_workers = max(1, min(int(eval_workers), max(1, obs_workers)))
+                # 严格依据全单元真实 evaluate_suite 区间扫描线 + 实时活跃计算标记授予并发度（绝不按已启动进程数放行）
+                obs_compute_workers = int((eval_dispatch_summary or {}).get("observed_max_concurrent_compute_workers", 0))
+                if obs_compute_workers <= 0:
+                    # 兜底：若无记录的区间则仅授予 1（串行）
+                    verified_workers = 1
+                else:
+                    verified_workers = max(1, min(int(eval_workers), obs_compute_workers))
+                if prev_sv is not None:
+                    verified_workers = max(int(prev_sv.get("verified_eval_workers", 1)), verified_workers)
+
                 smoke_verified = {
                     "status": "passed",
                     "smoke": True,
@@ -2903,12 +3245,17 @@ def run_exp05(
                     "platform_signature": static_platform_signature(platform_fp),
                     "max_scale_15_verified": "scale_dynamic_15" in rep_obj["arm_summaries"][arm_seq[0]]["by_scene"],
                     "requested_eval_workers": int(eval_workers),
-                    "observed_max_concurrent_workers": obs_workers,
+                    "observed_max_concurrent_workers": obs_compute_workers,
+                    "observed_max_concurrent_compute_workers": obs_compute_workers,
                     "verified_eval_workers": verified_workers,
                     "eval_dispatch_summary": eval_dispatch_summary,
                     "overall_resource_peaks": {
                         "peak_rss_mib": _agg_stat("peak_rss_mib", max),
-                        "peak_concurrent_total_rss_mib": (eval_dispatch_summary or {}).get("peak_concurrent_total_rss_mib"),
+                        "peak_concurrent_total_rss_mib": (
+                            (eval_dispatch_summary or {}).get("peak_concurrent_total_rss_mib")
+                            if len(computed_this_run) > 0
+                            else (prev_sv.get("overall_resource_peaks", {}).get("peak_concurrent_total_rss_mib") if prev_sv else None)
+                        ),
                         "min_host_mem_available_mib": _agg_stat("min_host_mem_available_mib", min),
                         "min_cgroup_mem_available_mib": _agg_stat("min_cgroup_mem_available_mib", min),
                         "min_effective_mem_available_mib": _agg_stat("min_effective_mem_available_mib", min),
@@ -2923,10 +3270,9 @@ def run_exp05(
                         if isinstance(v, dict)
                     },
                 }
-                sv_p = out_p / "smoke_verified.json"
                 atomic_write_json(sv_p, smoke_verified)
                 sv_sha = sha256_file(sv_p)
-                atomic_write_text(out_p / "smoke_verified.sha256", f"{sv_sha}  {sv_p.name}\n")
+                atomic_write_text(sv_sha_p, f"{sv_sha}  {sv_p.name}\n")
                 rep_obj["smoke_verified"] = smoke_verified
             return rep_obj
 

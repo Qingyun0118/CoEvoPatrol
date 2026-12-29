@@ -379,6 +379,7 @@ def evaluate_arm_seed(
     resource_check_callback: Callable[[str], None] | None = None,
     inference_mode: bool = False,
     runtime_fingerprint_override: dict[str, Any] | None = None,
+    compute_lifecycle_callback: Any | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """按统一口径评估单臂单种子（SafeStep OFF），支持 IID 与单条连续轨迹边界断点续跑及 Drive 同步。"""
     ctrl_p = Path(controller_ckpt)
@@ -513,8 +514,21 @@ def evaluate_arm_seed(
             resource_check_callback(f"{arm_name}_s{seed}_before_iid")
         t_iid = time.perf_counter()
         iid_suite_obj = json.loads(iid_scene_p.read_text(encoding="utf-8"))
-        if inference_mode:
-            with torch.inference_mode():
+        if compute_lifecycle_callback is not None:
+            compute_lifecycle_callback("compute_enter")
+        try:
+            if inference_mode:
+                with torch.inference_mode():
+                    _, iid_recs = evaluate_suite(
+                        agent,
+                        encoder,
+                        iid_suite_obj,
+                        decision_config=copy.deepcopy(dec_cfg),
+                        output_dir=None,
+                        save_trajectories=False,
+                        keep_online_state=False,
+                    )
+            else:
                 _, iid_recs = evaluate_suite(
                     agent,
                     encoder,
@@ -524,16 +538,9 @@ def evaluate_arm_seed(
                     save_trajectories=False,
                     keep_online_state=False,
                 )
-        else:
-            _, iid_recs = evaluate_suite(
-                agent,
-                encoder,
-                iid_suite_obj,
-                decision_config=copy.deepcopy(dec_cfg),
-                output_dir=None,
-                save_trajectories=False,
-                keep_online_state=False,
-            )
+        finally:
+            if compute_lifecycle_callback is not None:
+                compute_lifecycle_callback("compute_exit")
         cat_by_id = {c["case_id"]: c.get("category") for c in iid_suite_obj["cases"]}
         tag_by_id = {c["case_id"]: c.get("stage_tag") for c in iid_suite_obj["cases"]}
         for r in iid_recs:
@@ -624,8 +631,21 @@ def evaluate_arm_seed(
             if resource_check_callback is not None:
                 resource_check_callback(f"{arm_name}_s{seed}_before_{tid}")
             t_tr = time.perf_counter()
-            if inference_mode:
-                with torch.inference_mode():
+            if compute_lifecycle_callback is not None:
+                compute_lifecycle_callback("compute_enter")
+            try:
+                if inference_mode:
+                    with torch.inference_mode():
+                        _, trecs = evaluate_suite(
+                            agent,
+                            encoder,
+                            t_suite,
+                            decision_config=copy.deepcopy(dec_cfg),
+                            output_dir=None,
+                            save_trajectories=False,
+                            keep_online_state=False,
+                        )
+                else:
                     _, trecs = evaluate_suite(
                         agent,
                         encoder,
@@ -635,16 +655,9 @@ def evaluate_arm_seed(
                         save_trajectories=False,
                         keep_online_state=False,
                     )
-            else:
-                _, trecs = evaluate_suite(
-                    agent,
-                    encoder,
-                    t_suite,
-                    decision_config=copy.deepcopy(dec_cfg),
-                    output_dir=None,
-                    save_trajectories=False,
-                    keep_online_state=False,
-                )
+            finally:
+                if compute_lifecycle_callback is not None:
+                    compute_lifecycle_callback("compute_exit")
             t_cat = {c["case_id"]: c.get("category") for c in t_suite["cases"]}
             t_tag = {c["case_id"]: c.get("stage_tag") for c in t_suite["cases"]}
             for r in trecs:

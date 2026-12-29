@@ -793,6 +793,164 @@ class TestT4GateOOMGuardAndLock(unittest.TestCase):
             with self.assertRaises(InsufficientResourceError):
                 guard_fail.record("impossible_ram", enforce=True)
 
+    def test_parent_sigkill_keeps_kernel_flock_held_by_surviving_child_until_exit(self) -> None:
+        import signal
+        import subprocess
+        import sys
+        import time
+        from experiments.coevo_benchmark.exp05_oom_guard import (
+            PARENT_LOCK_DIR_ENV,
+            PARENT_LOCK_FD_ENV,
+            RunDirectoryLock,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ready_p = td_p / "child_ready.txt"
+            done_p = td_p / "child_done.txt"
+            child_script = td_p / "child_worker.py"
+            parent_script = td_p / "parent_orchestrator.py"
+
+            child_script.write_text(
+                "\n".join(
+                    [
+                        "import sys, time",
+                        "from pathlib import Path",
+                        "from experiments.coevo_benchmark.exp05_oom_guard import RunDirectoryLock",
+                        "run_dir, ready_p, done_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])",
+                        "with RunDirectoryLock(run_dir, run_id='sigkill_test', stage='child_eval'):",
+                        "    ready_p.write_text('ready', encoding='utf-8')",
+                        "    time.sleep(2.0)",
+                        "done_p.write_text('done', encoding='utf-8')",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            parent_script.write_text(
+                "\n".join(
+                    [
+                        "import os, subprocess, sys, time",
+                        "from pathlib import Path",
+                        "from experiments.coevo_benchmark.exp05_oom_guard import RunDirectoryLock",
+                        "run_dir, child_py, ready_p, done_p = sys.argv[1:5]",
+                        "with RunDirectoryLock(run_dir, run_id='sigkill_test', stage='parent_all') as lk:",
+                        "    env = os.environ.copy()",
+                        "    env.update(lk.child_env_overrides())",
+                        "    subprocess.Popen([sys.executable, child_py, run_dir, ready_p, done_p], env=env, pass_fds=lk.child_pass_fds())",
+                        "    time.sleep(30.0)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            p_env = os.environ.copy()
+            p_env["PYTHONPATH"] = str(project_path(".").resolve())
+            parent_proc = subprocess.Popen(
+                [sys.executable, str(parent_script), str(td_p), str(child_script), str(ready_p), str(done_p)],
+                cwd=str(project_path(".").resolve()),
+                env=p_env,
+            )
+            try:
+                t_wait0 = time.monotonic()
+                while not ready_p.is_file():
+                    if time.monotonic() - t_wait0 > 10.0:
+                        raise TimeoutError("子进程未在预期时间内接管继承锁")
+                    time.sleep(0.05)
+
+                # 硬杀父进程（模拟 Colab 父进程异常崩溃，无机会执行 finally）
+                os.kill(parent_proc.pid, signal.SIGKILL)
+                parent_proc.wait(timeout=5.0)
+                self.assertIsNotNone(parent_proc.returncode)
+
+                # 在途子进程仍存活期间，立即同目录 resume 必须被子进程继承的内核 flock 硬拒绝
+                with self.assertRaises(RuntimeError):
+                    RunDirectoryLock(td_p, run_id="immediate_resume", stage="resume").acquire()
+
+                # 待在途子进程自然退出后，内核自动释放 flock，新 resume 恢复过期元数据并成功加锁
+                t_wait1 = time.monotonic()
+                while not done_p.is_file():
+                    if time.monotonic() - t_wait1 > 10.0:
+                        raise TimeoutError("子进程未按期退出")
+                    time.sleep(0.05)
+                time.sleep(0.15)
+                with RunDirectoryLock(td_p, run_id="post_exit_resume", stage="resume") as lk_after:
+                    self.assertIsNotNone(lk_after.recovered_stale_lock)
+                    self.assertEqual(int(lk_after.recovered_stale_lock["pid"]), int(parent_proc.pid))
+
+                # 伪造未持排他锁的 FD 环境变量不得跳过加锁
+                spoof_fd = os.open(str(td_p / "exp05_active.flock"), os.O_RDONLY)
+                try:
+                    os.environ[PARENT_LOCK_FD_ENV] = str(spoof_fd)
+                    os.environ[PARENT_LOCK_DIR_ENV] = str(td_p)
+                    lk_spoof = RunDirectoryLock(td_p, run_id="spoof", stage="spoof")
+                    self.assertIsNone(lk_spoof._adopt_inherited_lock_fd())
+                finally:
+                    os.environ.pop(PARENT_LOCK_FD_ENV, None)
+                    os.environ.pop(PARENT_LOCK_DIR_ENV, None)
+                    os.close(spoof_fd)
+            finally:
+                if parent_proc.poll() is None:
+                    parent_proc.kill()
+                    parent_proc.wait(timeout=5.0)
+
+    def test_parallel_admission_deducts_unmaterialized_worker_reserves(self) -> None:
+        from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+            _compute_max_interval_overlap,
+            check_parallel_admission_headroom,
+        )
+
+        # 扫描线区间重叠测试：串行相邻不重叠，真重叠准确计数
+        self.assertEqual(_compute_max_interval_overlap([(1.0, 2.0), (2.0, 3.0), (3.5, 4.0)]), 1)
+        self.assertEqual(_compute_max_interval_overlap([(1.0, 4.0), (2.0, 5.0), (3.0, 6.0), (4.0, 7.0)]), 3)
+        self.assertEqual(_compute_max_interval_overlap([]), 0)
+
+        # 刚启动的在途子进程仅占 100 MiB，必须扣除未兑现的 1948 MiB 预留以防短时超发
+        snap = {"effective_mem_available_mib": 5500.0, "cuda_free_mib": 2000.0, "disks_free_mib": {"/tmp": 10000.0}}
+        ok1, _, d1 = check_parallel_admission_headroom(
+            snap,
+            active_workers_info=[{"pid": 1, "cur_rss_mib": 100.0, "age_seconds": 0.5}],
+            min_ram_mib=1024.0,
+            min_vram_mib=512.0,
+            min_disk_mib=2048.0,
+            per_worker_ram_reserve_mib=2048.0,
+            per_worker_vram_reserve_mib=384.0,
+        )
+        self.assertTrue(ok1)
+        self.assertAlmostEqual(d1["pending_ram_reserve_mib"], 1948.0, places=2)
+
+        ok2, reason2, d2 = check_parallel_admission_headroom(
+            snap,
+            active_workers_info=[
+                {"pid": 1, "cur_rss_mib": 100.0, "age_seconds": 0.5},
+                {"pid": 2, "cur_rss_mib": 100.0, "age_seconds": 0.5},
+            ],
+            min_ram_mib=1024.0,
+            min_vram_mib=512.0,
+            min_disk_mib=2048.0,
+            per_worker_ram_reserve_mib=2048.0,
+            per_worker_vram_reserve_mib=384.0,
+        )
+        self.assertFalse(ok2)
+        self.assertIn("projected_ram", reason2)
+        self.assertAlmostEqual(d2["projected_ram_available_mib"], 1604.0, places=2)
+
+        # 显存预热期内同样扣减未兑现 VRAM 预留，避免显存短时超发
+        snap_vram = {"effective_mem_available_mib": 30000.0, "cuda_free_mib": 1400.0, "disks_free_mib": {"/tmp": 10000.0}}
+        ok_v, reason_v, _ = check_parallel_admission_headroom(
+            snap_vram,
+            active_workers_info=[
+                {"pid": 1, "cur_rss_mib": 1500.0, "age_seconds": 1.0},
+                {"pid": 2, "cur_rss_mib": 1500.0, "age_seconds": 1.0},
+            ],
+            min_ram_mib=1024.0,
+            min_vram_mib=512.0,
+            min_disk_mib=2048.0,
+            per_worker_ram_reserve_mib=2048.0,
+            per_worker_vram_reserve_mib=384.0,
+        )
+        self.assertFalse(ok_v)
+        self.assertIn("projected_vram", reason_v)
+
     def test_formal_cli_contracts_reject_missing_and_fake_drive(self) -> None:
         from unittest import mock
         from experiments.coevo_benchmark import run_exp05_capflow_caproute as runner
@@ -1519,6 +1677,73 @@ class TestExp05SimulatedSmokeMigrationAndRecovery(unittest.TestCase):
                 smoke=True,
                 eval_workers=1,
             )
+
+            # 1b) 负例：串行 smoke 完成后用 --resume --eval-workers 4 并发读缓存，
+            #     严禁把 verified_eval_workers 升为 4，且严禁覆写原评估 resource_summary.json / smoke_verified.json
+            from experiments.coevo_benchmark.input_migration import sha256_file as _sha256_file
+
+            orig_sv_p = out_serial / "smoke_verified.json"
+            orig_sv_sha = _sha256_file(orig_sv_p)
+            orig_res_shas = {
+                arm: _sha256_file(out_serial / "eval" / arm / "seed_0" / "resource_summary.json")
+                for arm in EXP05_ARMS
+            }
+            self.assertEqual(int(rep_s["smoke_verified"]["verified_eval_workers"]), 1)
+
+            rep_s_cache4 = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_serial,
+                run_id="parity_serial",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                resume=True,
+                eval_workers=4,
+            )
+            self.assertEqual(int(rep_s_cache4["smoke_verified"]["verified_eval_workers"]), 1)
+            self.assertEqual(_sha256_file(orig_sv_p), orig_sv_sha)
+            for arm in EXP05_ARMS:
+                self.assertEqual(
+                    _sha256_file(out_serial / "eval" / arm / "seed_0" / "resource_summary.json"),
+                    orig_res_shas[arm],
+                    f"纯缓存恢复不得覆写原评估资源记录：{arm}",
+                )
+
+            # 即使删掉旧 smoke_verified.json 后再 4 路缓存恢复，基于原真实计算区间扫描线仍只能授予 verified_eval_workers=1
+            orig_sv_p.unlink()
+            (out_serial / "smoke_verified.sha256").unlink()
+            rep_s_rebuild4 = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_serial,
+                run_id="parity_serial",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                resume=True,
+                eval_workers=4,
+            )
+            self.assertEqual(int(rep_s_rebuild4["smoke_verified"]["verified_eval_workers"]), 1)
+            mf_s = json.loads((out_serial / "manifests" / "exp05_manifest.json").read_text(encoding="utf-8"))
+            with self.assertRaises(RuntimeError):
+                _verify_prerequisite_smoke(
+                    out_serial,
+                    expected_code_sha=collect_code_sha256(),
+                    expected_git_head=collect_git_info(require_clean_formal=False).get("head"),
+                    expected_input_manifest_sha=mf_s["input_bundle"]["input_manifest_sha256"],
+                    platform_fp=mf_s["platform_fingerprint"],
+                    requested_eval_workers=4,
+                )
+
             rep_p = run_exp05(
                 mode="smoke",
                 input_root=sim_root,

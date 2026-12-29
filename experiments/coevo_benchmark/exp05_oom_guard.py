@@ -37,6 +37,7 @@ from experiments.coevo_benchmark.input_migration import (
     sync_batch_to_drive_atomic,
 )
 
+PARENT_LOCK_FD_ENV = "EXP05_PARENT_LOCK_FD"
 PARENT_LOCK_PID_ENV = "EXP05_PARENT_LOCK_PID"
 PARENT_LOCK_DIR_ENV = "EXP05_PARENT_LOCK_DIR"
 
@@ -449,14 +450,18 @@ class ResourceGuard:
 
 
 class RunDirectoryLock:
-    """运行目录内核原子防重叠锁（常驻 inode fcntl.flock + 独立元数据文件，不把敏感命令行写入锁文件）。
+    """运行目录内核原子防重叠锁（常驻 inode fcntl.flock + 真实锁描述符子进程继承 + 独立元数据文件）。
 
     设计要点：
       - 互斥文件 `exp05_active.flock` 常驻 inode、永不 unlink，由内核 `flock(LOCK_EX | LOCK_NB)` 消除并发竞态；
       - 元数据文件 `exp05_active.lock.json` 仅存 pid/hostname/run_id/stage/utc（不存 cmdline），
         供冲突诊断与异常崩溃后的过期锁恢复记录；
-      - 父编排进程顺序拉起独立子进程时，通过 `EXP05_PARENT_LOCK_PID` + `EXP05_PARENT_LOCK_DIR` 传递锁权，
-        仅当 `os.getppid()` 与同目录存活父进程一致时跳过重复加锁，杜绝父子自锁且不放宽独立并发拦截。
+      - 父编排进程将真实锁描述符 `fd` 设为可继承并通过 `subprocess(..., pass_fds=lock.child_pass_fds())` 与
+        `EXP05_PARENT_LOCK_FD` 传递给受控子进程；子进程核验 `os.fstat(fd)` 与 `exp05_active.flock` 同 inode
+        且内核确已持有排他锁后继续持有该真实描述符直至子进程退出；
+      - 释放锁时**绝不显式调用 `flock(LOCK_UN)`**，仅关闭自身 `fd`（`os.close`）：这样即使父进程异常中断、
+        `SIGKILL` 或提前退出，只要仍有在途子进程存活，内核排他锁依然由在途子进程持有的共享打开文件描述维持，
+        立即启动的同目录 `--resume` 仍会被内核 `flock` 原子拦截，直至最后一个在途子进程退出后才自动释放。
     """
 
     def __init__(self, run_dir: str | Path, *, run_id: str, stage: str) -> None:
@@ -466,43 +471,92 @@ class RunDirectoryLock:
         self.run_id = str(run_id)
         self.stage = str(stage)
         self._fd: int | None = None
+        self._inherited_lock_fd: int | None = None
         self._inherited_parent_lock = False
+        self._keep_meta_on_release = False
         self.recovered_stale_lock: dict[str, Any] | None = None
 
-    def _is_valid_inherited_parent_lock(self) -> bool:
-        p_pid_raw = os.environ.get(PARENT_LOCK_PID_ENV, "").strip()
+    def mark_children_alive(self) -> None:
+        """标记退出时仍有在途子进程存活，保留锁元数据供后续冲突诊断（内核锁由子进程继承描述符维持）。"""
+        self._keep_meta_on_release = True
+
+    def _adopt_inherited_lock_fd(self) -> int | None:
+        """核验并接管父进程通过 pass_fds 继承下来的真实内核锁描述符。"""
+        p_fd_raw = os.environ.get(PARENT_LOCK_FD_ENV, "").strip()
         p_dir_raw = os.environ.get(PARENT_LOCK_DIR_ENV, "").strip()
-        if not p_pid_raw or not p_dir_raw or not p_pid_raw.isdigit():
-            return False
-        parent_pid = int(p_pid_raw)
-        if parent_pid != os.getppid() or not is_pid_alive(parent_pid):
-            return False
+        p_pid_raw = os.environ.get(PARENT_LOCK_PID_ENV, "").strip()
+        if not p_fd_raw or not p_dir_raw or not p_fd_raw.isdigit():
+            return None
         try:
             if Path(p_dir_raw).resolve() != self.run_dir:
-                return False
+                return None
         except OSError:
-            return False
-        if not self.meta_path.is_file():
-            return False
+            return None
+        if not self.flock_path.exists() or not self.meta_path.is_file():
+            return None
+        fd = int(p_fd_raw)
+        try:
+            st_fd = os.fstat(fd)
+            st_path = os.stat(self.flock_path)
+        except OSError:
+            return None
+        if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+            return None
         try:
             meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
         except Exception:
-            return False
-        return int(meta.get("pid", -1)) == parent_pid and str(meta.get("hostname", "")) == socket.gethostname()
+            return None
+        if str(meta.get("hostname", "")) != socket.gethostname():
+            return None
+        if p_pid_raw.isdigit() and int(meta.get("pid", -1)) != int(p_pid_raw):
+            return None
+        # 用全新打开文件描述探测 flock，确认该文件当前确处于排他锁定态（防止未持锁伪造环境变量）
+        probe_fd = os.open(str(self.flock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # 若探测成功加锁，说明继承描述符并未持有排他锁，立即释放探测锁并拒绝接管
+            os.close(probe_fd)
+            return None
+        except BlockingIOError:
+            os.close(probe_fd)
+            return fd
+        except Exception:
+            os.close(probe_fd)
+            return None
+
+    def _active_lock_fd(self) -> int:
+        if self._fd is not None:
+            return int(self._fd)
+        if self._inherited_lock_fd is not None:
+            return int(self._inherited_lock_fd)
+        raise RuntimeError("尚未持有运行目录锁，无法派生子进程锁描述符")
+
+    def child_pass_fds(self) -> tuple[int, ...]:
+        """返回需通过 subprocess(..., pass_fds=...) 继承给受控子进程的真实内核锁描述符。"""
+        fd = self._active_lock_fd()
+        os.set_inheritable(fd, True)
+        return (fd,)
 
     def child_env_overrides(self) -> dict[str, str]:
-        """为本进程顺序拉起的独立子进程生成受限父锁继承环境变量。"""
-        if self._fd is None and not self._inherited_parent_lock:
-            raise RuntimeError("尚未持有运行目录锁，无法派生子进程锁继承环境")
-        owner_pid = int(os.environ[PARENT_LOCK_PID_ENV]) if self._inherited_parent_lock else int(os.getpid())
+        """为受控子进程生成锁描述符继承环境变量（必须配合 pass_fds=child_pass_fds() 使用）。"""
+        fd = self._active_lock_fd()
+        os.set_inheritable(fd, True)
+        owner_pid = (
+            os.environ.get(PARENT_LOCK_PID_ENV, str(os.getpid())).strip()
+            if self._inherited_parent_lock
+            else str(os.getpid())
+        )
         return {
+            PARENT_LOCK_FD_ENV: str(fd),
             PARENT_LOCK_PID_ENV: str(owner_pid),
             PARENT_LOCK_DIR_ENV: str(self.run_dir),
         }
 
     def acquire(self) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        if self._is_valid_inherited_parent_lock():
+        inherited_fd = self._adopt_inherited_lock_fd()
+        if inherited_fd is not None:
+            self._inherited_lock_fd = inherited_fd
             self._inherited_parent_lock = True
             return
 
@@ -518,13 +572,14 @@ class RunDirectoryLock:
                 except Exception:
                     holder = {}
             raise RuntimeError(
-                f"拒绝并发重叠运行：{self.flock_path} 已被存活进程占用 "
+                f"拒绝并发重叠运行：{self.flock_path} 已被存活进程（含在途子评估进程）占用 "
                 f"(pid={holder.get('pid')}, stage={holder.get('stage')}, run_id={holder.get('run_id')})"
             ) from exc
         except Exception:
             os.close(fd)
             raise
 
+        os.set_inheritable(fd, True)
         host = socket.gethostname()
         if self.meta_path.is_file():
             try:
@@ -534,7 +589,6 @@ class RunDirectoryLock:
             old_pid = int(old.get("pid", -1))
             old_host = str(old.get("hostname", ""))
             if old_host == host and old_pid > 0 and old_pid != os.getpid() and is_pid_alive(old_pid):
-                fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
                 raise RuntimeError(
                     f"拒绝并发重叠运行：检测到同机活跃元数据进程 pid={old_pid} (stage={old.get('stage')})"
@@ -551,29 +605,39 @@ class RunDirectoryLock:
         try:
             atomic_write_json(self.meta_path, payload)
         except Exception:
-            fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
             raise
         self._fd = fd
 
     def release(self) -> None:
+        # 绝不显式调用 flock(LOCK_UN)，仅通过 os.close 关闭自身描述符引用：
+        # 若仍有子进程持有共享打开文件描述，内核将保持排他锁直至最后一个子进程退出。
         if self._inherited_parent_lock:
             self._inherited_parent_lock = False
+            if self._inherited_lock_fd is not None:
+                fd_to_close = self._inherited_lock_fd
+                self._inherited_lock_fd = None
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+            os.environ.pop(PARENT_LOCK_FD_ENV, None)
             return
         if self._fd is None:
             return
         try:
-            if self.meta_path.is_file():
+            if (not self._keep_meta_on_release) and self.meta_path.is_file():
                 cur = json.loads(self.meta_path.read_text(encoding="utf-8"))
                 if int(cur.get("pid", -1)) == os.getpid():
                     self.meta_path.unlink(missing_ok=True)
         except Exception:
             pass
+        fd_to_close = self._fd
+        self._fd = None
         try:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self._fd)
-            self._fd = None
+            os.close(fd_to_close)
+        except OSError:
+            pass
 
     def __enter__(self) -> "RunDirectoryLock":
         self.acquire()
