@@ -11,6 +11,7 @@ from .features import (
 )
 from .micro_dream import MicroDreamImaginer
 from .models import (
+    DeterministicCapabilityRegressor,
     JointFlowMatchingCapability,
     LegAlignedCorridorEncoder,
     ProbabilisticCapabilityEnsemble,
@@ -23,11 +24,18 @@ from .nearfield_gpu import (
     rollout_nearfield_stress,
 )
 from .safety_shield import CausalPredictiveSafetyShield
-from .selector import COEVO_STRATEGIES, CoEvoDreamSelector, clear_model_cache, resolve_coevo_config
+from .selector import (
+    COEVO_PLANNER_MODES,
+    COEVO_STRATEGIES,
+    CoEvoDreamSelector,
+    clear_model_cache,
+    resolve_coevo_config,
+)
 from .sysid import CausalNearfieldTelemetry, CoEvoOnlineAgent, MicroDreamCompensator, OnlineWAMVSysID
 
 __all__ = [
     "ARRIVAL_DIM",
+    "COEVO_PLANNER_MODES",
     "COEVO_STRATEGIES",
     "CORRIDOR_MAX_OBSTACLES",
     "COST_DIM",
@@ -40,6 +48,7 @@ __all__ = [
     "CausalPredictiveSafetyShield",
     "CoEvoDreamSelector",
     "CoEvoOnlineAgent",
+    "DeterministicCapabilityRegressor",
     "JointFlowMatchingCapability",
     "LegAlignedCorridorEncoder",
     "MicroDreamCompensator",
