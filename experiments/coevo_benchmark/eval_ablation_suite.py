@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import copy
+import gc
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -176,6 +178,51 @@ def _verify_episode_keys(
             raise RuntimeError(f"{label} continual track_id 失配：{k}")
 
 
+def _canonical_dec_cfg_hash_from_meta(
+    dec_cfg: dict[str, Any],
+    *,
+    capability_ckpt_sha256: str,
+    effective_residual_sha256: str,
+) -> str:
+    norm = copy.deepcopy(dec_cfg)
+    norm.pop("model_path", None)
+    norm.pop("online_residual_path", None)
+    norm.pop("closedloop_adapter_path", None)
+    norm["capability_ckpt_sha256"] = str(capability_ckpt_sha256)
+    norm["effective_residual_sha256"] = str(effective_residual_sha256)
+    raw = json.dumps(norm, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _verify_extra_binding(
+    record: dict[str, Any],
+    expected_extra_binding: dict[str, Any] | None,
+    *,
+    label: str,
+) -> None:
+    """强校验实验 5 扩展绑定（严格区分缺失键与显式 None，防跨组/跨行/跨列/跨种子/跨平台错用缓存）。"""
+    if expected_extra_binding is None:
+        return
+    got = record.get("extra_binding")
+    if not isinstance(got, dict):
+        raise RuntimeError(f"{label} 缺少必需的 extra_binding 字段，拒绝复用旧/无绑定缓存")
+    diffs: dict[str, Any] = {}
+    for k, exp_v in expected_extra_binding.items():
+        if k not in got:
+            diffs[k] = {"expected": exp_v, "got": "<MISSING>"}
+        elif isinstance(exp_v, dict):
+            gv = got[k]
+            if not isinstance(gv, dict) or set(gv.keys()) != set(exp_v.keys()) or any(gv[sk] != exp_v[sk] for sk in exp_v):
+                diffs[k] = {"expected": exp_v, "got": gv}
+        elif got[k] != exp_v:
+            diffs[k] = {"expected": exp_v, "got": got[k]}
+    if diffs:
+        raise RuntimeError(
+            f"{label} extra_binding 失配（拒绝跨组/跨行/跨列/跨种子/跨平台误用缓存）："
+            f"{json.dumps(diffs, ensure_ascii=False)}"
+        )
+
+
 def load_verified_arm_eval_readonly(
     *,
     arm_name: str,
@@ -185,6 +232,7 @@ def load_verified_arm_eval_readonly(
     expected_controller_sha: str,
     expected_capability_sha: str,
     scene_bindings: dict[str, Any],
+    expected_extra_binding: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """严格只读加载并校验已完成的单臂评估产物；缺失或校验不符立即报错，绝不触发任何模型加载或补算。"""
     ed = Path(eval_dir)
@@ -215,6 +263,43 @@ def load_verified_arm_eval_readonly(
         raise RuntimeError(
             f"{label} 能力模型 SHA256 失配：{meta.get('capability_ckpt_sha256')} != {expected_capability_sha}"
         )
+    _verify_extra_binding(meta, expected_extra_binding, label=label)
+
+    # 校验 eval_meta.decision_config 实际内容与 extra_binding 规范化签名一致（防止仅改 decision_config 绕过校验）
+    if expected_extra_binding is not None:
+        dec_cfg_meta = meta.get("decision_config")
+        if not isinstance(dec_cfg_meta, dict):
+            raise RuntimeError(f"{label} eval_meta 缺少有效的 decision_config")
+        if "model_type" in expected_extra_binding and dec_cfg_meta.get("strategy") != expected_extra_binding["model_type"]:
+            raise RuntimeError(
+                f"{label} eval_meta.decision_config.strategy 失配："
+                f"{dec_cfg_meta.get('strategy')!r} != {expected_extra_binding['model_type']!r}"
+            )
+        if "planner_mode" in expected_extra_binding:
+            got_pm = dec_cfg_meta.get("planner_mode", "caproute")
+            if got_pm != expected_extra_binding["planner_mode"]:
+                raise RuntimeError(
+                    f"{label} eval_meta.decision_config.planner_mode 失配："
+                    f"{got_pm!r} != {expected_extra_binding['planner_mode']!r}"
+                )
+        if "effective_residual_sha256" in expected_extra_binding:
+            has_res_path = bool(dec_cfg_meta.get("online_residual_path"))
+            expect_no_res = expected_extra_binding["effective_residual_sha256"] == "NONE"
+            if expect_no_res and has_res_path:
+                raise RuntimeError(f"{label} 预期无残差，但 eval_meta.decision_config 含 online_residual_path")
+            if (not expect_no_res) and (not has_res_path):
+                raise RuntimeError(f"{label} 预期启用残差，但 eval_meta.decision_config 缺少 online_residual_path")
+        if "canonical_decision_config_sha256" in expected_extra_binding and "effective_residual_sha256" in expected_extra_binding:
+            recomputed_dec_sha = _canonical_dec_cfg_hash_from_meta(
+                dec_cfg_meta,
+                capability_ckpt_sha256=expected_capability_sha,
+                effective_residual_sha256=str(expected_extra_binding["effective_residual_sha256"]),
+            )
+            if recomputed_dec_sha != expected_extra_binding["canonical_decision_config_sha256"]:
+                raise RuntimeError(
+                    f"{label} eval_meta.decision_config 规范化签名失配："
+                    f"{recomputed_dec_sha} != {expected_extra_binding['canonical_decision_config_sha256']}"
+                )
 
     got_iid_sha = sha256_file(iid_ep_path)
     got_cont_sha = sha256_file(cont_ep_path)
@@ -226,6 +311,53 @@ def load_verified_arm_eval_readonly(
     iid_recs = json.loads(iid_ep_path.read_text(encoding="utf-8"))
     cont_recs = json.loads(cont_ep_path.read_text(encoding="utf-8"))
     _verify_episode_keys(iid_recs, cont_recs, scene_bindings, label=label)
+
+    # 若要求强绑定，逐项核验 IID batch_done 与每条连续轨迹 done 的所有核心字段及内容与汇总完全一致
+    if expected_extra_binding is not None:
+        iid_done_p = ed / "iid_confirm_320" / "batch_done.json"
+        if iid_done_p.is_symlink() or not iid_done_p.is_file():
+            raise FileNotFoundError(f"{label} 缺少 IID 批次完成标记：{iid_done_p}")
+        bd = json.loads(iid_done_p.read_text(encoding="utf-8"))
+        if (
+            bd.get("arm") != arm_name
+            or int(bd.get("seed", -999)) != int(seed)
+            or bd.get("manifest_sha256") != expected_manifest_sha
+            or bd.get("controller_ckpt_sha256") != expected_controller_sha
+            or bd.get("capability_ckpt_sha256") != expected_capability_sha
+            or bd.get("scene_sha256") != str(scene_bindings["iid_confirm_320"]["sha256"])
+            or bd.get("episodes_sha256") != got_iid_sha
+            or int(bd.get("num_episodes", -1)) != len(iid_recs)
+        ):
+            raise RuntimeError(f"{label} IID batch_done.json 核心字段与汇总或场景不匹配：{iid_done_p}")
+        _verify_extra_binding(bd, expected_extra_binding, label=f"{label}[iid_batch_done]")
+
+        rebuilt_cont: list[dict[str, Any]] = []
+        for tr in scene_bindings["continual_dynamic"]["tracks"]:
+            tid = str(tr["track_id"])
+            t_ep_p = ed / "continual_dynamic" / "tracks" / f"{tid}.json"
+            td_p = ed / "continual_dynamic" / "tracks" / f"{tid}.done.json"
+            if t_ep_p.is_symlink() or not t_ep_p.is_file() or td_p.is_symlink() or not td_p.is_file():
+                raise FileNotFoundError(f"{label} 缺少连续轨迹文件或完成标记：{tid}")
+            td = json.loads(td_p.read_text(encoding="utf-8"))
+            got_t_sha = sha256_file(t_ep_p)
+            trecs = json.loads(t_ep_p.read_text(encoding="utf-8"))
+            if (
+                td.get("arm") != arm_name
+                or int(td.get("seed", -999)) != int(seed)
+                or td.get("track_id") != tid
+                or td.get("manifest_sha256") != expected_manifest_sha
+                or td.get("controller_ckpt_sha256") != expected_controller_sha
+                or td.get("capability_ckpt_sha256") != expected_capability_sha
+                or td.get("scene_sha256") != str(tr["sha256"])
+                or td.get("episodes_sha256") != got_t_sha
+                or int(td.get("num_episodes", -1)) != len(trecs)
+            ):
+                raise RuntimeError(f"{label} track={tid} done 标记核心字段与轨迹或场景不匹配：{td_p}")
+            _verify_extra_binding(td, expected_extra_binding, label=f"{label}[track={tid}]")
+            rebuilt_cont.extend(trecs)
+        if rebuilt_cont != cont_recs:
+            raise RuntimeError(f"{label} continual_dynamic/episodes.json 与逐轨 tracks/*.json 拼接内容不一致")
+
     return {"iid_confirm_320": iid_recs, "continual_dynamic": cont_recs}, meta
 
 
@@ -243,6 +375,10 @@ def evaluate_arm_seed(
     decision_config_override: dict[str, Any] | None = None,
     drive_eval_sync_dir: Path | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    extra_binding: dict[str, Any] | None = None,
+    resource_check_callback: Callable[[str], None] | None = None,
+    inference_mode: bool = False,
+    runtime_fingerprint_override: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """按统一口径评估单臂单种子（SafeStep OFF），支持 IID 与单条连续轨迹边界断点续跑及 Drive 同步。"""
     ctrl_p = Path(controller_ckpt)
@@ -263,8 +399,29 @@ def evaluate_arm_seed(
 
     label = f"Arm-{arm_name} seed={seed}"
 
-    # 1) 若整臂已完成且指纹/哈希全一致，直接验证后复用
+    # 1) 若整臂已完成且指纹/哈希全一致，直接验证后复用（带 extra_binding 时复用强校验只读加载器）
     if resume and meta_path.is_file():
+        if extra_binding is not None:
+            loaded_recs, meta = load_verified_arm_eval_readonly(
+                arm_name=arm_name,
+                seed=seed,
+                eval_dir=eval_dir,
+                expected_manifest_sha=manifest_sha,
+                expected_controller_sha=ctrl_sha,
+                expected_capability_sha=cap_sha,
+                scene_bindings=scene_bindings,
+                expected_extra_binding=extra_binding,
+            )
+            if drive_eval_sync_dir is not None:
+                from experiments.coevo_benchmark.exp05_oom_guard import ensure_drive_batch_synced
+
+                ensure_drive_batch_synced(
+                    eval_dir,
+                    drive_eval_sync_dir,
+                    batch_meta={"arm": arm_name, "seed": int(seed), "status": "complete_resync"},
+                )
+            print(f"[Eval:{arm_name}] Resume verified complete seed={seed}", flush=True)
+            return loaded_recs, meta
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if (
             meta.get("arm") != arm_name
@@ -288,13 +445,19 @@ def evaluate_arm_seed(
 
     t0 = time.perf_counter()
     _reverify_scene_files(scene_bindings)
+    if resource_check_callback is not None:
+        resource_check_callback(f"{arm_name}_s{seed}_start")
 
     # 先固定线程数并加载模型，再采集真实有效的 runtime_env_fingerprint（避免记录启动期 14 线程）
     torch.set_num_threads(1)
     clear_model_cache()
     agent, encoder, ckpt_meta = load_checkpoint(ctrl_p, device)
     torch.set_num_threads(1)
-    runtime_fp = collect_runtime_env_fingerprint(device)
+    runtime_fp = (
+        copy.deepcopy(runtime_fingerprint_override)
+        if runtime_fingerprint_override is not None
+        else collect_runtime_env_fingerprint(device)
+    )
 
     if decision_config_override is not None:
         dec_cfg = copy.deepcopy(decision_config_override)
@@ -326,10 +489,19 @@ def evaluate_arm_seed(
             and bd.get("scene_sha256") == iid_scene_sha
             and sha256_file(iid_ep_path) == bd.get("episodes_sha256")
         ):
+            _verify_extra_binding(bd, extra_binding, label=f"{label}[iid_batch_done]")
             cand = json.loads(iid_ep_path.read_text(encoding="utf-8"))
             got = [(str(r.get("case_id")), int(r.get("seed", -1))) for r in cand]
             if got == exp_iid_keys:
                 iid_recs = cand
+                if drive_eval_sync_dir is not None:
+                    from experiments.coevo_benchmark.exp05_oom_guard import ensure_drive_batch_synced
+
+                    ensure_drive_batch_synced(
+                        iid_dir,
+                        drive_eval_sync_dir / "iid_confirm_320",
+                        batch_meta={"arm": arm_name, "seed": int(seed), "batch": "iid_confirm_320"},
+                    )
                 print(f"[Eval:{arm_name}] Resume verified IID batch seed={seed} ({len(iid_recs)} eps)", flush=True)
             else:
                 raise RuntimeError(f"{label} IID 缓存键序列不匹配")
@@ -337,17 +509,31 @@ def evaluate_arm_seed(
             raise RuntimeError(f"{label} IID 缓存指纹失配，拒绝复用：{iid_done_path}")
 
     if iid_recs is None:
+        if resource_check_callback is not None:
+            resource_check_callback(f"{arm_name}_s{seed}_before_iid")
         t_iid = time.perf_counter()
         iid_suite_obj = json.loads(iid_scene_p.read_text(encoding="utf-8"))
-        _, iid_recs = evaluate_suite(
-            agent,
-            encoder,
-            iid_suite_obj,
-            decision_config=copy.deepcopy(dec_cfg),
-            output_dir=None,
-            save_trajectories=False,
-            keep_online_state=False,
-        )
+        if inference_mode:
+            with torch.inference_mode():
+                _, iid_recs = evaluate_suite(
+                    agent,
+                    encoder,
+                    iid_suite_obj,
+                    decision_config=copy.deepcopy(dec_cfg),
+                    output_dir=None,
+                    save_trajectories=False,
+                    keep_online_state=False,
+                )
+        else:
+            _, iid_recs = evaluate_suite(
+                agent,
+                encoder,
+                iid_suite_obj,
+                decision_config=copy.deepcopy(dec_cfg),
+                output_dir=None,
+                save_trajectories=False,
+                keep_online_state=False,
+            )
         cat_by_id = {c["case_id"]: c.get("category") for c in iid_suite_obj["cases"]}
         tag_by_id = {c["case_id"]: c.get("stage_tag") for c in iid_suite_obj["cases"]}
         for r in iid_recs:
@@ -361,20 +547,20 @@ def evaluate_arm_seed(
             raise RuntimeError(f"{label} 新评估 IID 键序列失配")
         atomic_write_json(iid_ep_path, iid_recs)
         iid_ep_sha = sha256_file(iid_ep_path)
-        atomic_write_json(
-            iid_done_path,
-            {
-                "arm": arm_name,
-                "seed": int(seed),
-                "manifest_sha256": manifest_sha,
-                "controller_ckpt_sha256": ctrl_sha,
-                "capability_ckpt_sha256": cap_sha,
-                "scene_sha256": iid_scene_sha,
-                "num_episodes": len(iid_recs),
-                "episodes_sha256": iid_ep_sha,
-                "wall_seconds": float(time.perf_counter() - t_iid),
-            },
-        )
+        iid_done_payload: dict[str, Any] = {
+            "arm": arm_name,
+            "seed": int(seed),
+            "manifest_sha256": manifest_sha,
+            "controller_ckpt_sha256": ctrl_sha,
+            "capability_ckpt_sha256": cap_sha,
+            "scene_sha256": iid_scene_sha,
+            "num_episodes": len(iid_recs),
+            "episodes_sha256": iid_ep_sha,
+            "wall_seconds": float(time.perf_counter() - t_iid),
+        }
+        if extra_binding is not None:
+            iid_done_payload["extra_binding"] = copy.deepcopy(extra_binding)
+        atomic_write_json(iid_done_path, iid_done_payload)
         if drive_eval_sync_dir is not None:
             sync_batch_to_drive_atomic(
                 iid_dir,
@@ -383,6 +569,12 @@ def evaluate_arm_seed(
             )
         if progress_callback is not None:
             progress_callback({"arm": arm_name, "seed": int(seed), "batch": "iid_confirm_320", "count": len(iid_recs)})
+        del iid_suite_obj
+        gc.collect()
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.empty_cache()
+        if resource_check_callback is not None:
+            resource_check_callback(f"{arm_name}_s{seed}_after_iid")
 
     # 3) 连续部署按整条轨迹边界逐轨评估与续跑
     tracks_dir.mkdir(parents=True, exist_ok=True)
@@ -410,26 +602,49 @@ def evaluate_arm_seed(
                 and td.get("scene_sha256") == t_scene_sha
                 and sha256_file(t_ep_path) == td.get("episodes_sha256")
             ):
+                _verify_extra_binding(td, extra_binding, label=f"{label}[track={tid}]")
                 cand = json.loads(t_ep_path.read_text(encoding="utf-8"))
                 got = [(str(r.get("case_id")), int(r.get("seed", -1))) for r in cand]
                 if got == exp_t_keys and all(str(r.get("track_id")) == tid for r in cand):
                     trecs = cand
+                    if drive_eval_sync_dir is not None:
+                        from experiments.coevo_benchmark.exp05_oom_guard import ensure_drive_batch_synced
+
+                        ensure_drive_batch_synced(
+                            tracks_dir,
+                            drive_eval_sync_dir / "continual_dynamic" / "tracks",
+                            batch_meta={"arm": arm_name, "seed": int(seed), "latest_track": tid},
+                        )
                 else:
                     raise RuntimeError(f"{label} track={tid} 缓存键序列不匹配")
             else:
                 raise RuntimeError(f"{label} track={tid} 缓存指纹失配，拒绝复用：{t_done_path}")
 
         if trecs is None:
+            if resource_check_callback is not None:
+                resource_check_callback(f"{arm_name}_s{seed}_before_{tid}")
             t_tr = time.perf_counter()
-            _, trecs = evaluate_suite(
-                agent,
-                encoder,
-                t_suite,
-                decision_config=copy.deepcopy(dec_cfg),
-                output_dir=None,
-                save_trajectories=False,
-                keep_online_state=False,
-            )
+            if inference_mode:
+                with torch.inference_mode():
+                    _, trecs = evaluate_suite(
+                        agent,
+                        encoder,
+                        t_suite,
+                        decision_config=copy.deepcopy(dec_cfg),
+                        output_dir=None,
+                        save_trajectories=False,
+                        keep_online_state=False,
+                    )
+            else:
+                _, trecs = evaluate_suite(
+                    agent,
+                    encoder,
+                    t_suite,
+                    decision_config=copy.deepcopy(dec_cfg),
+                    output_dir=None,
+                    save_trajectories=False,
+                    keep_online_state=False,
+                )
             t_cat = {c["case_id"]: c.get("category") for c in t_suite["cases"]}
             t_tag = {c["case_id"]: c.get("stage_tag") for c in t_suite["cases"]}
             for r in trecs:
@@ -443,21 +658,21 @@ def evaluate_arm_seed(
             if got != exp_t_keys:
                 raise RuntimeError(f"{label} track={tid} 新评估键序列失配")
             atomic_write_json(t_ep_path, trecs)
-            atomic_write_json(
-                t_done_path,
-                {
-                    "arm": arm_name,
-                    "seed": int(seed),
-                    "track_id": tid,
-                    "manifest_sha256": manifest_sha,
-                    "controller_ckpt_sha256": ctrl_sha,
-                    "capability_ckpt_sha256": cap_sha,
-                    "scene_sha256": t_scene_sha,
-                    "num_episodes": len(trecs),
-                    "episodes_sha256": sha256_file(t_ep_path),
-                    "wall_seconds": float(time.perf_counter() - t_tr),
-                },
-            )
+            t_done_payload: dict[str, Any] = {
+                "arm": arm_name,
+                "seed": int(seed),
+                "track_id": tid,
+                "manifest_sha256": manifest_sha,
+                "controller_ckpt_sha256": ctrl_sha,
+                "capability_ckpt_sha256": cap_sha,
+                "scene_sha256": t_scene_sha,
+                "num_episodes": len(trecs),
+                "episodes_sha256": sha256_file(t_ep_path),
+                "wall_seconds": float(time.perf_counter() - t_tr),
+            }
+            if extra_binding is not None:
+                t_done_payload["extra_binding"] = copy.deepcopy(extra_binding)
+            atomic_write_json(t_done_path, t_done_payload)
             if drive_eval_sync_dir is not None:
                 sync_batch_to_drive_atomic(
                     tracks_dir,
@@ -466,6 +681,11 @@ def evaluate_arm_seed(
                 )
             if progress_callback is not None:
                 progress_callback({"arm": arm_name, "seed": int(seed), "batch": f"continual/{tid}", "count": len(trecs)})
+            gc.collect()
+            if torch.cuda.is_available() and str(device).startswith("cuda"):
+                torch.cuda.empty_cache()
+            if resource_check_callback is not None:
+                resource_check_callback(f"{arm_name}_s{seed}_after_{tid}")
         cont_recs.extend(trecs)
 
     _verify_episode_keys(iid_recs, cont_recs, scene_bindings, label=label)
@@ -475,7 +695,7 @@ def evaluate_arm_seed(
     atomic_write_text(iid_dir / "episodes.sha256", f"{iid_sha}  episodes.json\n")
     atomic_write_text(cont_dir / "episodes.sha256", f"{cont_sha}  episodes.json\n")
 
-    meta = {
+    meta: dict[str, Any] = {
         "arm": arm_name,
         "seed": int(seed),
         "manifest_sha256": manifest_sha,
@@ -492,6 +712,8 @@ def evaluate_arm_seed(
         "continual_episodes_sha256": cont_sha,
         "wall_seconds": float(time.perf_counter() - t0),
     }
+    if extra_binding is not None:
+        meta["extra_binding"] = copy.deepcopy(extra_binding)
     atomic_write_json(meta_path, meta)
     if drive_eval_sync_dir is not None:
         sync_batch_to_drive_atomic(

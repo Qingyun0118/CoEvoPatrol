@@ -691,5 +691,769 @@ class TestNativePEquivalence(unittest.TestCase):
             )
 
 
+def _flock_barrier_worker(lock_dir: str, barrier, out_queue) -> None:
+    """独立子进程并发抢锁探针（用于验证 RunDirectoryLock 内核 flock 无竞态）。"""
+    import time as _time
+    from experiments.coevo_benchmark.exp05_oom_guard import RunDirectoryLock
+
+    barrier.wait()
+    lock = RunDirectoryLock(lock_dir, run_id="race_test", stage="worker")
+    try:
+        lock.acquire()
+        _time.sleep(0.20)
+        out_queue.put(1)
+    except RuntimeError:
+        out_queue.put(0)
+    finally:
+        lock.release()
+
+
+class TestT4GateOOMGuardAndLock(unittest.TestCase):
+    """验证 T4 平台门禁、正式 CLI 兜底、cgroup/资源门禁与多进程 flock 互斥锁。"""
+
+    def test_t4_gpu_name_matching_and_formal_gate(self) -> None:
+        from experiments.coevo_benchmark.exp05_oom_guard import (
+            assert_platform_compatible,
+            enforce_formal_t4_gate,
+            is_t4_gpu_name,
+        )
+
+        self.assertTrue(is_t4_gpu_name("Tesla T4"))
+        self.assertTrue(is_t4_gpu_name("NVIDIA T4"))
+        self.assertTrue(is_t4_gpu_name("Tesla T4-16GB"))
+        self.assertFalse(is_t4_gpu_name("NVIDIA GeForce RTX 3060 Laptop GPU"))
+        self.assertFalse(is_t4_gpu_name("NVIDIA GeForce RTX 4090"))
+        self.assertFalse(is_t4_gpu_name("Tesla T40"))
+        self.assertFalse(is_t4_gpu_name("NVIDIA A100-SXM4-40GB"))
+        self.assertFalse(is_t4_gpu_name(None))
+        self.assertFalse(is_t4_gpu_name(""))
+
+        # CPU 必然在正式门禁下被拒绝
+        with self.assertRaises(RuntimeError):
+            enforce_formal_t4_gate("cpu", smoke=False, stage_name="test_formal")
+        # 本机非 T4 CUDA 必然在正式门禁下被拒绝
+        if torch.cuda.is_available() and not is_t4_gpu_name(torch.cuda.get_device_name(0)):
+            with self.assertRaises(RuntimeError):
+                enforce_formal_t4_gate("cuda", smoke=False, stage_name="test_formal_cuda")
+
+        fp1 = {
+            "gpu_name": "Tesla T4",
+            "gpu_total_mib": 15360,
+            "nvidia_driver_version": "550.0",
+            "python_version": "3.12.0",
+            "numpy_version": "2.0.0",
+            "torch_version": "2.14.0",
+            "cuda_version": "13.0",
+            "torch_num_threads": 1,
+            "dtype": "fp32",
+            "tf32_matmul": False,
+            "tf32_cudnn": False,
+            "dataloader_num_workers": 0,
+            "concurrency_mode": "single_process_serial",
+        }
+        assert_platform_compatible(fp1, copy.deepcopy(fp1))
+        fp2 = copy.deepcopy(fp1)
+        fp2["torch_version"] = "2.12.1"
+        with self.assertRaises(RuntimeError):
+            assert_platform_compatible(fp1, fp2)
+
+    def test_concurrent_flock_and_resource_guard(self) -> None:
+        import multiprocessing as mp
+        from experiments.coevo_benchmark.exp05_oom_guard import (
+            InsufficientResourceError,
+            ResourceGuard,
+            RunDirectoryLock,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = mp.get_context("spawn")
+            bar = ctx.Barrier(2)
+            q = ctx.Queue()
+            p1 = ctx.Process(target=_flock_barrier_worker, args=(td, bar, q))
+            p2 = ctx.Process(target=_flock_barrier_worker, args=(td, bar, q))
+            p1.start()
+            p2.start()
+            p1.join(timeout=15)
+            p2.join(timeout=15)
+            self.assertEqual(p1.exitcode, 0)
+            self.assertEqual(p2.exitcode, 0)
+            results = sorted([q.get(timeout=5), q.get(timeout=5)])
+            self.assertEqual(results, [0, 1], f"双进程并发抢锁必须严格 1 胜 1 拒，实得 {results}")
+
+            # 验证锁元数据不含敏感命令行且过期死锁可恢复
+            meta_p = Path(td) / "exp05_active.lock.json"
+            meta_p.write_text(json.dumps({"pid": 99999999, "hostname": "dead_host", "stage": "old"}), encoding="utf-8")
+            with RunDirectoryLock(td, run_id="rec", stage="test") as lk:
+                self.assertIsNotNone(lk.recovered_stale_lock)
+                cur_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                self.assertNotIn("cmdline", cur_meta)
+
+            # 验证资源门禁不足时触发安全暂停异常
+            guard_fail = ResourceGuard(device="cpu", watch_paths=[td], min_ram_avail_mib=1e9)
+            with self.assertRaises(InsufficientResourceError):
+                guard_fail.record("impossible_ram", enforce=True)
+
+    def test_formal_cli_contracts_reject_missing_and_fake_drive(self) -> None:
+        from unittest import mock
+        from experiments.coevo_benchmark import run_exp05_capflow_caproute as runner
+        from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+            EXP05_ARMS,
+            EXP05_SEEDS,
+            _enforce_formal_cli_contracts,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mf_p = td_p / "input_manifest.json"
+            mf_p.write_text("{}", encoding="utf-8")
+            smoke_dir = td_p / "smoke_ok"
+
+            # 0) 真实未挂载环境下，正式模式严禁传 /tmp 本地目录或未挂载 /content/drive/MyDrive
+            with self.assertRaises(RuntimeError):
+                _enforce_formal_cli_contracts(
+                    mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                    detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                    expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                    drive_root=td_p / "local_tmp_drive", verified_smoke_dir=smoke_dir,
+                )
+            with self.assertRaises(RuntimeError):
+                _enforce_formal_cli_contracts(
+                    mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                    detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                    expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                    drive_root=Path("/content/drive/MyDrive/CoEvoPatrol/runs/unmounted_run"),
+                    verified_smoke_dir=smoke_dir,
+                )
+            # 冒烟模式拒绝未挂载 /content/drive，但允许本地模拟目录
+            with self.assertRaises(RuntimeError):
+                runner._validate_drive_root_mount_and_overwrite(
+                    Path("/content/drive/MyDrive/CoEvoPatrol/runs/unmounted_smoke"),
+                    require_drive=False, allow_existing=False, label="smoke_unmounted",
+                )
+            runner._validate_drive_root_mount_and_overwrite(
+                td_p / "sim_smoke_drive", require_drive=False, allow_existing=False, label="smoke_local_ok",
+            )
+
+            # 模拟已挂载的 /content/drive/MyDrive，核验越界、根目录、符号链接、缺失上级、非空覆写与参数篡改
+            mock_mount = td_p / "mock_content_drive"
+            mock_mydrive = mock_mount / "MyDrive"
+            mock_runs = mock_mydrive / "CoEvoPatrol" / "runs"
+            mock_runs.mkdir(parents=True)
+            existing_drive = mock_runs / "existing_run"
+            existing_drive.mkdir()
+            (existing_drive / "manifests").mkdir()
+            symlink_drive = mock_runs / "symlink_run"
+            symlink_drive.symlink_to(td_p)
+
+            with (
+                mock.patch.object(runner, "COLAB_DRIVE_MOUNT_ROOT", mock_mount),
+                mock.patch.object(runner, "COLAB_MYDRIVE_ROOT", mock_mydrive),
+                mock.patch.object(runner.os.path, "ismount", side_effect=lambda p: Path(p) == mock_mount),
+            ):
+                # 1) 缺 --expected-git-sha
+                with self.assertRaises(ValueError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha=None,
+                        drive_root=mock_runs / "new_run", verified_smoke_dir=smoke_dir,
+                    )
+                # 2) 已挂载 Drive 下传 /tmp 等 MyDrive 外路径必须硬拒绝（含 aggregate）
+                with self.assertRaises(RuntimeError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=td_p / "escaped_tmp_run", verified_smoke_dir=smoke_dir,
+                    )
+                with self.assertRaises(RuntimeError):
+                    _enforce_formal_cli_contracts(
+                        mode="aggregate", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=td_p / "escaped_tmp_run", verified_smoke_dir=None,
+                    )
+                # 3) 传 MyDrive 根目录或符号链接必须硬拒绝
+                with self.assertRaises(RuntimeError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=mock_mydrive, verified_smoke_dir=smoke_dir,
+                    )
+                with self.assertRaises(RuntimeError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=symlink_drive, verified_smoke_dir=smoke_dir,
+                    )
+                # 4) MyDrive 内上级目录不存在（拒绝自动 mkdir 造假路径）
+                with self.assertRaises(FileNotFoundError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=mock_mydrive / "nonexistent_parent" / "run_01", verified_smoke_dir=smoke_dir,
+                    )
+                # 5) Drive 同名非空 run 无 --resume 拒绝覆盖
+                with self.assertRaises(FileExistsError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=existing_drive, verified_smoke_dir=smoke_dir,
+                    )
+                # 6) 正式阶段缺前置冒烟目录被拒
+                with self.assertRaises(ValueError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=mock_runs / "fresh_run", verified_smoke_dir=None,
+                    )
+                # 7) 正式阶段篡改 epochs/batch/arms/seeds 被拒
+                with self.assertRaises(ValueError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=[0, 1], arms=list(EXP05_ARMS),
+                        detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=mock_runs / "fresh_run", verified_smoke_dir=smoke_dir,
+                    )
+                with self.assertRaises(ValueError):
+                    _enforce_formal_cli_contracts(
+                        mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                        detreg_epochs=30, detreg_batch_size=256, input_manifest=mf_p,
+                        expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                        drive_root=mock_runs / "fresh_run", verified_smoke_dir=smoke_dir,
+                    )
+                # 8) 合规参数（真实挂载 MyDrive 内独立 run 目录 + 完整参数）通过契约检查
+                _enforce_formal_cli_contracts(
+                    mode="all", smoke=False, resume=False, seeds=list(EXP05_SEEDS), arms=list(EXP05_ARMS),
+                    detreg_epochs=60, detreg_batch_size=256, input_manifest=mf_p,
+                    expected_input_manifest_sha="a" * 64, expected_git_sha="b" * 40,
+                    drive_root=mock_runs / "fresh_run", verified_smoke_dir=smoke_dir,
+                )
+
+
+class TestStatsInteractionAdditiveAndUnits(unittest.TestCase):
+    """验证验收项 3：共同成功为空、缺失/重复/连续乱序拒绝、交互正负号、加法恒等式与 0–100 百分数单位。"""
+
+    @staticmethod
+    def _mk_ep(cid: str, seed: int, *, cat: str = "random_dynamic_8", tid: str | None = None,
+               succ: bool = True, coll: bool = False, pl: float = 800.0, ec: float = 500000.0, ch: int = 0) -> dict:
+        return {
+            "case_id": cid,
+            "seed": seed,
+            "category": cat,
+            "track_id": tid,
+            "success": succ,
+            "collision": coll,
+            "cf_success": succ and (not coll),
+            "paralyzed": False,
+            "termination_reason": "success" if succ else "time_limit",
+            "damage": 0.1 if coll else 0.0,
+            "path_length": pl,
+            "elapsed_time": 200.0,
+            "energy_proxy": ec,
+            "path_smoothness": 5.0,
+            "decision_count": 4,
+            "multi_target_decision_count": 3,
+            "multi_target_candidate_count": 9,
+            "infeasible_candidates": 1,
+            "fallback_count": 0,
+            "planning_seconds": 0.04,
+            "rng_align_seconds": 0.002,
+            "total_decision_wall_seconds": 0.042,
+            "first_chosen": ch,
+            "first_all_infeasible": False,
+            "first_candidates": None,
+        }
+
+    def test_empty_common_success_duplicates_order_interaction_additive_and_percent(self) -> None:
+        from experiments.coevo_benchmark.eval_ablation_suite import _verify_extra_binding
+        from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+            compute_interaction_effect,
+            compute_paired_compact,
+            render_exp05_markdown,
+            summarize_arm_compact,
+            verify_exp05_additive_identity,
+        )
+
+        # 1) _verify_extra_binding 严格区分缺失键与显式 None
+        with self.assertRaises(RuntimeError):
+            _verify_extra_binding({"extra_binding": {}}, {"k": None}, label="none_vs_missing")
+        _verify_extra_binding({"extra_binding": {"k": None}}, {"k": None}, label="explicit_none_ok")
+
+        # 2) 共同成功为空 -> None，Markdown 显示“缺失”
+        arm_a = {
+            0: {
+                "iid_confirm_320": [self._mk_ep("c0", 1, succ=True, coll=False), self._mk_ep("c1", 2, succ=False, coll=True)],
+                "continual_dynamic": [self._mk_ep("t0_0", 10, cat="continual_dynamic", tid="track_00", succ=True, coll=False)],
+            }
+        }
+        arm_b = {
+            0: {
+                "iid_confirm_320": [self._mk_ep("c0", 1, succ=False, coll=True), self._mk_ep("c1", 2, succ=True, coll=False)],
+                "continual_dynamic": [self._mk_ep("t0_0", 10, cat="continual_dynamic", tid="track_00", succ=False, coll=True)],
+            }
+        }
+        pair_empty = compute_paired_compact(arm_a, arm_b, [0], label_first="A", label_second="B")
+        self.assertEqual(pair_empty["by_scene"]["iid_confirm_320"]["common_success_n_per_seed"], [0])
+        self.assertIsNone(pair_empty["by_scene"]["iid_confirm_320"]["common_success_pl_delta"])
+        self.assertIsNone(pair_empty["by_scene"]["iid_confirm_320"]["common_success_ec_delta"])
+
+        # 3) 重复键、缺失航次、连续乱序均拒绝
+        arm_dup = copy.deepcopy(arm_a)
+        arm_dup[0]["iid_confirm_320"].append(copy.deepcopy(arm_dup[0]["iid_confirm_320"][0]))
+        with self.assertRaises(RuntimeError):
+            compute_paired_compact(arm_dup, arm_b, [0], label_first="Dup", label_second="B")
+
+        arm_miss = copy.deepcopy(arm_a)
+        arm_miss[0]["iid_confirm_320"].pop()
+        with self.assertRaises(RuntimeError):
+            compute_paired_compact(arm_miss, arm_b, [0], label_first="Miss", label_second="B")
+
+        arm_c1 = {
+            0: {
+                "iid_confirm_320": [self._mk_ep("c0", 1)],
+                "continual_dynamic": [
+                    self._mk_ep("t0_0", 10, cat="continual_dynamic", tid="track_00"),
+                    self._mk_ep("t0_1", 11, cat="continual_dynamic", tid="track_00"),
+                ],
+            }
+        }
+        arm_c2 = copy.deepcopy(arm_c1)
+        arm_c2[0]["continual_dynamic"].reverse()
+        with self.assertRaises(RuntimeError):
+            compute_paired_compact(arm_c1, arm_c2, [0], label_first="Ord1", label_second="Ord2")
+
+        # 4) 交互效应正负号 + CF-SR 加法恒等校验 + 0–100 百分数单位校验
+        def _arm_with_cf(cf_flags: list[bool]) -> dict:
+            eps = [self._mk_ep(f"c{i}", 100 + i, succ=f, coll=(not f)) for i, f in enumerate(cf_flags)]
+            cont = [self._mk_ep("t0", 200, cat="continual_dynamic", tid="track_00", succ=cf_flags[0], coll=(not cf_flags[0]))]
+            return {0: {"iid_confirm_320": eps, "continual_dynamic": cont}}
+
+        # V-Route=100%, F0-Route=75%, Det-Route=25%, F0-Greedy=50%, Det-Greedy=50%
+        # 交互 = (75 - 25) - (50 - 50) = +50.0 pp；加法 = (100 - 25) == (100 - 75) + (75 - 25)
+        vr = _arm_with_cf([True, True, True, True])
+        fr = _arm_with_cf([True, True, True, False])
+        dr = _arm_with_cf([True, False, False, False])
+        fg = _arm_with_cf([True, True, False, False])
+        dg = _arm_with_cf([True, True, False, False])
+
+        p_fr_dr = compute_paired_compact(fr, dr, [0], label_first="F0-Route", label_second="Det-Route")
+        p_fg_dg = compute_paired_compact(fg, dg, [0], label_first="F0-Greedy", label_second="Det-Greedy")
+        p_vr_dr = compute_paired_compact(vr, dr, [0], label_first="V-Route", label_second="Det-Route")
+        p_vr_fr = compute_paired_compact(vr, fr, [0], label_first="V-Route", label_second="F0-Route")
+
+        inter_pos = compute_interaction_effect(p_fr_dr, p_fg_dg, [0])
+        self.assertAlmostEqual(inter_pos["by_scene"]["iid_confirm_320"]["mean"], 50.0, places=6)
+        inter_neg = compute_interaction_effect(p_fg_dg, p_fr_dr, [0])
+        self.assertAlmostEqual(inter_neg["by_scene"]["iid_confirm_320"]["mean"], -50.0, places=6)
+
+        add_ok = verify_exp05_additive_identity(p_vr_dr, p_vr_fr, p_fr_dr)
+        self.assertTrue(add_ok["iid_confirm_320"]["passed"])
+
+        # Markdown 百分比严格 0–100（75.00，非 7500.00），注入 >100 必报错
+        sum_fr = summarize_arm_compact(fr, [0])
+        self.assertAlmostEqual(sum_fr["by_scene"]["iid_confirm_320"]["metrics"]["cf_sr"]["mean"], 75.0, places=6)
+        fake_rep = {
+            "run_id": "unit_test",
+            "manifest_sha256": "0" * 64,
+            "smoke": True,
+            "seeds": [0],
+            "arms": ["F0-Route"],
+            "platform_signature": {"gpu_name": "CPU", "torch_version": "test", "torch_num_threads": 1, "dtype": "fp32"},
+            "arm_summaries": {"F0-Route": sum_fr},
+            "paired_comparisons": {"empty": pair_empty},
+            "interaction_effect": inter_pos,
+            "additive_identity_check": add_ok,
+            "d0_holdout_diagnostics": None,
+        }
+        md = render_exp05_markdown(fake_rep)
+        self.assertIn("75.00 ± 0.00", md)
+        self.assertNotIn("7500.00", md)
+        self.assertIn("缺失", md)
+
+        bad_rep = copy.deepcopy(fake_rep)
+        bad_rep["arm_summaries"]["F0-Route"]["by_scene"]["iid_confirm_320"]["metrics"]["cf_sr"]["mean"] = 7500.0
+        with self.assertRaises(RuntimeError):
+            render_exp05_markdown(bad_rep)
+
+
+class TestExp05SimulatedSmokeMigrationAndRecovery(unittest.TestCase):
+    """端到端模拟输入迁移、D0 真实二划分验证、15 点峰值冒烟、抗错缓存、Drive 断线恢复与血缘校验。"""
+
+    def test_d0_split_temp_calib_tamper_and_drive_resync(self) -> None:
+        from experiments.coevo_benchmark.train_detreg import (
+            fit_detreg_temperature_from_logits,
+            reconstruct_and_verify_d0_splits,
+            run_detreg_temp_calibration,
+        )
+
+        # 温度平局取小校验
+        tied = fit_detreg_temperature_from_logits(torch.zeros(10), torch.tensor([0.0, 1.0] * 5))
+        self.assertAlmostEqual(tied["best_temperature"], 0.5, places=6)
+
+        sim_root = Path(
+            os.environ.get(
+                "EXP05_SIM_INPUT_ROOT",
+                str(
+                    project_path(
+                        "Results/coevo_experiments/exp05_t4_review/sim_inputs/coevo_exp05_capflow_caproute_inputs_v1"
+                    )
+                ),
+            )
+        )
+        d0_p = sim_root / "Results/coevo_experiments/fair_v2/datasets/d0_nominal_24k.npz"
+        sp_p = sim_root / "Results/coevo_experiments/colab/exp03_p0_9427dd49/d0_f0_splits.json"
+        f0_p = sim_root / "Results/coevo_experiments/fair_v2/models/r0/coevo_cfm.pt"
+        if not (d0_p.is_file() and sp_p.is_file() and f0_p.is_file()):
+            self.skipTest("缺少模拟输入包中的 D0/splits/F0（clean clone 跳过）")
+
+        # 1) 真实全量 D0 二划分与 485/4,365 计数及归一化误差 <= 1e-6 严格校验
+        sb = reconstruct_and_verify_d0_splits(d0_p, sp_p, f0_p, smoke=False)
+        self.assertLessEqual(sb["max_norm_abs_err"], 1e-6)
+        self.assertEqual(sb["meta"]["counts"]["temp_calib_rows"], 2191)
+        self.assertEqual(sb["meta"]["counts"]["temp_calib_collisions"], 64)
+        self.assertEqual(sb["meta"]["counts"]["temp_train_rows"], 19500)
+        self.assertEqual(sb["meta"]["counts"]["formal_train_rows"], 21691)
+        self.assertEqual(sb["meta"]["counts"]["holdout_rows"], 2309)
+
+        # 2) smoke 下验证 batch_size 变更拒绝、sidecar 篡改拒绝与 Drive 缺失自动补同步
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            st_dir = td_p / "temp_calib"
+            dr_dir = td_p / "drive_temp_calib"
+            code_sha = {"dummy": "abc"}
+            res = run_detreg_temp_calibration(
+                d0_npz_path=d0_p,
+                splits_json_path=sp_p,
+                f0_ckpt_path=f0_p,
+                stage_dir=st_dir,
+                manifest_sha="m" * 64,
+                code_sha=code_sha,
+                device="cpu",
+                epochs=1,
+                batch_size=256,
+                smoke=True,
+                resume=False,
+                drive_stage_dir=None,  # 模拟首次 Drive 同步未完成
+            )
+            self.assertFalse((dr_dir / "_SYNC_DONE.json").exists())
+
+            # resume 传入 drive_stage_dir 时，必须补齐缺失的 Drive 同步
+            run_detreg_temp_calibration(
+                d0_npz_path=d0_p,
+                splits_json_path=sp_p,
+                f0_ckpt_path=f0_p,
+                stage_dir=st_dir,
+                manifest_sha="m" * 64,
+                code_sha=code_sha,
+                device="cpu",
+                epochs=1,
+                batch_size=256,
+                smoke=True,
+                resume=True,
+                drive_stage_dir=dr_dir,
+            )
+            self.assertTrue((dr_dir / "_SYNC_DONE.json").is_file())
+
+            # resume 改 batch_size 256 -> 128 必须拒绝
+            with self.assertRaises(RuntimeError):
+                run_detreg_temp_calibration(
+                    d0_npz_path=d0_p,
+                    splits_json_path=sp_p,
+                    f0_ckpt_path=f0_p,
+                    stage_dir=st_dir,
+                    manifest_sha="m" * 64,
+                    code_sha=code_sha,
+                    device="cpu",
+                    epochs=1,
+                    batch_size=128,
+                    smoke=True,
+                    resume=True,
+                )
+
+            # 篡改 temp_calib_done.json 温度而不改 .sha256 必须拒绝
+            done_p = st_dir / "temp_calib_done.json"
+            tampered = json.loads(done_p.read_text(encoding="utf-8"))
+            tampered["calibration"]["best_temperature"] = 3.25
+            done_p.write_text(json.dumps(tampered), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_detreg_temp_calibration(
+                    d0_npz_path=d0_p,
+                    splits_json_path=sp_p,
+                    f0_ckpt_path=f0_p,
+                    stage_dir=st_dir,
+                    manifest_sha="m" * 64,
+                    code_sha=code_sha,
+                    device="cpu",
+                    epochs=1,
+                    batch_size=256,
+                    smoke=True,
+                    resume=True,
+                )
+
+    def test_end_to_end_smoke_anti_stale_cache_and_drive_disconnect_recovery(self) -> None:
+        import shutil as _shutil
+        from experiments.coevo_benchmark.eval_ablation_suite import (
+            evaluate_arm_seed,
+            load_verified_arm_eval_readonly,
+        )
+        from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+            EXP05_ARMS,
+            run_exp05,
+        )
+
+        sim_root = Path(
+            os.environ.get(
+                "EXP05_SIM_INPUT_ROOT",
+                str(
+                    project_path(
+                        "Results/coevo_experiments/exp05_t4_review/sim_inputs/coevo_exp05_capflow_caproute_inputs_v1"
+                    )
+                ),
+            )
+        )
+        sim_manifest = Path(
+            os.environ.get(
+                "EXP05_SIM_INPUT_MANIFEST",
+                str(
+                    project_path(
+                        "Results/coevo_experiments/exp05_t4_review/coevo_exp05_capflow_caproute_inputs_v1/input_manifest.json"
+                    )
+                ),
+            )
+        )
+        if not (sim_root.is_dir() and sim_manifest.is_file()):
+            self.skipTest("缺少模拟输入包与 input_manifest.json（clean clone 跳过）")
+
+        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_root = td_p / "sim_local_run"
+            drive_root = td_p / "sim_drive_run"
+
+            # 1) 全流程 6 组 × seed 0 隔离冒烟（含 15 点最大规模场景 + 顺序独立子进程 + Drive 同步）
+            rep = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_root,
+                drive_root=drive_root,
+                run_id="smoke_e2e_test",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                resume=False,
+            )
+            self.assertEqual(rep["coverage"]["num_arm_seed_units"], 6)
+            self.assertTrue(rep["smoke_verified"]["max_scale_15_verified"])
+            self.assertTrue(rep["additive_identity_check"]["iid_confirm_320"]["passed"])
+            self.assertTrue((out_root / "smoke_verified.json").is_file())
+            self.assertTrue((drive_root / "reports" / "_SYNC_DONE.json").is_file())
+
+            # 2) 抗错缓存验收（跨行 V->F0、跨列 Route->Greedy、篡改 batch_done、篡改 eval_meta.decision_config）
+            f0_dir = out_root / "eval" / "F0-Route" / "seed_0"
+            v_dir = out_root / "eval" / "V-Route" / "seed_0"
+            vg_dir = out_root / "eval" / "V-Greedy" / "seed_0"
+            backup_f0 = td_p / "backup_f0"
+            _shutil.copytree(f0_dir, backup_f0)
+
+            # 跨行：把 V-Route 缓存冒充 F0-Route，aggregate 必须硬拒绝
+            _shutil.rmtree(f0_dir)
+            _shutil.copytree(v_dir, f0_dir)
+            with self.assertRaises(RuntimeError):
+                run_exp05(
+                    mode="aggregate",
+                    input_root=sim_root,
+                    input_manifest=sim_manifest,
+                    output_root=out_root,
+                    seeds=[0],
+                    arms=list(EXP05_ARMS),
+                    smoke=True,
+                )
+            _shutil.rmtree(f0_dir)
+            _shutil.copytree(backup_f0, f0_dir)
+
+            # 跨列：把 V-Route 缓存冒充 V-Greedy，aggregate 必须硬拒绝
+            backup_vg = td_p / "backup_vg"
+            _shutil.copytree(vg_dir, backup_vg)
+            _shutil.rmtree(vg_dir)
+            _shutil.copytree(v_dir, vg_dir)
+            with self.assertRaises(RuntimeError):
+                run_exp05(
+                    mode="aggregate",
+                    input_root=sim_root,
+                    input_manifest=sim_manifest,
+                    output_root=out_root,
+                    seeds=[0],
+                    arms=list(EXP05_ARMS),
+                    smoke=True,
+                )
+            _shutil.rmtree(vg_dir)
+            _shutil.copytree(backup_vg, vg_dir)
+
+            # 篡改 iid batch_done.extra_binding.arm -> 整臂 resume 与 aggregate 都必须硬拒绝
+            bd_p = v_dir / "iid_confirm_320" / "batch_done.json"
+            orig_bd = bd_p.read_text(encoding="utf-8")
+            bad_bd = json.loads(orig_bd)
+            bad_bd["extra_binding"]["arm"] = "F0-Route"
+            bd_p.write_text(json.dumps(bad_bd), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_exp05(
+                    mode="eval_unit",
+                    single_arm="V-Route",
+                    single_seed=0,
+                    input_root=sim_root,
+                    input_manifest=sim_manifest,
+                    output_root=out_root,
+                    run_id="smoke_e2e_test",
+                    seeds=[0],
+                    arms=list(EXP05_ARMS),
+                    device=dev_str,
+                    smoke=True,
+                    resume=True,
+                )
+            bd_p.write_text(orig_bd, encoding="utf-8")
+
+            # 篡改 eval_meta.decision_config.planner_mode -> 必须硬拒绝
+            em_p = v_dir / "eval_meta.json"
+            orig_em = em_p.read_text(encoding="utf-8")
+            bad_em = json.loads(orig_em)
+            bad_em["decision_config"]["planner_mode"] = "greedy_cap"
+            em_p.write_text(json.dumps(bad_em), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_exp05(
+                    mode="aggregate",
+                    input_root=sim_root,
+                    input_manifest=sim_manifest,
+                    output_root=out_root,
+                    seeds=[0],
+                    arms=list(EXP05_ARMS),
+                    smoke=True,
+                )
+            em_p.write_text(orig_em, encoding="utf-8")
+
+            # 跨种子：把 V-Route/seed_0 缓存冒充 V-Route/seed_1，load_verified_arm_eval_readonly 必须硬拒绝
+            from experiments.coevo_benchmark.run_exp05_capflow_caproute import (
+                _verify_prerequisite_smoke,
+                collect_code_sha256,
+                collect_git_info,
+            )
+            mf_obj = json.loads((out_root / "manifests" / "exp05_manifest.json").read_text(encoding="utf-8"))
+            mf_sha = (out_root / "manifests" / "exp05_manifest.sha256").read_text(encoding="utf-8").strip().split()[0]
+            em_v = json.loads((v_dir / "eval_meta.json").read_text(encoding="utf-8"))
+            cross_seed_dir = out_root / "eval" / "V-Route" / "seed_1"
+            _shutil.copytree(v_dir, cross_seed_dir)
+            try:
+                bad_eb = copy.deepcopy(em_v["extra_binding"])
+                bad_eb["seed"] = 1
+                with self.assertRaises(RuntimeError):
+                    load_verified_arm_eval_readonly(
+                        arm_name="V-Route",
+                        seed=1,
+                        eval_dir=cross_seed_dir,
+                        expected_manifest_sha=mf_sha,
+                        expected_controller_sha=em_v["controller_ckpt_sha256"],
+                        expected_capability_sha=em_v["capability_ckpt_sha256"],
+                        scene_bindings={
+                            "iid_confirm_320": {
+                                "path": str(out_root / "_smoke_scenes" / "smoke_iid.json"),
+                                "sha256": mf_obj["data_sha256"]["iid_confirm_320"],
+                                "num_cases": 3,
+                                "expected_keys": [],
+                            },
+                            "continual_dynamic": {
+                                "tracks": [],
+                                "total_cases": 4,
+                                "expected_keys": [],
+                                "expected_track_by_key": {},
+                            },
+                        },
+                        expected_extra_binding=bad_eb,
+                    )
+            finally:
+                _shutil.rmtree(cross_seed_dir, ignore_errors=True)
+
+            # 篡改 d0_holdout_diag_done.json 血缘字段 -> aggregate 必须硬拒绝
+            hd_p = out_root / "detreg" / "d0_holdout_diag" / "d0_holdout_diag_done.json"
+            orig_hd = hd_p.read_text(encoding="utf-8")
+            bad_hd = json.loads(orig_hd)
+            bad_hd["detreg_ckpt_sha256"] = "0" * 64
+            hd_p.write_text(json.dumps(bad_hd), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_exp05(
+                    mode="aggregate",
+                    input_root=sim_root,
+                    input_manifest=sim_manifest,
+                    output_root=out_root,
+                    seeds=[0],
+                    arms=list(EXP05_ARMS),
+                    smoke=True,
+                )
+            hd_p.write_text(orig_hd, encoding="utf-8")
+
+            # 前置冒烟核验：合法通过，篡改 git_head / smoke_verified.json 均拒绝
+            cur_code = collect_code_sha256()
+            cur_git = collect_git_info(require_clean_formal=False)
+            sv_ok = _verify_prerequisite_smoke(
+                out_root,
+                expected_code_sha=cur_code,
+                expected_git_head=cur_git.get("head"),
+                expected_input_manifest_sha=mf_obj["input_bundle"]["input_manifest_sha256"],
+                platform_fp=mf_obj["platform_fingerprint"],
+            )
+            self.assertTrue(sv_ok["max_scale_15_verified"])
+            with self.assertRaises(RuntimeError):
+                _verify_prerequisite_smoke(
+                    out_root,
+                    expected_code_sha=cur_code,
+                    expected_git_head="f" * 40,
+                    expected_input_manifest_sha=mf_obj["input_bundle"]["input_manifest_sha256"],
+                    platform_fp=mf_obj["platform_fingerprint"],
+                )
+            sv_p = out_root / "smoke_verified.json"
+            orig_sv = sv_p.read_text(encoding="utf-8")
+            sv_p.write_text(orig_sv + " ", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                _verify_prerequisite_smoke(
+                    out_root,
+                    expected_code_sha=cur_code,
+                    expected_git_head=cur_git.get("head"),
+                    expected_input_manifest_sha=mf_obj["input_bundle"]["input_manifest_sha256"],
+                    platform_fp=mf_obj["platform_fingerprint"],
+                )
+            sv_p.write_text(orig_sv, encoding="utf-8")
+
+            # 3) 模拟断线/实例清空后的 Drive 恢复（整目录删除本地 out_root 后凭 drive_root 完整恢复并续跑聚合）
+            _shutil.rmtree(out_root)
+            out_root.mkdir()
+            rep2 = run_exp05(
+                mode="smoke",
+                input_root=sim_root,
+                input_manifest=sim_manifest,
+                output_root=out_root,
+                drive_root=drive_root,
+                run_id="smoke_e2e_test",
+                seeds=[0],
+                arms=list(EXP05_ARMS),
+                device=dev_str,
+                detreg_epochs=1,
+                detreg_batch_size=256,
+                smoke=True,
+                resume=True,
+            )
+            self.assertEqual(
+                rep["arm_summaries"]["V-Route"]["by_scene"]["iid_confirm_320"]["metrics"]["cf_sr"]["mean"],
+                rep2["arm_summaries"]["V-Route"]["by_scene"]["iid_confirm_320"]["metrics"]["cf_sr"]["mean"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
