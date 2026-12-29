@@ -1,5 +1,7 @@
 # CoEvoPatrol 最小消融实验设计（w/o SafeStep）
 
+> 本文记录早期 A–G 实验。采用 P 控制器的 CapFlow 与 CapRoute 交叉对照见[实验 5 消融方案](CapFlowCapRouteAblation.md)。下文的 A 组、F₁ 和剩余工作量均沿用原方案定义。
+
 **A 组已完成。下一步补 E、F 和 G。** 训练、航段采集和评估全程关闭 SafeStep。下列两项消融共用 A 组，共 7 组评估配置。本文保留原编号。新一轮[三组实验与 Colab 工作流](CoEvoLoopExperiments.md)的**实验 1**对应本文第 3、5 节，B、C、D 不在本轮执行范围内。
 
 - **实验一（A、B、C、D）** 固定同一个 TD3 控制器，交叉替换能力模型和巡航决策器，估计 CapFlow、CapRoute 各自的贡献及二者的交互效应。
