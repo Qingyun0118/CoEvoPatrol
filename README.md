@@ -70,7 +70,7 @@ CoEvoPatrol 研究动态海洋环境中的单艇巡航任务。无人水面艇�
 
 ### 模块消融实验
 
-在每个训练种子下，**Ours** 与 `w/o SafeStep` 共用 P 方案训练 100 万步后的模型权重。**Ours** 开启 SafeStep，四个消融组均关闭 SafeStep。
+在每个训练种子下，**CoEvoPatrol (Ours)** 与 `w/o SafeStep` 共用训练 100 万步后的模型权重。**Ours** 开启 SafeStep，四个消融组均关闭 SafeStep。
 
 #### IID 独立场景（320 例）
 
