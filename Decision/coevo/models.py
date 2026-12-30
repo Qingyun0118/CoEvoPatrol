@@ -184,6 +184,8 @@ class CapabilityEnsembleMember(nn.Module):
 class ProbabilisticCapabilityEnsemble(nn.Module):
     """路线 A 完整集成能力模型，内置温度校准与统一预测接口。"""
 
+    supports_dynamic_geom_risk: bool = False
+
     def __init__(self, num_members: int = 5, hidden_dim: int = 128, num_modes: int = 3):
         super().__init__()
         self.num_members = int(num_members)
@@ -376,8 +378,55 @@ class FiLMResBlock(nn.Module):
         return x + h
 
 
+class OnlineResidualCapabilityHead(nn.Module):
+    """实验 2/3 共用的冻结 F0 编码器上有界在线残差头（零初始化，第 0 版与 F0 逐位等价）。
+
+    对齐 experiments/CoEvoLoopExperiments.md §3.4–3.5 与审阅口径：
+      - 输入为冻结 F0 编码器表征 h_leg（128 维）；
+      - 输出即时航段的归一化效率 4 维残差 [PL, PT, EC, Sm]（有界 [-eff_bound, +eff_bound]）
+        与碰撞 logit 残差（有界 [-coll_bound, +coll_bound]）；
+      - 碰撞残差在温度缩放前加入样本级 logit，重算均值与 UCB，并统一作用于首跳评分与 0.25 越限判断。
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        *,
+        bottleneck_dim: int = 64,
+        eff_bound: float = 0.5,
+        coll_bound: float = 0.5,
+    ):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.bottleneck_dim = int(bottleneck_dim)
+        self.eff_bound = float(eff_bound)
+        self.coll_bound = float(coll_bound)
+        self.trunk = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.bottleneck_dim),
+            nn.LayerNorm(self.bottleneck_dim),
+            nn.SiLU(),
+            nn.Linear(self.bottleneck_dim, self.bottleneck_dim),
+            nn.SiLU(),
+        )
+        self.eff_out = nn.Linear(self.bottleneck_dim, 4)
+        self.coll_out = nn.Linear(self.bottleneck_dim, 1)
+        # 零初始化输出层，确保 500k 初始版本与冻结 F0 严格一致
+        nn.init.zeros_(self.eff_out.weight)
+        nn.init.zeros_(self.eff_out.bias)
+        nn.init.zeros_(self.coll_out.weight)
+        nn.init.zeros_(self.coll_out.bias)
+
+    def forward(self, h_leg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        feat = self.trunk(h_leg)
+        delta_eff = self.eff_bound * torch.tanh(self.eff_out(feat))  # (B, 4)
+        delta_coll = self.coll_bound * torch.tanh(self.coll_out(feat))  # (B, 1)
+        return delta_eff, delta_coll
+
+
 class JointFlowMatchingCapability(nn.Module):
     """路线 B 无 AE 航段对齐联合流匹配模型：联合生成 45D [轨迹32 + 到达态7 + 代价5 + 损耗1]。"""
+
+    supports_dynamic_geom_risk: bool = True
 
     def __init__(self, hidden_dim: int = 128, flow_dim: int = 256, num_blocks: int = 4):
         super().__init__()
@@ -531,6 +580,7 @@ class JointFlowMatchingCapability(nn.Module):
         online_risk_bias: float = 0.0,
         online_cost_scale: float = 1.0,
         generator: torch.Generator | None = None,
+        residual_head: nn.Module | None = None,
     ) -> dict[str, torch.Tensor]:
         """统一推理接口：并行生成 K 条自洽梦境样本，计算均值、CVaR 尾风险与真轨迹校验碰撞概率。"""
         h_leg = self.encoder(ego, obs, obs_mask)
@@ -541,6 +591,7 @@ class JointFlowMatchingCapability(nn.Module):
         traj_s = samples[:, :, :32]  # (B, K, 32)
         arr_s = samples[:, :, 32:39]  # (B, K, 7)
         cost_s = samples[:, :, 39:44] * float(online_cost_scale)  # (B, K, 5)
+        cost_mean_raw = cost_s.mean(dim=1)
         dmg_log_s = samples[:, :, 44].clamp(0.0, 2.8)  # (B, K)
         dmg_s = torch.expm1(dmg_log_s) / 10.0  # (B, K)
 
@@ -552,6 +603,14 @@ class JointFlowMatchingCapability(nn.Module):
         temp = float(self.coll_temperature.item())
         coll_logit_s = 0.6 * ver_out[:, :, 0] + 0.4 * prior_out[:, 0:1]
         fail_logit_s = 0.6 * ver_out[:, :, 1] + 0.4 * prior_out[:, 1:2]
+
+        if residual_head is not None:
+            delta_eff, delta_coll = residual_head(h_leg)
+            cost_s = cost_s.clone()
+            cost_s[:, :, :4] = cost_s[:, :, :4] + delta_eff.unsqueeze(1)
+            # 碰撞残差在温度缩放前加入样本级 logit，重算均值与 UCB 并统一作用于首跳评分与 0.25 越限判断
+            coll_logit_s = coll_logit_s + delta_coll
+
         p_coll_s = torch.sigmoid((coll_logit_s + float(online_risk_bias)) / max(0.2, temp))
         p_fail_s = torch.sigmoid((fail_logit_s + float(online_risk_bias)) / max(0.2, temp))
         dmg_ver_s = p_coll_s * (torch.expm1(F.softplus(ver_out[:, :, 2]).clamp(0.0, 2.8)) / 10.0)
@@ -573,7 +632,7 @@ class JointFlowMatchingCapability(nn.Module):
         dmg_cvar = torch.topk(dmg_comb_s, k_tail, dim=1).values.mean(dim=1).clamp(0.0, 1.5)
         dmg_ucb = (0.6 * dmg_cvar + 0.4 * (dmg_mean + float(kappa) * dmg_comb_s.std(dim=1, unbiased=False))).clamp(0.0, 1.5)
 
-        return {
+        out = {
             "cost_mean": cost_mean,
             "cost_ucb": cost_ucb,
             "cost_epi_std": cost_std,
@@ -585,4 +644,189 @@ class JointFlowMatchingCapability(nn.Module):
             "arrival_mean": arr_s.mean(dim=1),
             "traj_samples": traj_s,
             "epistemic_score": (cost_std.mean(dim=-1) + 2.0 * p_coll_s.std(dim=1, unbiased=False)),
+        }
+        if residual_head is not None:
+            # 保留未加效率残差的原始时钟均值给轨迹动态净空外推，不提供 p_coll_ucb_raw 旁路
+            out["cost_mean_raw"] = cost_mean_raw
+        return out
+
+
+class DeterministicCapabilityRegressor(nn.Module):
+    """实验 5 CapFlow 消融对照：确定性多任务回归模型 DetReg（与 OT-CFM 共享编码骨干、45D 目标与风险头）。
+
+    结构对齐 experiments/CapFlowCapRouteAblation.md §3：
+      - 保留 128 维 LegAlignedCorridorEncoder；
+      - 编码向量分别经 Linear(128, 256) 得初值，经 Linear(128, 256)→SiLU→Linear(256, 256)→SiLU 得条件向量；
+      - 串联 4 个共享条件向量的 FiLMResBlock(256, 256)，经 LayerNorm 与 Linear(256, 45) 直接回归 45D 目标；
+      - 保留相同的 real_verifier（训练期用真轨迹+0.02高斯噪声、推理期仅用预测轨迹）与 prior_risk_head，
+        0.6/0.4 融合碰撞/失败 logit、共用单温度与原损耗合成规则；
+      - 每条边仅输出单条确定性轨迹 (B, 1, 32)，所有 UCB 字段等于点预测，标准差与 epistemic_score 为零。
+    """
+
+    supports_dynamic_geom_risk: bool = True
+
+    def __init__(self, hidden_dim: int = 128, flow_dim: int = 256, num_blocks: int = 4):
+        super().__init__()
+        self.hidden_dim = int(hidden_dim)
+        self.flow_dim = int(flow_dim)
+        self.num_blocks = int(num_blocks)
+        self.encoder = LegAlignedCorridorEncoder(hidden_dim=self.hidden_dim)
+        self.in_proj = nn.Linear(self.hidden_dim, self.flow_dim)
+        self.cond_proj = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.flow_dim),
+            nn.SiLU(),
+            nn.Linear(self.flow_dim, self.flow_dim),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList(
+            [FiLMResBlock(self.flow_dim, self.flow_dim) for _ in range(self.num_blocks)]
+        )
+        self.out_norm = nn.LayerNorm(self.flow_dim)
+        self.out_proj = nn.Linear(self.flow_dim, JOINT_U_DIM)
+
+        # 与 JointFlowMatchingCapability 结构完全一致的轨迹几何风险校验头与走廊先验风险头
+        self.real_verifier = nn.Sequential(
+            nn.Linear(self.hidden_dim + TRAJ_NUM_POINTS * 2, 128),
+            nn.LayerNorm(128),
+            nn.SiLU(),
+            nn.Dropout(0.15),
+            nn.Linear(128, 64),
+            nn.SiLU(),
+            nn.Linear(64, 3),  # [coll_logit, fail_logit, dmg_pos_val]
+        )
+        self.prior_risk_head = nn.Sequential(
+            nn.Linear(self.hidden_dim, 64),
+            nn.SiLU(),
+            nn.Dropout(0.15),
+            nn.Linear(64, 2),  # [coll_logit, fail_logit]
+        )
+
+        self.register_buffer("coll_temperature", torch.tensor(1.0))
+        self.register_buffer("cost_mean_norm", torch.zeros(COST_DIM))
+        self.register_buffer("cost_std_norm", torch.ones(COST_DIM))
+        weights = np.ones(JOINT_U_DIM, dtype=np.float32)
+        weights[32:39] = 0.6
+        weights[39:44] = 2.5
+        weights[44] = 3.5
+        self.register_buffer("dim_weights", torch.tensor(weights, dtype=torch.float32))
+
+    @staticmethod
+    def pack_joint_target(batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        return JointFlowMatchingCapability.pack_joint_target(batch)
+
+    def regress_joint(self, h_leg: torch.Tensor) -> torch.Tensor:
+        """从走廊编码向量直接回归 45D [轨迹32 + 到达态7 + 代价5 + 对数损耗1]。"""
+        cond = self.cond_proj(h_leg)
+        x = self.in_proj(h_leg)
+        for blk in self.blocks:
+            x = blk(x, cond)
+        return self.out_proj(self.out_norm(x))
+
+    def compute_loss(
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        coll_pos_weight: float = 2.5,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        h_leg = self.encoder(batch["ego"], batch["obs"], batch["obs_mask"])
+        u1 = self.pack_joint_target(batch)  # (B, 45)
+        pred_u = self.regress_joint(h_leg)
+
+        w = self.dim_weights.view(1, -1)
+        loss_reg = (w * (pred_u - u1) ** 2).mean()
+
+        # 真轨迹几何一致性校验头：仅输入 (h_leg, traj_local + 0.02 高斯噪声)，不含 dmg_log
+        traj_noisy = batch["traj_local"] + 0.02 * torch.randn_like(batch["traj_local"])
+        ver_in = torch.cat([h_leg, traj_noisy], dim=-1)
+        ver_out = self.real_verifier(ver_in)
+        prior_out = self.prior_risk_head(h_leg)
+        pw = torch.tensor(float(coll_pos_weight), device=u1.device)
+        loss_coll = 0.6 * F.binary_cross_entropy_with_logits(ver_out[:, 0], batch["y_coll"], pos_weight=pw) + \
+                    0.4 * F.binary_cross_entropy_with_logits(prior_out[:, 0], batch["y_coll"], pos_weight=pw)
+        loss_fail = 0.6 * F.binary_cross_entropy_with_logits(ver_out[:, 1], batch["y_fail"], pos_weight=pw) + \
+                    0.4 * F.binary_cross_entropy_with_logits(prior_out[:, 1], batch["y_fail"], pos_weight=pw)
+        has_dmg = (batch["dmg_log"] > 1e-4).float()
+        if float(has_dmg.sum()) > 0.5:
+            loss_dmg_ver = (
+                F.smooth_l1_loss(F.softplus(ver_out[:, 2]), batch["dmg_log"], reduction="none") * has_dmg
+            ).sum() / has_dmg.sum().clamp_min(1.0)
+        else:
+            loss_dmg_ver = torch.zeros((), device=u1.device)
+
+        total = loss_reg + 1.0 * loss_coll + 0.6 * loss_fail + 0.5 * loss_dmg_ver
+        return total, {
+            "total": float(total.detach()),
+            "reg": float(loss_reg.detach()),
+            "coll": float(loss_coll.detach()),
+            "fail": float(loss_fail.detach()),
+            "dmg_ver": float(loss_dmg_ver.detach()),
+        }
+
+    @torch.no_grad()
+    def predict_fused_logits(
+        self,
+        ego: torch.Tensor,
+        obs: torch.Tensor,
+        obs_mask: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """仅基于模型预测轨迹计算融合后的碰撞/失败 logit 与 45D 点预测（用于温度校准与推理）。"""
+        h_leg = self.encoder(ego, obs, obs_mask)
+        pred_u = self.regress_joint(h_leg)  # (B, 45)
+        traj_pred = pred_u[:, :32]
+        ver_in = torch.cat([h_leg, traj_pred], dim=-1)
+        ver_out = self.real_verifier(ver_in)  # (B, 3)
+        prior_out = self.prior_risk_head(h_leg)  # (B, 2)
+        coll_logit = 0.6 * ver_out[:, 0] + 0.4 * prior_out[:, 0]
+        fail_logit = 0.6 * ver_out[:, 1] + 0.4 * prior_out[:, 1]
+        return {
+            "pred_u": pred_u,
+            "ver_out": ver_out,
+            "coll_logit": coll_logit,
+            "fail_logit": fail_logit,
+        }
+
+    @torch.no_grad()
+    def predict(
+        self,
+        ego: torch.Tensor,
+        obs: torch.Tensor,
+        obs_mask: torch.Tensor,
+        *,
+        online_risk_bias: float = 0.0,
+        online_cost_scale: float = 1.0,
+    ) -> dict[str, torch.Tensor]:
+        """统一确定性推理接口：单轨迹 (B, 1, 32)，所有 UCB 等于点预测，标准差与 epistemic_score 为零。"""
+        fused = self.predict_fused_logits(ego, obs, obs_mask)
+        pred_u = fused["pred_u"]
+        ver_out = fused["ver_out"]
+        coll_logit = fused["coll_logit"]
+        fail_logit = fused["fail_logit"]
+
+        traj_pred = pred_u[:, :32]  # (B, 32)
+        arr_pred = pred_u[:, 32:39]  # (B, 7)
+        cost_pred = pred_u[:, 39:44] * float(online_cost_scale)  # (B, 5)
+        dmg_log_pred = pred_u[:, 44].clamp(0.0, 2.8)  # (B,)
+        dmg_reg = torch.expm1(dmg_log_pred) / 10.0  # (B,)
+
+        temp = float(self.coll_temperature.item())
+        p_coll_raw = torch.sigmoid((coll_logit + float(online_risk_bias)) / max(0.2, temp))
+        p_fail_raw = torch.sigmoid((fail_logit + float(online_risk_bias)) / max(0.2, temp))
+        dmg_ver = p_coll_raw * (torch.expm1(F.softplus(ver_out[:, 2]).clamp(0.0, 2.8)) / 10.0)
+        dmg_comb = (0.5 * dmg_reg + 0.5 * dmg_ver).clamp(0.0, 1.5)
+
+        p_coll = p_coll_raw.clamp(1e-4, 0.999)
+        p_fail = p_fail_raw.clamp(1e-4, 0.999)
+
+        return {
+            "cost_mean": cost_pred,
+            "cost_ucb": cost_pred,
+            "cost_epi_std": torch.zeros_like(cost_pred),
+            "p_coll_mean": p_coll,
+            "p_coll_ucb": p_coll,
+            "p_fail_mean": p_fail,
+            "dmg_mean": dmg_comb,
+            "dmg_ucb": dmg_comb,
+            "arrival_mean": arr_pred,
+            "traj_samples": traj_pred.unsqueeze(1),  # (B, 1, 32)
+            "epistemic_score": torch.zeros_like(p_coll),
         }

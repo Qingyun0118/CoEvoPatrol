@@ -96,19 +96,23 @@ class Agent:
         return np.clip(actions, -1.0, 1.0).astype(np.float32)
 
     def observe(self, transition):
-        """接收 trainer 已编码的经验，包括 warmup 随机动作。"""
+        """接收 trainer 已编码的经验，包括 warmup 随机动作；返回写入的 (slot, generation)。"""
         if self.buffer is None:
             self.buffer = ReplayBuffer(self.state_dim, self.action_dim,
                                        self.config["buffer_size"], seed=self._buffer_seed)
-        self.buffer.add(transition)
+        return self.buffer.add(transition)
 
     def update(self):
         """执行一次 Critic 更新；只有真实更新才推进延迟计数。"""
         batch_size = self.config["batch_size"]
         if self.buffer is None or len(self.buffer) < batch_size:
             return {}
+        return self.update_from_batch(self.buffer.sample(batch_size))
+
+    def update_from_batch(self, raw_batch):
+        """使用给定经验批次执行完全相同的 TD3 Critic/Actor 更新（供有限混合采样复用，不改损失公式）。"""
         batch = {name: torch.as_tensor(value, dtype=torch.float32, device=self.device)
-                 for name, value in self.buffer.sample(batch_size).items()}
+                 for name, value in raw_batch.items()}
         self.update_count += 1
         state, action = batch["state"], batch["action"]
         with torch.no_grad():
@@ -179,3 +183,47 @@ class Agent:
         self.update_count = int(checkpoint["update_count"])
         self.buffer = None
         return copy.deepcopy(checkpoint["metadata"])
+
+    def save_training_state(self, state_dir):
+        """保存分支续训所需的回放池与独立探索/目标噪声 RNG 状态，不改变普通 save() 语义。"""
+        out_dir = Path(state_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        has_buffer = self.buffer is not None
+        buffer_meta = None
+        buffer_file = None
+        if has_buffer:
+            buffer_path = out_dir / "replay_buffer.npz"
+            buffer_meta = self.buffer.save_arrays(buffer_path)
+            buffer_file = buffer_path.name
+        return {
+            "has_buffer": bool(has_buffer),
+            "buffer_file": buffer_file,
+            "buffer_meta": buffer_meta,
+            "buffer_seed": int(self._buffer_seed),
+            "exploration_rng_state": copy.deepcopy(self._exploration_rng.bit_generator.state),
+            "target_noise_rng_state": self._target_noise_rng.get_state().detach().to(device="cpu", dtype=torch.uint8).clone(),
+            "update_count": int(self.update_count),
+        }
+
+    def load_training_state(self, state_dir, state):
+        """在 load() 恢复权重与优化器之后，精确恢复回放池与三套独立 RNG 状态。"""
+        if int(state["update_count"]) != int(self.update_count):
+            raise ValueError(
+                f"训练状态 update_count 失配：state={state['update_count']} != agent={self.update_count}"
+            )
+        self._buffer_seed = int(state["buffer_seed"])
+        self._exploration_rng.bit_generator.state = copy.deepcopy(state["exploration_rng_state"])
+        noise_state = state["target_noise_rng_state"]
+        if not isinstance(noise_state, torch.Tensor):
+            noise_state = torch.as_tensor(noise_state, dtype=torch.uint8, device="cpu")
+        else:
+            noise_state = noise_state.detach().to(device="cpu", dtype=torch.uint8).clone()
+        self._target_noise_rng.set_state(noise_state)
+        if bool(state.get("has_buffer", False)):
+            buf_path = Path(state_dir) / str(state["buffer_file"])
+            self.buffer = ReplayBuffer(
+                self.state_dim, self.action_dim, self.config["buffer_size"], seed=self._buffer_seed
+            )
+            self.buffer.load_arrays(buf_path, state["buffer_meta"])
+        else:
+            self.buffer = None

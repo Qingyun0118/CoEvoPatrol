@@ -68,6 +68,18 @@ CoEvoPatrol 研究动态海洋环境中的单艇巡航任务。无人水面艇�
 
 </details>
 
+### 模块消融实验
+
+在每个训练种子下，**Ours** 与 `w/o SafeStep` 共用 P 方案训练 100 万步后的模型权重。**Ours** 开启 SafeStep，四个消融组均关闭 SafeStep。
+
+#### IID 独立场景（320 例）
+
+[![Table IX. Ablation Study on confirm_v3_600k (IID, n = 320)](docs/figures/tables/table_09_ablation_iid_320.png)](docs/figures/tables/table_09_ablation_iid_320.png)
+
+#### 跨航次连续部署（10 条轨迹 × 8 航次）
+
+[![Table X. Ablation Study on Continual Deployment (10 Tracks × 8 Voyages)](docs/figures/tables/table_10_ablation_continual_dynamic.png)](docs/figures/tables/table_10_ablation_continual_dynamic.png)
+
 ## 实验结果
 
 我们在未见独立测试集 `confirm_v3_600k` 上将 **CoEvoPatrol** 与七类外部基线（传统启发式 `GA`、`LKH-3`、`SFF*` 与神经组合优化 `POMO`、`AM`、`NAR4TSP`、`GRL-EF†`）进行对比。全部方法共享同一动态单航段预训练底座，在 3 个微调种子（`0 / 1 / 2`）下报告均值 ± 样本标准差。

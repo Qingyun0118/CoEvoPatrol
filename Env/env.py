@@ -765,12 +765,14 @@ class USVEnv(gym.Env):
         self.step_midleg_replan = False
         self.midleg_replan_count = 0
         self._next_control_substep = None
+        self._last_observation = None
         self._ready = True
         if self.target_selector is not None and hasattr(self.target_selector, "reset"):
             self.target_selector.reset()
         # 首次决策必须在动力学、访问进度和全部计数清零后执行。
         self._target_index = self._choose_target_index()
         observation = self._get_observation()
+        self._last_observation = {k: v.copy() for k, v in observation.items()}
         info = self._get_info()
         info["scene"] = self.get_scene()
         if self.render_mode == "human":
@@ -915,6 +917,170 @@ class USVEnv(gym.Env):
     def _target_position(self):
         """读取活动目标世界坐标；调用方需要冻结奖励参考时应自行复制。"""
         return self.goal if self._target_index < 0 else self.waypoints[self._target_index]
+
+    def export_decision_snapshot(self):
+        """导出可序列化、零副作用的完整环境运行态快照，供局部分叉与复测使用（不改变本环境或 RNG）。
+
+        控制步边界说明：
+          - 在 reset() 处，快照捕获步 0 边界状态、已采样的首观测 initial_obs 及同步后的 _sensor_rng；
+          - 在航中到点切换目标处，到点子步属于上一控制步（剩余物理子步保持已承诺推力），
+            首个可由新目标控制的动作边界即为该 step() 结束处，快照完整保存该边界的物理态、
+            initial_obs 及 _sensor_rng；恢复并仅重定向 initial_obs["target"] 时不会二次消耗 _sensor_rng。
+        """
+        self._require_reset()
+        scene = self.get_scene()
+        env_params = {
+            "visit_radius": float(self.visit_radius),
+            "sensor_range": float(self.sensor_range),
+            "max_steps": int(self.max_steps),
+            "max_objects": int(self.max_objects),
+            "perception_noise": bool(self.perception_noise),
+            "timestep_penalty": float(self.timestep_penalty),
+            "progress_weight": float(self.progress_weight),
+            "waypoint_reward": float(self.waypoint_reward),
+            "goal_reward": float(self.goal_reward),
+            "collision_penalty": float(self.collision_penalty),
+            "boundary_penalty": float(self.boundary_penalty),
+            "rigid_body_collision": bool(self.rigid_body_collision),
+            "collision_damage_enabled": bool(self.collision_damage_enabled),
+            "collision_restitution": float(self.collision_restitution),
+            "collision_tangential_damping": float(self.collision_tangential_damping),
+            "collision_yaw_impulse": float(self.collision_yaw_impulse),
+            "damage_base": float(self.damage_base),
+            "damage_velocity_coeff": float(self.damage_velocity_coeff),
+            "wall_damage_weight": float(self.wall_damage_weight),
+            "damage_cooldown": float(self.damage_cooldown),
+            "damage_damping_gain": float(self.damage_damping_gain),
+            "paralysis_penalty": float(self.paralysis_penalty),
+            "allow_midleg_replan": False,
+        }
+        robot_state = {
+            "x": float(self.robot.x),
+            "y": float(self.robot.y),
+            "theta": float(self.robot.theta),
+            "velocity": self.robot.velocity.copy(),
+            "velocity_r": self.robot.velocity_r.copy(),
+            "left_thrust": float(self.robot.left_thrust),
+            "right_thrust": float(self.robot.right_thrust),
+        }
+        return {
+            "schema_version": 1,
+            "scene": scene,
+            "env_params": env_params,
+            "robot": robot_state,
+            "visited": self.visited.copy(),
+            "visit_order": list(self.visit_order),
+            "flow_history": [row.copy() for row in self.flow_history],
+            "flow_history_times": list(self.flow_history_times),
+            "step_count": int(self.step_count),
+            "elapsed_time": float(self.elapsed_time),
+            "path_length": float(self.path_length),
+            "energy_proxy": float(self.energy_proxy),
+            "path_smoothness": float(self.path_smoothness),
+            "collision": bool(self.collision),
+            "step_collision": bool(self.step_collision),
+            "out_of_bounds": bool(self.out_of_bounds),
+            "collision_steps": int(self.collision_steps),
+            "collision_substeps": int(getattr(self, "_collision_substeps", 0)),
+            "wall_collisions": int(self.wall_collisions),
+            "min_obstacle_clearance": float(self.min_obstacle_clearance),
+            "damage": float(self.damage),
+            "step_damage": float(self.step_damage),
+            "paralyzed": bool(self.paralyzed),
+            "damage_events": copy.deepcopy(self.damage_events),
+            "last_damage_time": dict(self._last_damage_time),
+            "last_path_direction": None if self._last_path_direction is None else float(self._last_path_direction),
+            "sensor_rng_state": copy.deepcopy(self._sensor_rng.bit_generator.state),
+            "initial_obs": (
+                None
+                if getattr(self, "_last_observation", None) is None
+                else {k: v.copy() for k, v in self._last_observation.items()}
+            ),
+            "frozen_domain_time": self._frozen_domain_time,
+            "target_index": int(self._target_index),
+            "terminated": bool(self._terminated),
+            "truncated": bool(self._truncated),
+            "reason": self._reason,
+        }
+
+    @classmethod
+    def from_decision_snapshot(cls, snapshot, *, target_selector=None, forced_target_index=None):
+        """从 export_decision_snapshot 重建完全隔离的 USVEnv 实例，保留全部物理、损耗、演化与感知 RNG 状态。"""
+        if int(snapshot.get("schema_version", -1)) != 1:
+            raise ValueError(f"不支持的决策快照版本：{snapshot.get('schema_version')!r}")
+        kwargs = copy.deepcopy(snapshot["scene"])
+        kwargs.update(copy.deepcopy(snapshot["env_params"]))
+        if forced_target_index is not None:
+            kwargs["target_selection"] = "nearest_on_reach"
+        kwargs["target_selector"] = target_selector
+        env = cls(**kwargs)
+        # 仅用于构造确定性外生域与固定布局结构，随后用快照精确覆盖全部运行态与感知 RNG
+        env.reset(seed=0)
+        rs = snapshot["robot"]
+        env.robot.x = float(rs["x"])
+        env.robot.y = float(rs["y"])
+        env.robot.theta = float(rs["theta"])
+        env.robot.velocity = np.asarray(rs["velocity"], dtype=np.float64).copy()
+        env.robot.velocity_r = np.asarray(rs["velocity_r"], dtype=np.float64).copy()
+        env.robot.left_thrust = float(rs["left_thrust"])
+        env.robot.right_thrust = float(rs["right_thrust"])
+        env.visited = np.asarray(snapshot["visited"], dtype=np.int8).copy()
+        env.visit_order = list(snapshot["visit_order"])
+        env.trajectory = [np.array([env.robot.x, env.robot.y, env.robot.theta], dtype=np.float64)]
+        env.velocity_r_trajectory = [env.robot.velocity_r[:2].copy()]
+        env.flow_history = [np.asarray(row, dtype=np.float32).copy() for row in snapshot["flow_history"]]
+        env.flow_history_times = list(snapshot["flow_history_times"])
+        env.step_count = int(snapshot["step_count"])
+        env.elapsed_time = float(snapshot["elapsed_time"])
+        env.path_length = float(snapshot["path_length"])
+        env.energy_proxy = float(snapshot["energy_proxy"])
+        env.path_smoothness = float(snapshot["path_smoothness"])
+        env.collision = bool(snapshot["collision"])
+        env.step_collision = bool(snapshot["step_collision"])
+        env.out_of_bounds = bool(snapshot["out_of_bounds"])
+        env.collision_steps = int(snapshot["collision_steps"])
+        env._collision_substeps = int(snapshot["collision_substeps"])
+        env.wall_collisions = int(snapshot["wall_collisions"])
+        env.min_obstacle_clearance = float(snapshot["min_obstacle_clearance"])
+        env.damage = float(snapshot["damage"])
+        env.step_damage = float(snapshot["step_damage"])
+        env.paralyzed = bool(snapshot["paralyzed"])
+        env.damage_events = copy.deepcopy(snapshot["damage_events"])
+        env._last_damage_time = dict(snapshot["last_damage_time"])
+        env._last_path_direction = snapshot["last_path_direction"]
+        env._sensor_rng.bit_generator.state = copy.deepcopy(snapshot["sensor_rng_state"])
+        env._frozen_domain_time = snapshot["frozen_domain_time"]
+        env._terminated = bool(snapshot["terminated"])
+        env._truncated = bool(snapshot["truncated"])
+        env._reason = snapshot["reason"]
+        env._next_control_substep = None
+        if forced_target_index is not None:
+            ft = int(forced_target_index)
+            if ft >= 0 and (ft >= env.num_waypoints or int(env.visited[ft]) != 0):
+                raise ValueError(f"forced_target_index={ft} 非未访问途径点")
+            env._target_index = ft
+        else:
+            env._target_index = int(snapshot["target_index"])
+        init_obs = snapshot.get("initial_obs")
+        if init_obs is not None:
+            obs_copy = {k: np.asarray(v).copy() for k, v in init_obs.items()}
+            if forced_target_index is not None:
+                # 仅重定向目标在艇体系中的相对坐标，不重新采样感知噪声、不推进 _sensor_rng
+                obs_copy["target"] = (
+                    (env._target_position() - env.robot.position) @ env.robot.rotation()
+                ).astype(np.float32)
+            env._last_observation = obs_copy
+        else:
+            env._last_observation = None
+        env._ready = True
+        return env
+
+    def get_snapshot_initial_observation(self):
+        """返回与快照控制步边界严格对齐的初始观测（不消耗 _sensor_rng）；旧快照无缓存时回退现算。"""
+        self._require_reset()
+        if getattr(self, "_last_observation", None) is not None:
+            return {k: v.copy() for k, v in self._last_observation.items()}
+        return self._get_observation()
 
     def fork_for_rollout(self, target_selector, *, freeze_domain_at_current_time=False):
         """从选点回调处创建候选仿真，保留剩余预算和感知随机状态。
@@ -1290,6 +1456,7 @@ class USVEnv(gym.Env):
                 and hasattr(self.target_selector, "finish")):
             self.target_selector.finish(self.decision_context())
         observation, info = self._get_observation(), self._get_info(newly_visited)
+        self._last_observation = {k: v.copy() for k, v in observation.items()}
         if self.render_mode == "human":
             self.render()
         return observation, float(reward), bool(self._terminated), bool(self._truncated), info

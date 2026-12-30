@@ -26,12 +26,18 @@ from .closedloop_adapter import load_closedloop_adapter, predict_cfm_with_adapte
 from .features import (
     COST_DIM,
     DEFAULT_SYSID_STATE,
+    JOINT_U_DIM,
     _obstacles_to_array,
     decode_arrival_local_to_world,
     decode_local_trajectory_to_world,
     extract_context_leg_batch,
 )
-from .models import JointFlowMatchingCapability, ProbabilisticCapabilityEnsemble
+from .models import (
+    DeterministicCapabilityRegressor,
+    JointFlowMatchingCapability,
+    OnlineResidualCapabilityHead,
+    ProbabilisticCapabilityEnsemble,
+)
 from .nearfield_gpu import SIGMA_WEIGHTS, rollout_nearfield_stress
 from .tour_solver import (
     compute_planning_regret,
@@ -40,7 +46,8 @@ from .tour_solver import (
     solve_open_tsp_all_first_hops,
 )
 
-COEVO_STRATEGIES: tuple[str, ...] = ("coevo_ensemble", "coevo_cfm")
+COEVO_STRATEGIES: tuple[str, ...] = ("coevo_ensemble", "coevo_cfm", "coevo_detreg")
+COEVO_PLANNER_MODES: tuple[str, ...] = ("caproute", "greedy_cap")
 
 # 缓存已加载的能力模型与闭环适配器，避免每回合重复磁盘 I/O
 _MODEL_CACHE: dict[tuple[str, str], tuple[torch.nn.Module, dict[str, Any]]] = {}
@@ -122,9 +129,34 @@ def resolve_coevo_config(config: dict[str, Any]) -> dict[str, Any]:
         # CoEvo v3 Phase 2A 闭环能力适配器（默认 None，向后兼容零影响）
         "closedloop_adapter_path": None,
         "closedloop_adapter_mode_override": None,
+        # 实验 2/3 共用冻结 F0 有界在线残差头路径（默认 None，向后兼容零影响）
+        "online_residual_path": None,
+        # 实验 5 CapRoute vs Greedy-Cap 选路模式与只读诊断开关（默认保持原生 CapRoute 零影响）
+        "planner_mode": "caproute",
+        "greedy_rng_align": True,
+        "record_candidate_diagnostics": False,
+        "gpu_sync_timing": False,
     }
     for k, v in defaults.items():
         resolved.setdefault(k, copy.deepcopy(v))
+    planner_mode = str(resolved.get("planner_mode", "caproute"))
+    if planner_mode not in COEVO_PLANNER_MODES:
+        raise ValueError(f"未知 planner_mode：{planner_mode!r}（仅允许 {COEVO_PLANNER_MODES}）")
+    resolved["planner_mode"] = planner_mode
+    if strategy == "coevo_detreg":
+        if resolved.get("online_residual_path"):
+            raise ValueError("coevo_detreg 禁止加载 online_residual_path")
+        if resolved.get("closedloop_adapter_path"):
+            raise ValueError("coevo_detreg 禁止加载 closedloop_adapter_path")
+    if planner_mode == "greedy_cap":
+        if str(resolved.get("replan_mode", "closed_loop")) != "closed_loop":
+            raise ValueError("greedy_cap 模式仅支持 replan_mode='closed_loop'")
+        if bool(resolved.get("enable_nearfield_stress", False)):
+            raise ValueError("greedy_cap 模式下禁止启用 enable_nearfield_stress")
+        if bool(resolved.get("record_regret", False)):
+            raise ValueError("greedy_cap 模式下禁止启用 record_regret")
+        if bool(resolved.get("enable_midleg_replan", False)):
+            raise ValueError("greedy_cap 模式下禁止启用 enable_midleg_replan")
     return resolved
 
 
@@ -147,6 +179,12 @@ def load_coevo_model(model_path: str | Path, device: str | torch.device) -> tupl
         )
     elif model_type == "coevo_cfm":
         model = JointFlowMatchingCapability(
+            hidden_dim=int(arch.get("hidden_dim", 128)),
+            flow_dim=int(arch.get("flow_dim", 256)),
+            num_blocks=int(arch.get("num_blocks", 4)),
+        )
+    elif model_type == "coevo_detreg":
+        model = DeterministicCapabilityRegressor(
             hidden_dim=int(arch.get("hidden_dim", 128)),
             flow_dim=int(arch.get("flow_dim", 256)),
             num_blocks=int(arch.get("num_blocks", 4)),
@@ -206,8 +244,14 @@ class CoEvoDreamSelector:
     def __init__(self, config: dict[str, Any]):
         self.config = resolve_coevo_config(config)
         self.strategy = str(self.config["strategy"])
+        self.planner_mode = str(self.config["planner_mode"])
         self.device = resolve_device(self.config["device"])
         self.model, self.model_meta = load_coevo_model(self.config["model_path"], self.device)
+        loaded_type = str(self.model_meta.get("model_type", ""))
+        if loaded_type != self.strategy:
+            raise ValueError(
+                f"策略与能力模型检查点类型不匹配：strategy={self.strategy!r} != checkpoint model_type={loaded_type!r}"
+            )
         self.cost_weights = np.asarray(self.config["cost_weights"], dtype=np.float64)
         self.cost_weights = self.cost_weights / max(1e-9, float(np.sum(self.cost_weights)))
         self._sysid_provider: Callable[[], dict[str, float]] | None = None
@@ -231,11 +275,95 @@ class CoEvoDreamSelector:
                 _ADAPTER_CACHE[cache_key] = bundle
             self.adapter_bundle = _ADAPTER_CACHE[cache_key]
 
+        # 实验 2/3 冻结 F0 上的不可变版本化在线残差头（支持下一次选点原子切换，当前航段沿用原预测快照）
+        self._online_residual_head: OnlineResidualCapabilityHead | None = None
+        self._online_residual_version: int = 0
+        self._online_residual_sha256: str | None = None
+        self._online_residual_path: str | None = None
+        self._staged_online_residual: dict[str, Any] | None = None
+        self._pending_version_applied_events: list[dict[str, Any]] = []
+        res_path_cfg = self.config.get("online_residual_path")
+        if res_path_cfg:
+            self.load_online_residual_immediate(res_path_cfg)
+
         # 跨回合/回合内状态
         self._online_risk_bias = 0.0
         self._online_cost_scale = 1.0
         self._online_calib_updates = 0
         self._reset_episode_state(keep_online=False)
+
+    def _load_residual_checkpoint(
+        self,
+        residual_path: str | Path,
+        expected_sha256: str | None = None,
+    ) -> tuple[OnlineResidualCapabilityHead, int, str, str]:
+        import hashlib as _hashlib
+
+        rp = project_path(residual_path).resolve()
+        if rp.is_symlink() or not rp.is_file():
+            raise FileNotFoundError(f"在线残差版本文件不存在或为符号链接：{rp}")
+        h = _hashlib.sha256()
+        with rp.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        got_sha = h.hexdigest()
+        if expected_sha256 is not None and got_sha != str(expected_sha256):
+            raise RuntimeError(f"在线残差版本 SHA256 失配：{got_sha} != {expected_sha256} ({rp})")
+        payload = torch.load(rp, map_location="cpu", weights_only=True)
+        arch = payload.get("arch") or {}
+        head = OnlineResidualCapabilityHead(
+            hidden_dim=int(arch.get("hidden_dim", 128)),
+            bottleneck_dim=int(arch.get("bottleneck_dim", 64)),
+            eff_bound=float(arch.get("eff_bound", 0.5)),
+            coll_bound=float(arch.get("coll_bound", 0.5)),
+        )
+        head.load_state_dict(payload["state_dict"])
+        head.to(self.device)
+        head.eval()
+        ver_id = int(payload.get("version_id", 0))
+        return head, ver_id, got_sha, str(rp)
+
+    def load_online_residual_immediate(
+        self,
+        residual_path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """部署或初始化期立即加载已发布在线残差头。"""
+        if self.strategy != "coevo_cfm":
+            raise ValueError(f"仅 coevo_cfm 允许加载在线残差头，当前策略：{self.strategy!r}")
+        head, ver_id, got_sha, rp_str = self._load_residual_checkpoint(residual_path, expected_sha256)
+        self._online_residual_head = head
+        self._online_residual_version = ver_id
+        self._online_residual_sha256 = got_sha
+        self._online_residual_path = rp_str
+        return {"version_id": ver_id, "version_sha256": got_sha, "path": rp_str}
+
+    def stage_online_residual(
+        self,
+        residual_path: str | Path,
+        *,
+        expected_version_id: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """暂存不可变在线残差版本，在当前 worker 下一次选点时原子生效（当前航段沿用原预测快照）。"""
+        if self.strategy != "coevo_cfm":
+            raise ValueError(f"仅 coevo_cfm 允许暂存在线残差头，当前策略：{self.strategy!r}")
+        head, ver_id, got_sha, rp_str = self._load_residual_checkpoint(residual_path, expected_sha256)
+        if expected_version_id is not None and ver_id != int(expected_version_id):
+            raise RuntimeError(f"在线残差版本号失配：{ver_id} != {expected_version_id}")
+        self._staged_online_residual = {
+            "head": head,
+            "version_id": ver_id,
+            "version_sha256": got_sha,
+            "path": rp_str,
+        }
+        return {"version_id": ver_id, "version_sha256": got_sha, "path": rp_str}
+
+    def pop_version_applied_events(self) -> list[dict[str, Any]]:
+        ev = list(self._pending_version_applied_events)
+        self._pending_version_applied_events.clear()
+        return ev
 
     def set_sysid_provider(self, fn: Callable[[], dict[str, float]] | None) -> None:
         self._sysid_provider = fn
@@ -270,7 +398,11 @@ class CoEvoDreamSelector:
         self.trace: list[dict[str, Any]] = []
         self._open_loop_plan: list[int] | None = None
         self._decision_count = 0
+        self._multi_target_decision_count = 0
+        self._multi_target_candidate_count = 0
         self._planning_seconds = 0.0
+        self._rng_align_seconds = 0.0
+        self._total_decision_wall_seconds = 0.0
         self._monitor_checks = 0
         self._monitor_seconds = 0.0
         self._infeasible_candidates = 0
@@ -286,6 +418,7 @@ class CoEvoDreamSelector:
         self._static_astar_seconds = 0.0
         self._static_astar_fallbacks = 0
         self._decision_ms_list: list[float] = []
+        self._rng_align_ms_list: list[float] = []
         self._nearfield_ms_list: list[float] = []
         self._pending_replan: dict[str, Any] | None = None
         self._last_elapsed = -1.0
@@ -377,6 +510,14 @@ class CoEvoDreamSelector:
                 online_risk_bias=self._online_risk_bias,
                 online_cost_scale=self._online_cost_scale,
             )
+        elif self.strategy == "coevo_detreg":
+            out = self.model.predict(
+                t_ego,
+                t_obs,
+                t_mask,
+                online_risk_bias=self._online_risk_bias,
+                online_cost_scale=self._online_cost_scale,
+            )
         else:
             ns = int(num_samples_override or self.config["cfm_samples_immediate"])
             gen = self._rng_gen if generator_override is None else generator_override
@@ -397,6 +538,7 @@ class CoEvoDreamSelector:
                     generator=gen,
                 )
             else:
+                res_head = None if is_future_batch else self._online_residual_head
                 out = self.model.predict(
                     t_ego,
                     t_obs,
@@ -408,6 +550,7 @@ class CoEvoDreamSelector:
                     online_risk_bias=self._online_risk_bias,
                     online_cost_scale=self._online_cost_scale,
                     generator=gen,
+                    residual_head=res_head,
                 )
         return {k: v.detach().cpu().numpy() for k, v in out.items()}
 
@@ -560,10 +703,11 @@ class CoEvoDreamSelector:
             + float(self.config["fail_weight"]) * (-np.log(1.0 - p_fail))
         )
 
-        # 路线 B 附加生成轨迹动态外推障碍软净空校验（仅对实时首跳启用）
+        # 路线 B（CapFlow）与 DetReg 单轨迹动态外推障碍软净空校验（仅对实时首跳启用）
         geom_w = float(self.config.get("geom_soft_weight", 0.0))
+        supports_geom_risk = bool(getattr(self.model, "supports_dynamic_geom_risk", self.strategy == "coevo_cfm"))
         if (
-            self.strategy == "coevo_cfm"
+            supports_geom_risk
             and geom_w > 0.0
             and context is not None
             and pairs is not None
@@ -1046,9 +1190,101 @@ class CoEvoDreamSelector:
             "hold_substeps": int(nf.get("hold_substeps", 0)),
         }
 
+    def _sync_cuda_if_timing(self) -> None:
+        if bool(self.config.get("gpu_sync_timing", False)) and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def _consume_future_rng_align(self, n_remaining: int) -> float:
+        """Greedy-Cap 多目标决策后按原 CapRoute 未来边形状消费并丢弃随机数，对齐后续选点随机流。"""
+        if (
+            self.planner_mode != "greedy_cap"
+            or self.strategy != "coevo_cfm"
+            or not bool(self.config.get("greedy_rng_align", True))
+            or int(n_remaining) < 2
+        ):
+            return 0.0
+        fut_ns = int(self.config["cfm_samples_future"])
+        n_fut_edges = int(n_remaining) * int(n_remaining)
+        self._sync_cuda_if_timing()
+        t_rng0 = time.perf_counter()
+        _discard = torch.randn(
+            (n_fut_edges * fut_ns, JOINT_U_DIM),
+            device=self.device,
+            dtype=torch.float32,
+            generator=self._rng_gen,
+        )
+        del _discard
+        self._sync_cuda_if_timing()
+        return float(time.perf_counter() - t_rng0)
+
+    def _build_candidate_diagnostics(
+        self,
+        remaining: np.ndarray,
+        c_risk_imm: np.ndarray,
+        imm_pred: dict[str, np.ndarray],
+        cur_dmg: float,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """只读构造多目标即时候选诊断明细（与 _score_edges 原向量化门控语义逐元素一致，不消耗 RNG）。"""
+        p_coll_gate = np.clip(imm_pred.get("p_coll_ucb_raw", imm_pred["p_coll_ucb"]), 1e-4, 0.999)
+        dmg_gate = np.clip(imm_pred.get("dmg_ucb_raw", imm_pred["dmg_ucb"]), 0.0, 1.5)
+        coll_thr = float(self.config["coll_threshold"])
+        dmg_lim = 1.0 - float(self.config["damage_margin"])
+        # 与 _score_edges 严格复用同一向量化 dtype 语义，避免 float32 0.9 边界在转 Python float 后分叉
+        coll_ok = p_coll_gate <= coll_thr
+        dmg_ok = (cur_dmg + dmg_gate) < dmg_lim
+        feas_arr = coll_ok & dmg_ok
+        cand_rows: list[dict[str, Any]] = []
+        for i in range(len(remaining)):
+            coll_ex = bool(not bool(coll_ok[i]))
+            dmg_ex = bool(not bool(dmg_ok[i]))
+            feas = bool(feas_arr[i])
+            pc_u = float(p_coll_gate[i])
+            dg_u = float(dmg_gate[i])
+            cum_d = float(cur_dmg + dmg_gate[i])
+            if feas:
+                reason = "none"
+            elif coll_ex and dmg_ex:
+                reason = "both"
+            elif coll_ex:
+                reason = "coll_only"
+            else:
+                reason = "dmg_only"
+            cand_rows.append(
+                {
+                    "waypoint_id": int(remaining[i]),
+                    "imm_score": float(c_risk_imm[i]),
+                    "p_coll_ucb": pc_u,
+                    "dmg_ucb": dg_u,
+                    "cum_dmg_ucb": cum_d,
+                    "coll_exceeded": coll_ex,
+                    "dmg_exceeded": dmg_ex,
+                    "feasible": feas,
+                    "violation_reason": reason,
+                }
+            )
+        return cand_rows, bool(not bool(np.any(feas_arr)))
+
     def __call__(self, context: dict[str, Any]) -> int:
         self._maybe_detect_new_episode(context)
         self._update_online_calibration(context)
+
+        # 在新选点前原子激活已暂存的在线残差版本（当前航段绝不中途改版，下一次选点立即生效）
+        if self._staged_online_residual is not None:
+            st = self._staged_online_residual
+            self._staged_online_residual = None
+            self._online_residual_head = st["head"]
+            self._online_residual_version = int(st["version_id"])
+            self._online_residual_sha256 = str(st["version_sha256"])
+            self._online_residual_path = str(st["path"])
+            self._pending_version_applied_events.append(
+                {
+                    "version_id": int(self._online_residual_version),
+                    "version_sha256": self._online_residual_sha256,
+                    "elapsed_time": float(context.get("elapsed_time", 0.0)),
+                    "step_count": int(context.get("step_count", 0)),
+                    "decision_index": int(self._decision_count),
+                }
+            )
 
         visited = np.asarray(context["visited"], dtype=np.int8)
         remaining = np.flatnonzero(visited == 0)
@@ -1066,6 +1302,10 @@ class CoEvoDreamSelector:
         self._pending_replan = None
 
         # 若刚由 should_replan 通过滞回验证触发中途重规划，直接消费已验证的目标与预测快照，严禁二次随机采样漂移
+        cand_diag_rows: list[dict[str, Any]] | None = None
+        all_cand_infeasible: bool | None = None
+        is_multi_target = bool(len(remaining) >= 2)
+        rng_align_dt = 0.0
         if (
             pending is not None
             and abs(float(pending["elapsed_time"]) - et_now) < 1e-6
@@ -1077,9 +1317,11 @@ class CoEvoDreamSelector:
             imm_pred = pending["imm_pred"]
             sysid = copy.deepcopy(pending["sysid"])
             elapsed = float(pending["replan_seconds"])
+            total_wall_elapsed = elapsed
             regret_info = None
             nf_info = None
         else:
+            self._sync_cuda_if_timing()
             t0 = time.perf_counter()
             sysid = self._current_sysid()
             nf_info: dict[str, Any] | None = None
@@ -1093,7 +1335,44 @@ class CoEvoDreamSelector:
                 chosen_local = 0
                 tour_wp = [chosen]
                 regret_info = None
+                self._sync_cuda_if_timing()
+                elapsed = float(time.perf_counter() - t0)
+                total_wall_elapsed = elapsed
+            elif self.planner_mode == "greedy_cap":
+                self._multi_target_decision_count += 1
+                self._multi_target_candidate_count += int(len(remaining))
+                pos_now = np.asarray(context["position"], dtype=np.float64).reshape(2)
+                wps_arr = np.asarray(context["waypoints"], dtype=np.float64)
+                cur_dmg_now = float(context.get("damage", 0.0))
+                imm_pairs = [(pos_now, wps_arr[int(idx)], True) for idx in remaining]
+                imm_ns = int(self.config["cfm_samples_immediate"]) if self.strategy == "coevo_cfm" else None
+                imm_pred = self._predict_edges(
+                    context, imm_pairs, sysid, num_samples_override=imm_ns, is_future_batch=False
+                )
+                c_risk_imm, imm_feas = self._score_edges(
+                    imm_pred, cur_dmg_now, context=context, pairs=imm_pairs, include_risk=True, is_future_batch=False
+                )
+                self._infeasible_candidates += int(np.sum(~imm_feas))
+                if not bool(np.any(imm_feas)):
+                    self._fallback_count += 1
+                # 同分按原始航点编号升序打破平局
+                chosen_local = int(
+                    min(range(len(remaining)), key=lambda i: (float(c_risk_imm[i]), int(remaining[i])))
+                )
+                chosen = int(remaining[chosen_local])
+                tour_wp = [chosen]
+                regret_info = None
+                if bool(self.config.get("record_candidate_diagnostics", False)):
+                    cand_diag_rows, all_cand_infeasible = self._build_candidate_diagnostics(
+                        remaining, c_risk_imm, imm_pred, cur_dmg_now
+                    )
+                self._sync_cuda_if_timing()
+                elapsed = float(time.perf_counter() - t0)
+                rng_align_dt = self._consume_future_rng_align(len(remaining))
+                total_wall_elapsed = float(time.perf_counter() - t0)
             else:
+                self._multi_target_decision_count += 1
+                self._multi_target_candidate_count += int(len(remaining))
                 mat_risk, mat_opt, mat_pcoll, imm_pred, _ = self._build_matrices(context, remaining, sysid)
                 if self.config.get("record_regret", False):
                     regret_info = compute_planning_regret(mat_risk, mat_opt, mat_pcoll)
@@ -1109,28 +1388,51 @@ class CoEvoDreamSelector:
                 chosen_local = int(tour_local[0]) - 1
                 chosen = int(remaining[chosen_local])
                 tour_wp = [int(remaining[int(node) - 1]) for node in tour_local]
-            elapsed = float(time.perf_counter() - t0)
+                if bool(self.config.get("record_candidate_diagnostics", False)):
+                    c_risk_imm_ro = mat_risk[0, 1 : len(remaining) + 1]
+                    cand_diag_rows, all_cand_infeasible = self._build_candidate_diagnostics(
+                        remaining, c_risk_imm_ro, imm_pred, float(context.get("damage", 0.0))
+                    )
+                self._sync_cuda_if_timing()
+                elapsed = float(time.perf_counter() - t0)
+                total_wall_elapsed = elapsed
 
         self._decision_count += 1
         self._planning_seconds += elapsed
+        self._rng_align_seconds += rng_align_dt
+        self._total_decision_wall_seconds += total_wall_elapsed
         self._decision_ms_list.append(elapsed * 1000.0)
+        if rng_align_dt > 0.0:
+            self._rng_align_ms_list.append(rng_align_dt * 1000.0)
         self._last_decision_time = et_now
         self._last_sysid_at_plan = copy.deepcopy(sysid)
 
         if self.config.get("replan_mode") == "open_loop" and self._open_loop_plan is None:
             self._open_loop_plan = list(tour_wp)
 
-        # 保存本段预测快照，供到达后在线校准与中途防抖检测使用
+        # 保存本段预测快照，供到达后在线校准、中途防抖检测与实验 2/3 漏报/版本追溯使用
         norm_stats = self.model_meta.get("norm_stats", {})
         pt_mean = float(norm_stats.get("cost_mean", [0, 30, 0, 0, 0])[1])
         pt_std = float(norm_stats.get("cost_std", [1, 20, 1, 1, 1])[1])
+        cur_dmg_dec = float(context.get("damage", 0.0))
+        chosen_p_coll_mean = float(imm_pred["p_coll_mean"][chosen_local])
+        chosen_p_coll_ucb = float(imm_pred["p_coll_ucb"][chosen_local])
+        chosen_dmg_ucb = float(imm_pred["dmg_ucb"][chosen_local])
+        chosen_feasible = bool(
+            (chosen_p_coll_ucb <= float(self.config["coll_threshold"]))
+            and (cur_dmg_dec + chosen_dmg_ucb < 1.0 - float(self.config["damage_margin"]))
+        )
         self._active_leg_pred = {
             "target_index": chosen,
-            "p_coll_mean": float(imm_pred["p_coll_mean"][chosen_local]),
-            "p_coll_ucb": float(imm_pred["p_coll_ucb"][chosen_local]),
-            "dmg_ucb": float(imm_pred["dmg_ucb"][chosen_local]),
+            "p_coll_mean": chosen_p_coll_mean,
+            "p_coll_ucb": chosen_p_coll_ucb,
+            "dmg_ucb": chosen_dmg_ucb,
+            "cur_damage": cur_dmg_dec,
+            "feasible": chosen_feasible,
             "pred_pt_raw": max(2.0, float(imm_pred["cost_mean"][chosen_local, 1]) * pt_std + pt_mean),
             "epistemic": float(imm_pred["epistemic_score"][chosen_local]),
+            "predictor_version": int(self._online_residual_version),
+            "predictor_sha256": self._online_residual_sha256,
         }
         # 导出当前激活航段的梦境轨迹与下一跳方向，供训练期势能型奖励引导使用（零额外前向开销）
         p0_now = np.asarray(context["position"], dtype=np.float64).reshape(2)
@@ -1166,12 +1468,26 @@ class CoEvoDreamSelector:
             "chosen": chosen,
             "remaining": [int(x) for x in remaining],
             "planned_tour": tour_wp,
-            "p_coll_ucb": float(imm_pred["p_coll_ucb"][chosen_local]),
-            "dmg_ucb": float(imm_pred["dmg_ucb"][chosen_local]),
+            "p_coll_mean": chosen_p_coll_mean,
+            "p_coll_ucb": chosen_p_coll_ucb,
+            "dmg_ucb": chosen_dmg_ucb,
+            "feasible": chosen_feasible,
+            "predictor_version": int(self._online_residual_version),
+            "predictor_sha256": self._online_residual_sha256,
             "online_risk_bias": float(self._online_risk_bias),
             "online_cost_scale": float(self._online_cost_scale),
             "planning_seconds": elapsed,
         }
+        if bool(self.config.get("record_candidate_diagnostics", False)) or self.planner_mode == "greedy_cap":
+            trace_item["planner_mode"] = self.planner_mode
+            trace_item["is_multi_target"] = is_multi_target
+            trace_item["rng_align_seconds"] = rng_align_dt
+            trace_item["total_decision_wall_seconds"] = total_wall_elapsed
+        if cand_diag_rows is not None:
+            trace_item["feasible"] = bool(cand_diag_rows[chosen_local]["feasible"])
+            trace_item["cur_damage"] = cur_dmg_dec
+            trace_item["candidates"] = cand_diag_rows
+            trace_item["all_candidates_infeasible"] = bool(all_cand_infeasible)
         if nf_info is not None:
             trace_item["nearfield"] = nf_info
         if regret_info is not None:
@@ -1185,7 +1501,10 @@ class CoEvoDreamSelector:
                     "p_coll": float(bn["p_coll"]),
                     "regret": float(bn["regret"]),
                 })
+            opt_tour_wp = [int(remaining[int(node) - 1]) for node in regret_info["tour_opt"]]
             trace_item["regret"] = float(regret_info["regret"])
+            trace_item["opt_tour"] = opt_tour_wp
+            trace_item["opt_first_hop"] = int(opt_tour_wp[0]) if opt_tour_wp else chosen
             trace_item["bottlenecks"] = mapped_bn
         self.trace.append(trace_item)
         return chosen
@@ -1293,8 +1612,13 @@ class CoEvoDreamSelector:
         nf_ms = np.asarray(self._nearfield_ms_list, dtype=np.float64)
         return {
             "strategy": self.strategy,
+            "planner_mode": self.planner_mode,
             "decision_count": int(self._decision_count),
+            "multi_target_decision_count": int(self._multi_target_decision_count),
+            "multi_target_candidate_count": int(self._multi_target_candidate_count),
             "planning_seconds": float(self._planning_seconds),
+            "rng_align_seconds": float(self._rng_align_seconds),
+            "total_decision_wall_seconds": float(self._total_decision_wall_seconds),
             "decision_p50_ms": float(np.percentile(dec_ms, 50)) if len(dec_ms) else 0.0,
             "decision_p95_ms": float(np.percentile(dec_ms, 95)) if len(dec_ms) else 0.0,
             "nearfield_calls": int(self._nearfield_calls),
@@ -1314,4 +1638,6 @@ class CoEvoDreamSelector:
             "online_risk_bias": float(self._online_risk_bias),
             "online_cost_scale": float(self._online_cost_scale),
             "online_calib_updates": int(self._online_calib_updates),
+            "online_residual_version": int(self._online_residual_version),
+            "online_residual_sha256": self._online_residual_sha256,
         }
